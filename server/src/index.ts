@@ -25,6 +25,7 @@ import { db } from './db/client.js';
 import { sql } from 'drizzle-orm';
 
 const PORT = Number(process.env.PORT || 3000);
+const HOST = process.env.HOST || '0.0.0.0';
 
 export async function buildServer() {
   const app = Fastify({ logger: { level: process.env.LOG_LEVEL || 'warn' }, trustProxy: true });
@@ -98,8 +99,8 @@ export async function buildServer() {
 
 if (process.env.NODE_ENV !== 'test') {
   buildServer().then((app) => {
-    app.listen({ port: PORT, host: '0.0.0.0' }).then(() => {
-      console.log(`Arcane Reelax server listening on :${PORT}`);
+    app.listen({ port: PORT, host: HOST }).then(() => {
+      console.log(`Arcane Reelax server listening on http://${HOST}:${PORT}`);
     });
   });
 }

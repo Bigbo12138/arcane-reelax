@@ -78,10 +78,13 @@ function recordLoginFailure(key: string) {
 
 
 function setSessionCookie(reply: any, sessionId: string) {
+  const cookieSecure = process.env.COOKIE_SECURE !== undefined
+    ? process.env.COOKIE_SECURE === 'true'
+    : process.env.NODE_ENV === 'production';
   reply.setCookie(SESSION_COOKIE, sessionId, {
     httpOnly: true,
     sameSite: 'lax',
-    secure: process.env.NODE_ENV === 'production',
+    secure: cookieSecure,
     path: '/',
     maxAge: Math.floor(sessionMaxAgeMs / 1000),
   });

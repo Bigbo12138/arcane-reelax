@@ -83,8 +83,11 @@ export async function registerAdminRoutes(app: FastifyInstance) {
       throw new AppError('ADMIN_INVALID_CREDENTIALS', '管理员账号或密码不正确。');
     }
     loginAttempts.delete(key);
+    const cookieSecure = process.env.COOKIE_SECURE !== undefined
+      ? process.env.COOKIE_SECURE === 'true'
+      : process.env.NODE_ENV === 'production';
     reply.setCookie(ADMIN_COOKIE, adminToken(body.username), {
-      httpOnly: true, sameSite: 'strict', secure: process.env.NODE_ENV === 'production', path: '/', maxAge: Math.floor(SESSION_MS / 1000),
+      httpOnly: true, sameSite: 'strict', secure: cookieSecure, path: '/', maxAge: Math.floor(SESSION_MS / 1000),
     });
     await audit(body.username, 'admin.login', 'admin_session', null, { ip: req.ip });
     return { success: true };
