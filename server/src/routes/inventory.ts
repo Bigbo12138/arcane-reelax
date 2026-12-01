@@ -2,13 +2,25 @@ import { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { db } from '../db/client.js';
 import * as schema from '../db/schema.js';
-import { eq, and, sql, desc, asc } from 'drizzle-orm';
+import { eq, and, sql, desc, asc, inArray } from 'drizzle-orm';
 import { requireAuth } from '../services/auth.js';
 import { buildSession } from './auth.js';
 import { AppError } from '../util/errors.js';
+import { parseOffsetCursor, finalizePage } from '../util/pagination.js';
 import { ARCANE_CHEST_HARD_PITY, RARITY_ORDER } from '../constants.js';
 import { randomUUID } from 'node:crypto';
 import { gearSellValue, gearStatsAtLevel, gearUpgradeCost, qualityStarsFor, rollGearStats } from '../services/gearGeneration.js';
+import { reincarnationTalentEffects } from '../services/reincarnationTalents.js';
+import {
+  MAGIC_STONE_ASCEND_MIN_LB,
+  MAGIC_STONE_ASCEND_RULES,
+  MAGIC_STONE_MAX_AFFIXES,
+  MAGIC_STONE_OPEN_SLOT_COSTS,
+  MAGIC_STONE_REROLL_CARBON_COSTS,
+  MAGIC_STONE_REROLL_GOLD,
+  MagicStoneAffix,
+  rollMagicStoneAffix,
+} from '../services/magicStone.js';
 
 export async function registerInventoryRoutes(app: FastifyInstance) {
   app.get('/api/inventory/fish', async (req, reply) => {
@@ -26,32 +38,51 @@ export async function registerInventoryRoutes(app: FastifyInstance) {
     const quantities = new Map<string, number>();
     for (const item of requested) quantities.set(item.fishId, (quantities.get(item.fishId) ?? 0) + item.quantity);
 
-    const [inventoryRows, fishDefs] = await Promise.all([
+    const [inventoryRows, fishDefs, masteryProtection, reincSettingRow] = await Promise.all([
       db.select().from(schema.playerInventoryFish).where(eq(schema.playerInventoryFish.playerId, player.id)),
       db.select().from(schema.fish),
+      loadFishMasteryProtection(player.id),
+      db.select().from(schema.globalSettings).where(eq(schema.globalSettings.key, `reincarnation:${player.id}`)),
     ]);
+    const reincEffects = reincarnationTalentEffects(((reincSettingRow[0]?.value as any)?.ranks) ?? { origin: 1 });
+    const npcFishPriceMult = 1 + Math.max(0, Number(reincEffects.npc_fish_price ?? 0)) / 100;
     const inventoryMap = new Map(inventoryRows.map((row) => [row.fishId, row]));
     const fishDefMap = new Map(fishDefs.map((fish) => [fish.id, fish]));
     let goldEarned = 0;
     let soldQuantity = 0;
     const soldItems: Array<{ fishId: string; name: string; quantity: number; gold: number }> = [];
+    const skippedLockedNames: string[] = [];
 
     for (const [fishId, quantity] of quantities) {
       const inventory = inventoryMap.get(fishId);
       const fish = fishDefMap.get(fishId);
       if (!fish) throw new AppError('FISH_NOT_FOUND', '鱼种不存在。');
+      const isMasteryLocked = masteryProtection.isMasteryLocked(fishId);
+      if (inventory?.isLocked || isMasteryLocked) {
+        if (quantities.size === 1) {
+          throw new AppError('FISH_LOCKED', `${fish.name}已锁定，无法出售。`);
+        }
+        skippedLockedNames.push(fish.name);
+        continue;
+      }
       if (!inventory || inventory.quantity < quantity) throw new AppError('INSUFFICIENT_FISH', `${fish.name}数量不足。`);
-      if (inventory.isLocked) throw new AppError('FISH_LOCKED', `${fish.name}已锁定，无法出售。`);
-      const gold = fish.sellPrice * quantity;
+      const gold = Math.round(fish.sellPrice * quantity * npcFishPriceMult);
       goldEarned += gold;
       soldQuantity += quantity;
       soldItems.push({ fishId, name: fish.name, quantity, gold });
     }
 
+    if (soldItems.length === 0) {
+      if (skippedLockedNames.length > 0) {
+        throw new AppError('FISH_LOCKED', `${skippedLockedNames[0]}已锁定，无法出售。`);
+      }
+      throw new AppError('INSUFFICIENT_FISH', '没有可出售的鱼获。');
+    }
+
     await db.transaction(async (tx) => {
       for (const item of soldItems) {
         await tx.update(schema.playerInventoryFish)
-          .set({ quantity: sql`${schema.playerInventoryFish.quantity} - ${item.quantity}` })
+          .set({ quantity: sql`GREATEST(0, ${schema.playerInventoryFish.quantity} - ${item.quantity})` })
           .where(and(eq(schema.playerInventoryFish.playerId, player.id), eq(schema.playerInventoryFish.fishId, item.fishId)));
       }
       await tx.update(schema.players)
@@ -76,21 +107,52 @@ export async function registerInventoryRoutes(app: FastifyInstance) {
     const player = await requireAuth(req, reply);
     const fishId = String((req.params as any).fishId);
     const body = z.object({ isLocked: z.boolean(), source: z.enum(['manual', 'mastery']).optional() }).parse(req.body as any);
+
+    if (body.source === 'mastery') {
+      const settings = await loadFishInventorySettings(player.id);
+      const unlocked = new Set(settings.masteryUnlockedFishIds);
+      if (body.isLocked) unlocked.delete(fishId);
+      else unlocked.add(fishId);
+      await saveFishInventorySettings(player.id, {
+        autoLockMasteryFish: settings.autoLockMasteryFish,
+        masteryUnlockedFishIds: [...unlocked],
+      });
+      const inv = await fishInventory(player.id);
+      const target = inv.fish.find((item) => item.fishId === fishId);
+      return {
+        success: true,
+        isLocked: target?.isLocked ?? body.isLocked,
+        isManuallyLocked: target?.isManuallyLocked ?? false,
+        isMasteryLocked: target?.isMasteryLocked ?? body.isLocked,
+        serverTime: new Date().toISOString(),
+      };
+    }
+
     const updated = (await db.update(schema.playerInventoryFish)
       .set({ isLocked: body.isLocked })
       .where(and(eq(schema.playerInventoryFish.playerId, player.id), eq(schema.playerInventoryFish.fishId, fishId)))
       .returning())[0];
     if (!updated) throw new AppError('FISH_NOT_FOUND', '鱼获不存在。');
-    return { success: true, isLocked: updated.isLocked, serverTime: new Date().toISOString() };
+    const masteryProtection = await loadFishMasteryProtection(player.id);
+    const isMasteryLocked = masteryProtection.isMasteryLocked(fishId);
+    return {
+      success: true,
+      isLocked: updated.isLocked || isMasteryLocked,
+      isManuallyLocked: updated.isLocked,
+      isMasteryLocked,
+      serverTime: new Date().toISOString(),
+    };
   });
 
   app.patch('/api/inventory/fish/settings', async (req, reply) => {
     const player = await requireAuth(req, reply);
     const body = z.object({ autoLockMasteryFish: z.boolean() }).parse(req.body as any);
-    const key = `fish-inventory-settings:${player.id}`;
-    await db.insert(schema.globalSettings).values({ key, value: body })
-      .onConflictDoUpdate({ target: schema.globalSettings.key, set: { value: body, updatedAt: new Date() } });
-    return { settings: body, serverTime: new Date().toISOString() };
+    const prev = await loadFishInventorySettings(player.id);
+    await saveFishInventorySettings(player.id, {
+      autoLockMasteryFish: body.autoLockMasteryFish,
+      masteryUnlockedFishIds: body.autoLockMasteryFish ? [] : prev.masteryUnlockedFishIds,
+    });
+    return { settings: { autoLockMasteryFish: body.autoLockMasteryFish }, serverTime: new Date().toISOString() };
   });
 
   app.get('/api/inventory/gear', async (req, reply) => {
@@ -106,7 +168,7 @@ export async function registerInventoryRoutes(app: FastifyInstance) {
     if (q.slot) filters.push(eq(schema.gearItems.slot, String(q.slot)));
     if (q.search) filters.push(sql`${schema.gearItems.name} ilike ${'%' + String(q.search) + '%'}`);
     const rarityValues = String(q.rarities ?? q.rarity ?? '').split(',').map((value) => value.trim()).filter(Boolean);
-    if (rarityValues.length > 0) filters.push(sql`${schema.gearItems.rarity} = any(${rarityValues})`);
+    if (rarityValues.length > 0) filters.push(inArray(schema.gearItems.rarity, rarityValues));
     if (q.stat && ['strength', 'intelligence', 'luck', 'endurance'].includes(String(q.stat))) {
       filters.push(sql`coalesce((${schema.gearItems.baseStats}->>${String(q.stat)})::int, 0) > 0`);
     }
@@ -125,14 +187,17 @@ export async function registerInventoryRoutes(app: FastifyInstance) {
     };
     const sort = sortColumns[String(q.sort ?? 'rarity')] ?? sortColumns.rarity;
     const limit = Math.min(100, Math.max(1, Number(q.limit ?? 50)));
-    const [rows, equippedRows, currentPlayer, itemCounts] = await Promise.all([
+    const offset = parseOffsetCursor(q.cursor);
+    const [rawRows, equippedRows, currentPlayer, itemCounts] = await Promise.all([
       db.select().from(schema.gearItems).where(and(...filters))
         .orderBy(direction === 'asc' ? asc(sort) : desc(sort), asc(schema.gearItems.id))
-        .limit(limit),
+        .limit(limit + 1)
+        .offset(offset),
       db.select().from(schema.gearItems).where(and(eq(schema.gearItems.ownerId, player.id), eq(schema.gearItems.isEquipped, true))),
       playerRow(player.id),
       loadItemCounts(player.id),
     ]);
+    const { items: rows, nextCursor } = finalizePage(rawRows, offset, limit);
     const totalStats = { strength: 0, intelligence: 0, luck: 0, endurance: 0 };
     for (const gear of equippedRows) {
       const publicGear = gearPublic(gear);
@@ -140,7 +205,7 @@ export async function registerInventoryRoutes(app: FastifyInstance) {
     }
     return {
       gear: rows.map(gearPublic),
-      nextCursor: null,
+      nextCursor,
       totalStats,
       relics: currentPlayer.relics,
       gold: currentPlayer.gold,
@@ -157,6 +222,7 @@ export async function registerInventoryRoutes(app: FastifyInstance) {
     const gearId = String((req.params as any).gearId);
     const gear = (await db.select().from(schema.gearItems).where(and(eq(schema.gearItems.id, gearId), eq(schema.gearItems.ownerId, player.id))))[0];
     if (!gear) throw new AppError('GEAR_NOT_FOUND', '装备不存在。');
+    if (gear.slot === 'magic_stone') throw new AppError('MAGIC_STONE_BOUND', '魔法石永久绑定，不能卸下、出售、分解或转移。');
     if (gear.isMarketListed) throw new AppError('GEAR_MARKET_LISTED', '上架中的装备无法穿戴。');
 
     await db.transaction(async (tx) => {
@@ -184,35 +250,100 @@ export async function registerInventoryRoutes(app: FastifyInstance) {
 
   app.post('/api/inventory/gear/sell', async (req, reply) => {
     const player = await requireAuth(req, reply);
-    const body = z.object({ gearIds: z.array(z.string()).min(1) }).parse(req.body as any);
+    const body = z.object({ gearIds: z.array(z.string()).min(1).max(500) }).parse(req.body as any);
+    const uniqueIds = [...new Set(body.gearIds)];
     let total = 0;
+    const soldGearIds: string[] = [];
     await db.transaction(async (tx) => {
-      for (const id of body.gearIds) {
+      for (const id of uniqueIds) {
         const gear = (await tx.select().from(schema.gearItems).where(and(eq(schema.gearItems.id, id), eq(schema.gearItems.ownerId, player.id))))[0];
-        if (!gear || gear.isMarketListed) continue;
+        if (!gear || gear.slot === 'magic_stone' || gear.isEquipped || gear.isLocked || gear.isMarketListed) continue;
         const value = gearValue(gear);
         total += value;
+        soldGearIds.push(gear.id);
         await tx.delete(schema.gearItems).where(eq(schema.gearItems.id, id));
       }
-      await tx.update(schema.players).set({ gold: sql`${schema.players.gold} + ${total}` }).where(eq(schema.players.id, player.id));
+      if (total > 0) {
+        await tx.update(schema.players).set({ gold: sql`${schema.players.gold} + ${total}` }).where(eq(schema.players.id, player.id));
+      }
     });
-    return { player: await fullPlayer(player.id), goldEarned: total, soldCount: body.gearIds.length, serverTime: new Date().toISOString() };
+    const updatedPlayer = await fullPlayer(player.id);
+    return {
+      player: updatedPlayer,
+      soldGearIds,
+      totalStats: updatedPlayer.stats.total,
+      goldEarned: total,
+      soldCount: soldGearIds.length,
+      serverTime: new Date().toISOString(),
+    };
   });
 
   app.post('/api/inventory/gear/sale-preview', async (req, reply) => {
     const player = await requireAuth(req, reply);
-    const body = z.object({ gearIds: z.array(z.string()) }).parse(req.body as any);
+    const body = z.object({
+      gearIds: z.array(z.string()).optional(),
+      rules: z.array(z.object({
+        rarity: z.string(),
+        maxQuality: z.coerce.number().int().min(0).max(100),
+      })).optional(),
+    }).parse(req.body as any);
+
     const rows = await db.select().from(schema.gearItems).where(eq(schema.gearItems.ownerId, player.id));
+
+    if (body.rules && body.rules.length > 0) {
+      const ruleMap = new Map(body.rules.map((r) => [r.rarity, r.maxQuality]));
+      const matched = rows.filter((g) => {
+        if (g.isEquipped || g.isLocked || g.isMarketListed) return false;
+        const maxQ = ruleMap.get(g.rarity);
+        if (maxQ === undefined) return false;
+        return Number(g.quality ?? 0) <= maxQ;
+      });
+      const countByRarity = new Map<string, number>();
+      for (const g of matched) {
+        countByRarity.set(g.rarity, (countByRarity.get(g.rarity) ?? 0) + 1);
+      }
+      matched.sort((a, b) => {
+        const ra = RARITY_ORDER.indexOf(a.rarity as any);
+        const rb = RARITY_ORDER.indexOf(b.rarity as any);
+        if (ra !== rb) return ra - rb;
+        return Number(a.quality ?? 0) - Number(b.quality ?? 0);
+      });
+      const MAX_BATCH = 500;
+      const selected = matched.slice(0, MAX_BATCH);
+      const totalGold = selected.reduce((sum, g) => sum + gearValue(g), 0);
+      return {
+        rarities: body.rules.map((r) => ({ rarity: r.rarity, matchedCount: countByRarity.get(r.rarity) ?? 0 })),
+        matchedCount: matched.length,
+        saleCount: selected.length,
+        isTruncated: matched.length > MAX_BATCH,
+        gearIds: selected.map((g) => g.id),
+        totalGold,
+        serverTime: new Date().toISOString(),
+      };
+    }
+
+    const ids = body.gearIds ?? [];
     const rowsById = new Map(rows.map((r) => [r.id, r]));
     let total = 0;
-    const items = body.gearIds.map((id) => {
+    const items = ids.map((id) => {
       const g = rowsById.get(id);
-      if (!g || g.isMarketListed) return null;
+      if (!g || g.isEquipped || g.isLocked || g.isMarketListed) return null;
       const v = gearValue(g);
       total += v;
       return { gearId: g.id, name: g.name, rarity: g.rarity, slot: g.slot, price: v };
     }).filter(Boolean);
-    return { items, total, count: items.length };
+    return {
+      items,
+      total,
+      totalGold: total,
+      count: items.length,
+      matchedCount: items.length,
+      saleCount: items.length,
+      isTruncated: false,
+      gearIds: items.map((i: any) => i.gearId),
+      rarities: [],
+      serverTime: new Date().toISOString(),
+    };
   });
 
   app.get('/api/inventory/items', async (req, reply) => {
@@ -396,7 +527,10 @@ export async function registerInventoryRoutes(app: FastifyInstance) {
     const cost = upgradeCost(gear);
     if (player.gold < cost.gold) throw new AppError('INSUFFICIENT_GOLD', '金币不足。');
     await db.transaction(async (tx) => {
-      await tx.update(schema.players).set({ gold: sql`${schema.players.gold} - ${cost.gold}` }).where(eq(schema.players.id, player.id));
+      await tx.update(schema.players).set({
+        gold: sql`${schema.players.gold} - ${cost.gold}`,
+        totalGearUpgrades: sql`${schema.players.totalGearUpgrades} + 1`,
+      }).where(eq(schema.players.id, player.id));
       await tx.update(schema.gearItems).set({ upgradeLevel: gear.upgradeLevel + 1, updatedAt: new Date() }).where(eq(schema.gearItems.id, gear.id));
     });
     const updated = (await db.select().from(schema.gearItems).where(eq(schema.gearItems.id, gear.id)))[0];
@@ -414,7 +548,7 @@ export async function registerInventoryRoutes(app: FastifyInstance) {
     const before = gearPublic(gear);
     let updatedGear = gear;
     if (body.kind === 'slot') {
-      const templates = (await db.select().from(schema.gearTemplates)).filter((template) => template.slot !== gear.slot);
+      const templates = (await db.select().from(schema.gearTemplates)).filter((template) => template.slot !== gear.slot && template.slot !== 'magic_stone');
       const template = templates[Math.floor(Math.random() * templates.length)];
       if (!template) throw new AppError('GEAR_TEMPLATE_MISSING', '没有可用的装备部位。');
       const quality = Math.floor(Math.random() * 101);
@@ -450,7 +584,8 @@ export async function registerInventoryRoutes(app: FastifyInstance) {
     const gearId = String((req.params as any).gearId);
     const gear = (await db.select().from(schema.gearItems).where(and(eq(schema.gearItems.id, gearId), eq(schema.gearItems.ownerId, player.id))))[0];
     if (!gear) throw new AppError('GEAR_NOT_FOUND', '装备不存在。');
-    if (!['exotic', 'arcane'].includes(gear.rarity)) throw new AppError('LIMIT_BREAK_UNAVAILABLE', '该稀有度尚不能破限。');
+    const canLimitBreak = ['exotic', 'arcane'].includes(gear.rarity) || (gear.slot === 'magic_stone' && gear.rarity === 'mythic');
+    if (!canLimitBreak) throw new AppError('LIMIT_BREAK_UNAVAILABLE', '该稀有度尚不能破限。');
     if (gear.limitBreakPercent >= 20) throw new AppError('GEAR_LIMIT_BREAK_MAX', '破限已达到 20% 上限。');
     const cost = { gold: 5_000_000, legendary: 2, mythic: 1, exotic: 0 };
     const counts = await loadItemCounts(player.id);
@@ -466,22 +601,165 @@ export async function registerInventoryRoutes(app: FastifyInstance) {
     return { gear: gearPublic(updated), player: await fullPlayer(player.id), affectedLoadoutSlots: gear.isEquipped ? [gear.equippedSlot ?? gear.slot] : [], serverTime: new Date().toISOString() };
   });
 
+  app.post('/api/gear/:gearId/magic-stone', async (req, reply) => {
+    const player = await requireAuth(req, reply);
+    const gearId = String((req.params as any).gearId);
+    const body = z.discriminatedUnion('action', [
+      z.object({ action: z.literal('open_slot'), revision: z.number().int().nonnegative() }),
+      z.object({ action: z.literal('ascend'), revision: z.number().int().nonnegative() }),
+      z.object({ action: z.literal('reroll'), position: z.number().int().min(0).max(2), revision: z.number().int().nonnegative() }),
+    ]).parse(req.body ?? {});
+
+    const gear = (await db.select().from(schema.gearItems).where(and(eq(schema.gearItems.id, gearId), eq(schema.gearItems.ownerId, player.id))))[0];
+    if (!gear) throw new AppError('GEAR_NOT_FOUND', '装备不存在。');
+    if (gear.slot !== 'magic_stone') throw new AppError('MAGIC_STONE_CULTIVATION_UNAVAILABLE', '只有魔法石可以进行培养操作。');
+    if (gear.isLocked) throw new AppError('GEAR_LOCKED', '该装备已锁定，请先解锁。');
+    if (gear.isMarketListed) throw new AppError('GEAR_MARKET_LISTED', '上架中的装备无法培养。');
+    const currentRevision = Number((gear as any).cultivationRevision ?? 0);
+    if (body.revision !== currentRevision) {
+      throw new AppError('MAGIC_STONE_STATE_CHANGED', '魔法石状态已变化，请刷新后重新确认。');
+    }
+
+    const before = gearPublic(gear);
+    const existingAffixes: MagicStoneAffix[] = Array.isArray((gear as any).specialAffixes)
+      ? [...((gear as any).specialAffixes as MagicStoneAffix[])]
+      : [];
+    const maxAffixes = MAGIC_STONE_MAX_AFFIXES[gear.rarity] ?? 0;
+    const counts = await loadItemCounts(player.id);
+    let updatedGear = gear;
+
+    if (body.action === 'open_slot') {
+      if (existingAffixes.length >= maxAffixes) {
+        throw new AppError('MAGIC_STONE_CULTIVATION_UNAVAILABLE', '当前稀有度已解锁全部词条槽。');
+      }
+      const exoticCost = MAGIC_STONE_OPEN_SLOT_COSTS[existingAffixes.length];
+      if ((counts.exotic_gear_crystal ?? 0) < exoticCost) {
+        throw new AppError('INSUFFICIENT_CRYSTALS', '奇异结晶不足。');
+      }
+      counts.exotic_gear_crystal = Number(counts.exotic_gear_crystal ?? 0) - exoticCost;
+      const nextAffixes = [...existingAffixes, rollMagicStoneAffix()];
+      updatedGear = (await db.transaction(async (tx) => {
+        await saveItemCounts(player.id, counts, tx);
+        return tx.update(schema.gearItems).set({
+          specialAffixes: nextAffixes,
+          cultivationRevision: currentRevision + 1,
+          updatedAt: new Date(),
+        }).where(eq(schema.gearItems.id, gear.id)).returning();
+      }))[0];
+    } else if (body.action === 'reroll') {
+      if (body.position < 0 || body.position >= existingAffixes.length) {
+        throw new AppError('MAGIC_STONE_CULTIVATION_UNAVAILABLE', '该词条槽尚未解锁。');
+      }
+      const carbonCost = MAGIC_STONE_REROLL_CARBON_COSTS[body.position];
+      if ((counts.furnace_carbon ?? 0) < carbonCost) {
+        throw new AppError('INSUFFICIENT_ITEMS', '炉岩碳不足。');
+      }
+      if ((counts.mythic_gear_crystal ?? 0) < 1) {
+        throw new AppError('INSUFFICIENT_CRYSTALS', '神话结晶不足。');
+      }
+      if (player.gold < MAGIC_STONE_REROLL_GOLD) {
+        throw new AppError('INSUFFICIENT_GOLD', '金币不足。');
+      }
+      counts.furnace_carbon = Number(counts.furnace_carbon ?? 0) - carbonCost;
+      counts.mythic_gear_crystal = Number(counts.mythic_gear_crystal ?? 0) - 1;
+      const nextAffixes = [...existingAffixes];
+      nextAffixes[body.position] = rollMagicStoneAffix();
+      updatedGear = (await db.transaction(async (tx) => {
+        await tx.update(schema.players).set({ gold: sql`${schema.players.gold} - ${MAGIC_STONE_REROLL_GOLD}` }).where(eq(schema.players.id, player.id));
+        await saveItemCounts(player.id, counts, tx);
+        return tx.update(schema.gearItems).set({
+          specialAffixes: nextAffixes,
+          cultivationRevision: currentRevision + 1,
+          updatedAt: new Date(),
+        }).where(eq(schema.gearItems.id, gear.id)).returning();
+      }))[0];
+    } else {
+      const rule = MAGIC_STONE_ASCEND_RULES[gear.rarity];
+      if (!rule) throw new AppError('MAGIC_STONE_CULTIVATION_UNAVAILABLE', '当前魔法石已达到最高稀有度。');
+      if (gear.upgradeLevel < 10 || (gear.limitBreakPercent ?? 0) < MAGIC_STONE_ASCEND_MIN_LB) {
+        throw new AppError('MAGIC_STONE_CULTIVATION_UNAVAILABLE', `升阶需要强化 +10 且破限至少 ${MAGIC_STONE_ASCEND_MIN_LB}%。`);
+      }
+      if ((counts.furnace_carbon ?? 0) < rule.carbon) {
+        throw new AppError('INSUFFICIENT_ITEMS', '炉岩碳不足。');
+      }
+      counts.furnace_carbon = Number(counts.furnace_carbon ?? 0) - rule.carbon;
+      const baseStats = rollGearStats(gear.templateId, gear.quality, rule.rarity);
+      updatedGear = (await db.transaction(async (tx) => {
+        await saveItemCounts(player.id, counts, tx);
+        return tx.update(schema.gearItems).set({
+          rarity: rule.rarity,
+          baseStats,
+          upgradeLevel: 0,
+          limitBreakPercent: 0,
+          cultivationRevision: currentRevision + 1,
+          updatedAt: new Date(),
+        }).where(eq(schema.gearItems.id, gear.id)).returning();
+      }))[0];
+    }
+
+    return {
+      gear: gearPublic(updatedGear),
+      before,
+      player: await fullPlayer(player.id),
+      furnaceCarbon: Number(counts.furnace_carbon ?? 0),
+      crystals: {
+        legendary: Number(counts.legendary_gear_crystal ?? 0),
+        mythic: Number(counts.mythic_gear_crystal ?? 0),
+        exotic: Number(counts.exotic_gear_crystal ?? 0),
+      },
+      affectedLoadoutSlots: ['magic_stone'],
+      serverTime: new Date().toISOString(),
+    };
+  });
+
   app.post('/api/inventory/gear/dismantle', async (req, reply) => {
     const player = await requireAuth(req, reply);
-    const body = z.object({ gearIds: z.array(z.string().uuid()).min(1).max(100) }).parse(req.body as any);
+    const body = z.object({ gearIds: z.array(z.string().uuid()).min(1).max(500) }).parse(req.body as any);
+    const uniqueIds = [...new Set(body.gearIds)];
     let relicsGained = 0;
-    let dismantledCount = 0;
+    const dismantledGearIds: string[] = [];
+    const crystalsGained = { legendary: 0, mythic: 0, exotic: 0 };
     await db.transaction(async (tx) => {
-      for (const id of body.gearIds) {
+      for (const id of uniqueIds) {
         const gear = (await tx.select().from(schema.gearItems).where(and(eq(schema.gearItems.id, id), eq(schema.gearItems.ownerId, player.id))))[0];
-        if (!gear || gear.isEquipped || gear.isLocked || gear.isMarketListed) continue;
+        if (!gear || gear.slot === 'magic_stone' || gear.isEquipped || gear.isLocked || gear.isMarketListed) continue;
         relicsGained += salvageRelics(gear);
-        dismantledCount += 1;
+        if (gear.rarity === 'legendary') crystalsGained.legendary += 1;
+        else if (gear.rarity === 'mythic') crystalsGained.mythic += 1;
+        else if (gear.rarity === 'exotic') crystalsGained.exotic += 1;
+        dismantledGearIds.push(gear.id);
         await tx.delete(schema.gearItems).where(eq(schema.gearItems.id, gear.id));
       }
       if (relicsGained) await tx.update(schema.players).set({ relics: sql`${schema.players.relics} + ${relicsGained}` }).where(eq(schema.players.id, player.id));
+      if (crystalsGained.legendary > 0 || crystalsGained.mythic > 0 || crystalsGained.exotic > 0) {
+        const itemKey = `player-items:${player.id}`;
+        const row = (await tx.select().from(schema.globalSettings).where(eq(schema.globalSettings.key, itemKey)))[0];
+        const counts = row?.value && typeof row.value === 'object' ? { ...(row.value as Record<string, number>) } : {};
+        if (crystalsGained.legendary > 0) counts.legendary_gear_crystal = Number(counts.legendary_gear_crystal ?? 0) + crystalsGained.legendary;
+        if (crystalsGained.mythic > 0) counts.mythic_gear_crystal = Number(counts.mythic_gear_crystal ?? 0) + crystalsGained.mythic;
+        if (crystalsGained.exotic > 0) counts.exotic_gear_crystal = Number(counts.exotic_gear_crystal ?? 0) + crystalsGained.exotic;
+        await tx.insert(schema.globalSettings).values({ key: itemKey, value: counts })
+          .onConflictDoUpdate({ target: schema.globalSettings.key, set: { value: counts, updatedAt: new Date() } });
+      }
     });
-    return { relicsGained, dismantledCount, player: await fullPlayer(player.id), serverTime: new Date().toISOString() };
+    const [updatedPlayer, itemCounts] = await Promise.all([
+      fullPlayer(player.id),
+      loadItemCounts(player.id),
+    ]);
+    return {
+      relicsGained,
+      crystalsGained,
+      dismantledCount: dismantledGearIds.length,
+      dismantledGearIds,
+      totalStats: updatedPlayer.stats.total,
+      crystalBalances: {
+        legendary: Number(itemCounts.legendary_gear_crystal ?? 0),
+        mythic: Number(itemCounts.mythic_gear_crystal ?? 0),
+        exotic: Number(itemCounts.exotic_gear_crystal ?? 0),
+      },
+      player: updatedPlayer,
+      serverTime: new Date().toISOString(),
+    };
   });
 
   app.post('/api/chests/:chestId/open', async (req, reply) => { const player = await requireAuth(req, reply); return openChestAlias(player, String((req.params as any).chestId), req); });
@@ -501,8 +779,10 @@ export async function openChest(tx: any, playerId: string, def: typeof schema.ch
     }
   }
 
-  const templates = await tx.select().from(schema.gearTemplates).where(sql`${schema.gearTemplates.minRarityIndex} <= ${RARITY_ORDER.indexOf(rarity as any)} AND ${schema.gearTemplates.maxRarityIndex} >= ${RARITY_ORDER.indexOf(rarity as any)}`);
-  const template = templates[Math.floor(Math.random() * templates.length)] ?? (await tx.select().from(schema.gearTemplates))[0];
+  const allTemplates = (await tx.select().from(schema.gearTemplates)).filter((t: any) => t.slot !== 'magic_stone');
+  const rarityIdx = RARITY_ORDER.indexOf(rarity as any);
+  const templates = allTemplates.filter((t: any) => t.minRarityIndex <= rarityIdx && t.maxRarityIndex >= rarityIdx);
+  const template = templates[Math.floor(Math.random() * templates.length)] ?? allTemplates[0];
   if (!template) throw new AppError('GEAR_TEMPLATE_MISSING', '装备模板不存在。', 500);
 
   const rarityIndex = RARITY_ORDER.indexOf(rarity as any);
@@ -772,7 +1052,7 @@ export function gearPublic(g: any) {
   for (const key of ['strength', 'intelligence', 'luck', 'endurance']) baseStats[key] = g.baseStats?.[key] ?? 0;
   const effectiveStats = gearStatsAtLevel(baseStats, g.upgradeLevel ?? 0, g.limitBreakPercent ?? 0);
   const nextUpgradeStats = (g.upgradeLevel ?? 0) < 10 ? gearStatsAtLevel(baseStats, (g.upgradeLevel ?? 0) + 1, g.limitBreakPercent ?? 0) : null;
-  const canLimitBreak = ['exotic', 'arcane'].includes(g.rarity);
+  const canLimitBreak = ['exotic', 'arcane'].includes(g.rarity) || (g.slot === 'magic_stone' && g.rarity === 'mythic');
   const nextLimitBreakStats = canLimitBreak && (g.limitBreakPercent ?? 0) < 20 ? gearStatsAtLevel(baseStats, g.upgradeLevel ?? 0, (g.limitBreakPercent ?? 0) + 1) : null;
   return {
     id: g.id,
@@ -796,7 +1076,8 @@ export function gearPublic(g: any) {
     limitBreakCost: canLimitBreak ? { gold: 5_000_000, legendary: 2, mythic: 1, exotic: 0 } : null,
     reforgeCost: rerollCost(g),
     slotRerollCost: g.slot === 'magic_stone' ? null : rerollSlotCost(g),
-    specialAffixes: [],
+    specialAffixes: Array.isArray(g.specialAffixes) ? g.specialAffixes : [],
+    cultivationRevision: g.slot === 'magic_stone' ? Number(g.cultivationRevision ?? 0) : undefined,
     sellValue: gearValue(g),
     generationVersion: g.generationVersion,
     contentVersion: g.contentVersion,
@@ -805,18 +1086,67 @@ export function gearPublic(g: any) {
   };
 }
 
+interface FishInventorySettings {
+  autoLockMasteryFish: boolean;
+  masteryUnlockedFishIds: string[];
+}
+
+async function loadFishInventorySettings(playerId: string): Promise<FishInventorySettings> {
+  const row = (await db.select().from(schema.globalSettings).where(eq(schema.globalSettings.key, `fish-inventory-settings:${playerId}`)))[0];
+  const raw = row?.value && typeof row.value === 'object' ? (row.value as Record<string, unknown>) : null;
+  return {
+    autoLockMasteryFish: raw?.autoLockMasteryFish === true,
+    masteryUnlockedFishIds: Array.isArray(raw?.masteryUnlockedFishIds)
+      ? raw.masteryUnlockedFishIds.filter((id): id is string => typeof id === 'string')
+      : [],
+  };
+}
+
+async function saveFishInventorySettings(playerId: string, settings: FishInventorySettings) {
+  const key = `fish-inventory-settings:${playerId}`;
+  await db.insert(schema.globalSettings).values({ key, value: settings })
+    .onConflictDoUpdate({ target: schema.globalSettings.key, set: { value: settings, updatedAt: new Date() } });
+}
+
+async function loadFishMasteryProtection(playerId: string) {
+  const [settings, targets, progressRows] = await Promise.all([
+    loadFishInventorySettings(playerId),
+    db.select().from(schema.masteryTargets).orderBy(asc(schema.masteryTargets.biomeId), asc(schema.masteryTargets.levelIndex)),
+    db.select().from(schema.playerMasteryProgress).where(eq(schema.playerMasteryProgress.playerId, playerId)),
+  ]);
+  const progressMap = new Map(progressRows.map((row) => [row.targetId, row]));
+  const activeMasteryFishIds = new Set<string>();
+  const seenGroup = new Set<string>();
+  for (const target of targets) {
+    const groupKey = `${target.biomeId}:${target.rarity}`;
+    if (seenGroup.has(groupKey)) continue;
+    const prog = progressMap.get(target.id);
+    if ((prog?.completedLevel ?? 0) >= 1) continue;
+    seenGroup.add(groupKey);
+    activeMasteryFishIds.add(target.fishId);
+  }
+  const unlockedSet = new Set(settings.masteryUnlockedFishIds);
+  return {
+    settings,
+    isMasteryLocked: (fishId: string) =>
+      settings.autoLockMasteryFish && activeMasteryFishIds.has(fishId) && !unlockedSet.has(fishId),
+  };
+}
+
 async function fishInventory(playerId: string) {
-  const [rows, fishDefs, settingsRow] = await Promise.all([
+  const [rows, fishDefs, masteryProtection] = await Promise.all([
     db.select().from(schema.playerInventoryFish).where(eq(schema.playerInventoryFish.playerId, playerId)),
     db.select().from(schema.fish),
-    db.select().from(schema.globalSettings).where(eq(schema.globalSettings.key, `fish-inventory-settings:${playerId}`)),
+    loadFishMasteryProtection(playerId),
   ]);
   const defMap = new Map(fishDefs.map((fish) => [fish.id, fish]));
   const fish = rows
-    .filter((row) => row.quantity > 0 || row.totalCaught > 0)
+    .filter((row) => row.quantity > 0)
     .map((row) => {
       const def = defMap.get(row.fishId);
       const sellPrice = def?.sellPrice ?? 0;
+      const isManuallyLocked = Boolean(row.isLocked);
+      const isMasteryLocked = masteryProtection.isMasteryLocked(row.fishId);
       return {
         fishId: row.fishId,
         biomeId: def?.biomeId ?? null,
@@ -829,14 +1159,13 @@ async function fishInventory(playerId: string) {
         sellPrice,
         totalSellValue: sellPrice * row.quantity,
         titanValueSummary: null,
-        isLocked: row.isLocked,
-        isManuallyLocked: row.isLocked,
-        isMasteryLocked: false,
+        isLocked: isManuallyLocked || isMasteryLocked,
+        isManuallyLocked,
+        isMasteryLocked,
       };
     })
     .sort((a, b) => RARITY_ORDER.indexOf(a.rarity as any) - RARITY_ORDER.indexOf(b.rarity as any));
-  const configured = settingsRow[0]?.value as { autoLockMasteryFish?: boolean } | undefined;
-  return { fish, settings: { autoLockMasteryFish: configured?.autoLockMasteryFish === true } };
+  return { fish, settings: { autoLockMasteryFish: masteryProtection.settings.autoLockMasteryFish } };
 }
 
 async function chestList(playerId: string) {

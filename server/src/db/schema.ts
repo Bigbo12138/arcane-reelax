@@ -165,6 +165,8 @@ export const gearItems = pgTable('gear_items', {
   baseStats: jsonb('base_stats').$type<Record<string, number>>().notNull().default({}),
   upgradeLevel: integer('upgrade_level').notNull().default(0),
   limitBreakPercent: integer('limit_break_percent').notNull().default(0),
+  specialAffixes: jsonb('special_affixes').$type<any[]>().notNull().default([]),
+  cultivationRevision: integer('cultivation_revision').notNull().default(0),
   isEquipped: boolean('is_equipped').notNull().default(false),
   equippedSlot: varchar('equipped_slot', { length: 16 }),
   isMarketListed: boolean('is_market_listed').notNull().default(false),
@@ -400,7 +402,10 @@ export const fishingRuns = pgTable('fishing_runs', {
   partyBonusExperience: bigint('party_bonus_experience', { mode: 'number' }).notNull().default(0),
   endedAt: timestamp('ended_at'),
   endReason: varchar('end_reason', { length: 32 }),
-}, (t) => [index('fishing_runs_player_idx').on(t.playerId)]);
+}, (t) => [
+  index('fishing_runs_player_idx').on(t.playerId),
+  uniqueIndex('fishing_runs_one_running_per_player_idx').on(t.playerId).where(sql`${t.status} = 'running'`),
+]);
 
 export const dailyHarvest = pgTable('daily_harvest', {
   playerId: uuid('player_id').notNull().references(() => players.id, { onDelete: 'cascade' }),
@@ -760,8 +765,13 @@ export const arcaneSacrificeContributions = pgTable('arcane_sacrifice_contributi
   playerId: uuid('player_id').notNull().references(() => players.id),
   resourceType: varchar('resource_type', { length: 16 }).notNull(),
   amount: bigint('amount', { mode: 'number' }).notNull(),
+  inputQuantity: bigint('input_quantity', { mode: 'number' }).notNull().default(0),
+  idempotencyKey: varchar('idempotency_key', { length: 128 }),
   createdAt: timestamp('created_at').notNull().defaultNow(),
-}, (t) => [index('sacrifice_contrib_round_idx').on(t.roundId, t.playerId)]);
+}, (t) => [
+  index('sacrifice_contrib_round_idx').on(t.roundId, t.playerId),
+  uniqueIndex('sacrifice_contrib_player_idemp_idx').on(t.playerId, t.idempotencyKey).where(sql`${t.idempotencyKey} IS NOT NULL`),
+]);
 
 export const globalNotifications = pgTable('global_notifications', {
   id: uuid('id').primaryKey().defaultRandom(),
@@ -817,7 +827,7 @@ export const cdkRedemptions = pgTable('cdk_redemptions', {
   code: varchar('code', { length: 32 }).notNull().references(() => cdkCodes.code),
   playerId: uuid('player_id').notNull().references(() => players.id),
   redeemedAt: timestamp('redeemed_at').notNull().defaultNow(),
-});
+}, (t) => [uniqueIndex('cdk_redemptions_code_player_idx').on(t.code, t.playerId)]);
 
 export const playerLoginLogs = pgTable('player_login_logs', {
   id: uuid('id').primaryKey().defaultRandom(),

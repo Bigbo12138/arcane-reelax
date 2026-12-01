@@ -1,7 +1,9 @@
 import { db } from '../db/client.js';
 import * as schema from '../db/schema.js';
-import { eq, desc, asc, sql } from 'drizzle-orm';
+import { eq, desc, asc, sql, lt } from 'drizzle-orm';
 import { computeLeaderboard } from '../routes/leaderboards.js';
+import { currentWeeklyCycleSequence } from './tournamentScoring.js';
+import { startBotSimulation } from './botSimulation.js';
 
 // Scheduled jobs: leaderboard snapshots, tournament finalization, event rotation.
 
@@ -13,7 +15,7 @@ function chinaDate(d = new Date()): string {
 
 async function regenerateLeaderboards() {
   const today = chinaDate();
-  const categories = ['level', 'gold_balance', 'relic_balance', 'fishing_gold', 'npc_fish_sold_gold', 'fishing_relics', 'attribute:strength', 'attribute:intelligence', 'attribute:luck', 'attribute:endurance', 'total_casts', 'online_casts', 'offline_casts', 'total_fish_caught', 'npc_fish_sold_quantity', 'chests_dropped', 'gear_dropped', 'discovered_fish'];
+  const categories = ['level', 'gold_balance', 'relic_balance', 'fishing_gold', 'npc_fish_sold_gold', 'fishing_relics', 'attribute:strength', 'attribute:intelligence', 'attribute:luck', 'attribute:endurance', 'total_casts', 'online_casts', 'offline_casts', 'total_fish_caught', 'npc_fish_sold_quantity', 'chests_dropped', 'gear_dropped', 'discovered_fish', 'arcane_max_dry_casts'];
   for (const category of categories) {
     const rows = await computeLeaderboard(category, 500);
     const entries = rows.map((r, i) => ({ playerId: r.playerId, rank: i + 1, value: Number(r.value), secondaryValue: Number((r as any).secondaryValue ?? 0) }));
@@ -29,12 +31,18 @@ async function generateScheduledTournaments() {
     .set({ status: 'active' })
     .where(sql`${schema.tournaments.status} = 'scheduled' AND ${schema.tournaments.startAt} <= now() AND ${schema.tournaments.endAt} > now()`);
 
-  const [allTournaments, biomes, fish] = await Promise.all([
+  const [allTournaments, biomes, fish, unlockedBiomeRows] = await Promise.all([
     db.select().from(schema.tournaments).orderBy(asc(schema.tournaments.sequence)),
     db.select().from(schema.biomes).orderBy(asc(schema.biomes.orderIndex)),
     db.select().from(schema.fish),
+    db.selectDistinct({ biomeId: schema.playerBiomes.biomeId })
+      .from(schema.playerBiomes)
+      .where(eq(schema.playerBiomes.isUnlocked, true)),
   ]);
   if (!biomes.length || !fish.length) return;
+  const unlockedBiomeIds = new Set<string>(['b_001', ...unlockedBiomeRows.map((r) => r.biomeId)]);
+  const eligibleBiomes = biomes.filter((b) => unlockedBiomeIds.has(b.id));
+  const biomePool = eligibleBiomes.length > 0 ? eligibleBiomes : [biomes[0]!];
   const pointsByRarity: Record<string, number> = {
     common: 1, uncommon: 2, fine: 5, rare: 10, epic: 25,
     legendary: 50, mythic: 100, exotic: 250, arcane: 500,
@@ -61,7 +69,7 @@ async function generateScheduledTournaments() {
         const key = `${type}:${startAt.getTime()}`;
         if (existing.has(key)) continue;
         sequence += 1;
-        const biome = biomes[(sequence * 7 + (type === 'guild' ? 3 : 0)) % biomes.length];
+        const biome = biomePool[(sequence * 7 + (type === 'guild' ? 3 : 0)) % biomePool.length];
         const fishByRarity = new Map<string, typeof schema.fish.$inferSelect>();
         for (const fishDefinition of fish.filter((entry) => entry.biomeId === biome.id)) {
           if (!fishByRarity.has(fishDefinition.rarity)) fishByRarity.set(fishDefinition.rarity, fishDefinition);
@@ -87,30 +95,174 @@ async function generateScheduledTournaments() {
   console.log('[job] tournament schedule ready', scheduledCount);
 }
 
+function personalTournamentRewardForRank(rank: number) {
+  if (rank === 1) return { gold: 500_000, relics: 300, fragments: 30 };
+  if (rank === 2) return { gold: 300_000, relics: 200, fragments: 20 };
+  if (rank === 3) return { gold: 200_000, relics: 120, fragments: 12 };
+  if (rank <= 10) return { gold: 100_000, relics: 60, fragments: 6 };
+  return { gold: 30_000, relics: 20, fragments: 2 };
+}
+
+function guildTournamentRewardForRank(rank: number) {
+  if (rank === 1) return { treasuryGold: 2_000_000, guildExp: 5000, memberGold: 300_000, memberRelics: 200, memberFragments: 20 };
+  if (rank === 2) return { treasuryGold: 1_200_000, guildExp: 3000, memberGold: 200_000, memberRelics: 120, memberFragments: 12 };
+  if (rank === 3) return { treasuryGold: 800_000, guildExp: 2000, memberGold: 120_000, memberRelics: 80, memberFragments: 8 };
+  return { treasuryGold: 300_000, guildExp: 1000, memberGold: 50_000, memberRelics: 30, memberFragments: 3 };
+}
+
+function weeklyRewardForRank(rank: number) {
+  if (rank === 1) return { medalId: 'weekly_gold', relics: 500, fragments: 50 };
+  if (rank === 2) return { medalId: 'weekly_silver', relics: 350, fragments: 35 };
+  if (rank === 3) return { medalId: 'weekly_bronze', relics: 250, fragments: 25 };
+  if (rank <= 5) return { medalId: 'weekly_iron', relics: 150, fragments: 15 };
+  if (rank <= 10) return { medalId: 'weekly_stone', relics: 80, fragments: 8 };
+  return { medalId: 'weekly_wood', relics: 40, fragments: 4 };
+}
+
 async function finalizeEndedTournaments() {
-  const now = new Date();
   const ended = await db.select().from(schema.tournaments).where(sql`${schema.tournaments.status} = 'active' AND ${schema.tournaments.endAt} <= now()`);
   for (const t of ended) {
-    // compute rankings
     const regs = await db.select().from(schema.tournamentRegistrations).where(eq(schema.tournamentRegistrations.tournamentId, t.id));
-    const sorted = regs.sort((a, b) => Number(b.score) - Number(a.score));
     await db.transaction(async (tx) => {
-      await tx.update(schema.tournaments).set({ status: 'completed' }).where(eq(schema.tournaments.id, t.id));
-      for (let i = 0; i < sorted.length; i++) {
-        await tx.update(schema.tournamentRegistrations).set({ rank: i + 1 }).where(eq(schema.tournamentRegistrations.id, sorted[i].id));
-        if (i === 0 && t.type === 'personal') {
-          // top1 gets a trophy? original awards medals/trophies; keep simple: mark participation stat
-          await tx.update(schema.playerStats).set({ personalTournaments: sql`${schema.playerStats.personalTournaments} + 1` }).where(eq(schema.playerStats.playerId, sorted[i].playerId));
+      // Guard against duplicate settlement
+      const [marked] = await tx.update(schema.tournaments)
+        .set({ status: 'completed' })
+        .where(sql`${schema.tournaments.id} = ${t.id} AND ${schema.tournaments.status} = 'active'`)
+        .returning();
+      if (!marked) return;
+
+      if (t.type === 'personal') {
+        const byGroup = new Map<string, typeof regs>();
+        for (const reg of regs) {
+          const g = reg.groupId || 'rookie';
+          const list = byGroup.get(g) ?? [];
+          list.push(reg);
+          byGroup.set(g, list);
+        }
+        for (const [, groupRegs] of byGroup) {
+          const sorted = [...groupRegs].sort((a, b) => Number(b.score) - Number(a.score));
+          for (let i = 0; i < sorted.length; i++) {
+            const rank = i + 1;
+            const reg = sorted[i];
+            await tx.update(schema.tournamentRegistrations).set({ rank }).where(eq(schema.tournamentRegistrations.id, reg.id));
+            const reward = personalTournamentRewardForRank(rank);
+            await tx.update(schema.players).set({
+              gold: sql`${schema.players.gold} + ${reward.gold}`,
+              relics: sql`${schema.players.relics} + ${reward.relics}`,
+              fragments: sql`${schema.players.fragments} + ${reward.fragments}`,
+            }).where(eq(schema.players.id, reg.playerId));
+            await tx.insert(schema.playerStats).values({
+              playerId: reg.playerId,
+              personalTournaments: 1,
+            }).onConflictDoUpdate({
+              target: [schema.playerStats.playerId],
+              set: { personalTournaments: sql`${schema.playerStats.personalTournaments} + 1` },
+            });
+            if (rank === 1) {
+              await tx.insert(schema.playerTrophies).values({
+                playerId: reg.playerId,
+                trophyId: 'arcane_chaser',
+              }).onConflictDoNothing();
+            }
+          }
+        }
+      } else if (t.type === 'guild') {
+        const sorted = [...regs].sort((a, b) => Number(b.score) - Number(a.score));
+        for (let i = 0; i < sorted.length; i++) {
+          const rank = i + 1;
+          const reg = sorted[i];
+          await tx.update(schema.tournamentRegistrations).set({ rank }).where(eq(schema.tournamentRegistrations.id, reg.id));
+          if (!reg.guildId) continue;
+          const reward = guildTournamentRewardForRank(rank);
+          await tx.update(schema.guilds).set({
+            treasuryGold: sql`${schema.guilds.treasuryGold} + ${reward.treasuryGold}`,
+            experience: sql`${schema.guilds.experience} + ${reward.guildExp}`,
+          }).where(eq(schema.guilds.id, reg.guildId));
+          const members = await tx.select().from(schema.guildMembers).where(eq(schema.guildMembers.guildId, reg.guildId));
+          for (const member of members) {
+            await tx.update(schema.players).set({
+              gold: sql`${schema.players.gold} + ${reward.memberGold}`,
+              relics: sql`${schema.players.relics} + ${reward.memberRelics}`,
+              fragments: sql`${schema.players.fragments} + ${reward.memberFragments}`,
+            }).where(eq(schema.players.id, member.playerId));
+            await tx.insert(schema.playerStats).values({
+              playerId: member.playerId,
+              guildTournaments: 1,
+            }).onConflictDoUpdate({
+              target: [schema.playerStats.playerId],
+              set: { guildTournaments: sql`${schema.playerStats.guildTournaments} + 1` },
+            });
+          }
         }
       }
     });
-    console.log('[job] tournament finalized:', t.id);
+    console.log('[job] tournament finalized with rewards:', t.type, t.id, 'participants:', regs.length);
+  }
+}
+
+async function finalizeEndedWeeklyTournaments() {
+  const currentCycle = currentWeeklyCycleSequence();
+  const pastEvents = await db.select({
+    cycleSequence: schema.weeklyTournamentCatchEvents.cycleSequence,
+    groupPublicId: schema.weeklyTournamentCatchEvents.groupPublicId,
+    playerId: schema.weeklyTournamentCatchEvents.playerId,
+    points: schema.weeklyTournamentCatchEvents.points,
+  })
+    .from(schema.weeklyTournamentCatchEvents)
+    .where(lt(schema.weeklyTournamentCatchEvents.cycleSequence, currentCycle));
+
+  if (!pastEvents.length) return;
+
+  const byCycle = new Map<number, Map<number, Map<string, number>>>();
+  for (const ev of pastEvents) {
+    const groups = byCycle.get(ev.cycleSequence) ?? new Map<number, Map<string, number>>();
+    const scores = groups.get(ev.groupPublicId) ?? new Map<string, number>();
+    scores.set(ev.playerId, (scores.get(ev.playerId) ?? 0) + Number(ev.points ?? 0));
+    groups.set(ev.groupPublicId, scores);
+    byCycle.set(ev.cycleSequence, groups);
+  }
+
+  for (const [cycleSeq, groups] of byCycle) {
+    const settledKey = `weekly-settled:${cycleSeq}`;
+    const already = (await db.select().from(schema.globalSettings).where(eq(schema.globalSettings.key, settledKey)))[0];
+    if (already) continue;
+
+    await db.transaction(async (tx) => {
+      const checkAgain = (await tx.select().from(schema.globalSettings).where(eq(schema.globalSettings.key, settledKey)))[0];
+      if (checkAgain) return;
+      await tx.insert(schema.globalSettings).values({ key: settledKey, value: { settledAt: new Date().toISOString() } });
+
+      for (const [, scores] of groups) {
+        const sorted = [...scores.entries()].sort((a, b) => b[1] - a[1]);
+        for (let i = 0; i < sorted.length; i++) {
+          const rank = i + 1;
+          const [playerId] = sorted[i];
+          const reward = weeklyRewardForRank(rank);
+          await tx.insert(schema.playerWeeklyMedals).values({
+            playerId,
+            medalId: reward.medalId,
+            cycleSequence: cycleSeq,
+            rank,
+          }).onConflictDoNothing();
+          await tx.update(schema.players).set({
+            relics: sql`${schema.players.relics} + ${reward.relics}`,
+            fragments: sql`${schema.players.fragments} + ${reward.fragments}`,
+          }).where(eq(schema.players.id, playerId));
+        }
+      }
+    });
+    console.log('[job] weekly tournament finalized with medals & rewards for cycle:', cycleSeq);
   }
 }
 
 async function rotateEvents() {
-  // if no open round today and completed < 2, open next round
+  // close stale open rounds from previous days
   const today = chinaDate();
+  await db.update(schema.arcaneSacrificeRounds)
+    .set({ status: 'closed', completedAt: new Date() })
+    .where(sql`${schema.arcaneSacrificeRounds.status} = 'open' AND ${schema.arcaneSacrificeRounds.dayDate} < ${today}`);
+
+  // if no open round today and completed < 2, open next round
   const rounds = await db.select().from(schema.arcaneSacrificeRounds).where(eq(schema.arcaneSacrificeRounds.dayDate, today)).orderBy(desc(schema.arcaneSacrificeRounds.roundNumber));
   const open = rounds.filter((r) => r.status === 'open');
   const completed = rounds.filter((r) => r.status === 'completed');
@@ -145,13 +297,15 @@ export function startScheduledJobs() {
     try {
       await generateScheduledTournaments();
       await finalizeEndedTournaments();
+      await finalizeEndedWeeklyTournaments();
     } catch (e) { console.error('[job] tournament error', e); }
     try {
       await rotateEvents();
     } catch (e) { console.error('[job] event error', e); }
   };
+  startBotSimulation();
   // every 10 minutes
   setInterval(run, 10 * 60 * 1000);
-  // run once shortly after boot
-  setTimeout(run, 5000);
+  // run once shortly after boot (after initial bot bootstrap)
+  setTimeout(run, 12000);
 }

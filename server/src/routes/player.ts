@@ -7,6 +7,9 @@ import { requireAuth, requireAuthOrNull } from '../services/auth.js';
 import { AppError } from '../util/errors.js';
 import { loadPlayerContext } from '../services/playerState.js';
 import { buildSession } from './auth.js';
+import { computePlayerRankings } from './leaderboards.js';
+import { withPlayerLock } from '../services/playerLock.js';
+import { isPlayerAllowedForMarket } from '../services/qqWhitelist.js';
 
 export async function registerPlayerRoutes(app: FastifyInstance) {
   app.get('/api/players/:publicId', async (req, reply) => {
@@ -15,13 +18,15 @@ export async function registerPlayerRoutes(app: FastifyInstance) {
     const player = (await db.select().from(schema.players).where(eq(schema.players.publicId, publicId)))[0];
     if (!player) throw new AppError('PLAYER_NOT_FOUND', '玩家不存在。', 404);
 
-    const [avatar, title, guildMember, showcaseFish, showcaseAch, inventory] = await Promise.all([
+    const [avatar, title, guildMember, showcaseFish, showcaseAch, inventory, achDefs, allTitles] = await Promise.all([
       db.select().from(schema.avatars).where(eq(schema.avatars.id, player.avatarId)),
       player.equippedTitleId ? db.select().from(schema.titles).where(eq(schema.titles.id, player.equippedTitleId)) : Promise.resolve([]),
       db.select().from(schema.guildMembers).where(eq(schema.guildMembers.playerId, player.id)),
       db.select().from(schema.playerInventoryFish).where(eq(schema.playerInventoryFish.playerId, player.id)),
       db.select().from(schema.playerAchievements).where(eq(schema.playerAchievements.playerId, player.id)),
       db.select().from(schema.fish),
+      db.select().from(schema.achievementDefinitions),
+      db.select().from(schema.titles),
     ]);
 
     let guildTag: string | null = null;
@@ -39,15 +44,42 @@ export async function registerPlayerRoutes(app: FastifyInstance) {
       return def ? { fishId: id, name: def.name, rarity: def.rarity, imagePath: def.imagePath, quantity: inv?.quantity ?? 0 } : null;
     }).filter(Boolean);
 
-    const achShowcase = (player.achievementShowcaseIds ?? []).map((id) => {
-      const rec = showcaseAch.find((a) => a.achievementId === id);
-      const def = (rec?.status ?? '') === '' ? null : null;
-      void def;
-      return rec && rec.status === 'claimed' ? { achievementId: id } : null;
-    }).filter(Boolean);
+    const achDefMap = new Map(achDefs.map((d) => [d.id, d]));
+    const titleObjMap = new Map(allTitles.map((t) => [t.id, t]));
+    const showcasedAchievements = (player.achievementShowcaseIds ?? []).map((id) => {
+      const rec = showcaseAch.find((a) => a.achievementId === id && a.status === 'claimed');
+      const def = achDefMap.get(id);
+      if (!rec || !def) return null;
+      const t = def.titleId ? titleObjMap.get(def.titleId) : null;
+      return {
+        id: def.id,
+        achievementId: def.id,
+        name: def.name,
+        description: def.description,
+        claimedAt: (rec.claimedAt ?? player.createdAt).toISOString(),
+        title: t ? {
+          id: t.id,
+          name: t.name,
+          imagePath: t.imagePath,
+          description: t.description,
+          style: t.textColor ? {
+            textColor: t.textColor,
+            backgroundColor: t.backgroundColor,
+            borderColor: t.borderColor,
+            borderEffect: t.borderEffect,
+          } : undefined,
+        } : null,
+      };
+    }).filter((x): x is NonNullable<typeof x> => Boolean(x));
 
     const ctx = await loadPlayerContext(player.id);
     const currentBiome = (await db.select().from(schema.biomes).where(eq(schema.biomes.id, player.currentBiomeId)))[0];
+    const rarityNames: Record<string, string> = {
+      common: '普通', uncommon: '罕见', fine: '精良', rare: '稀有', epic: '史诗',
+      legendary: '传说', mythic: '神话', exotic: '奇异', arcane: '奥秘',
+    };
+    const biomesAll = await db.select().from(schema.biomes);
+    const biomeNameMap = new Map(biomesAll.map((b) => [b.id, b.name]));
 
     return {
       identity: {
@@ -62,7 +94,14 @@ export async function registerPlayerRoutes(app: FastifyInstance) {
         nameStyle: { mode: player.nameStyleMode, colors: player.nameStyleColors ?? [], angle: player.nameStyleAngle ?? undefined },
         equippedFishShowcaseId: player.equippedFishShowcaseId,
         fishShowcase,
-        achievementShowcase: achShowcase,
+        achievementShowcase: showcasedAchievements.map((a) => ({
+          achievementId: a.id,
+          id: a.id,
+          name: a.name,
+          description: a.description,
+          claimedAt: a.claimedAt,
+          title: a.title,
+        })),
       },
       isSelf: authPlayer?.id === player.id,
       registeredAt: player.createdAt.toISOString(),
@@ -85,8 +124,22 @@ export async function registerPlayerRoutes(app: FastifyInstance) {
           { type: 'arcane_researcher', name: '奥术研究员', count: 0, bonusPerTrophy: 2 },
         ], totalStatBonus: 0 },
       },
-      achievements: [],
-      fish: fishShowcase.map((item: any) => { const def = inventory.find((f) => f.id === item.fishId); return { id: item.fishId, name: item.name, rarity: item.rarity, rarityName: item.rarity, imagePath: item.imagePath, biomeId: def?.biomeId ?? player.currentBiomeId, biomeName: currentBiome?.name ?? '', totalCaught: item.quantity }; }),
+      achievements: showcasedAchievements,
+      fish: fishShowcase.map((item: any) => {
+        const def = inventory.find((f) => f.id === item.fishId);
+        const invRec = showcaseFish.find((x) => x.fishId === item.fishId);
+        const bId = def?.biomeId ?? player.currentBiomeId;
+        return {
+          id: item.fishId,
+          name: item.name,
+          rarity: item.rarity,
+          rarityName: rarityNames[item.rarity] ?? item.rarity,
+          imagePath: item.imagePath,
+          biomeId: bId,
+          biomeName: biomeNameMap.get(bId) ?? currentBiome?.name ?? '',
+          totalCaught: invRec?.totalCaught ?? item.quantity,
+        };
+      }),
       worldBossCollections: { registeredCount: 0, sets: [] },
       stats: ctx.stats,
       catches: {
@@ -101,27 +154,41 @@ export async function registerPlayerRoutes(app: FastifyInstance) {
   });
 
   app.get('/api/players/:publicId/statistics', async (req, reply) => {
+    await requireAuthOrNull(req, reply);
     const publicId = Number((req.params as any).publicId);
     const player = (await db.select().from(schema.players).where(eq(schema.players.publicId, publicId)))[0];
     if (!player) throw new AppError('PLAYER_NOT_FOUND', '玩家不存在。', 404);
-    const [stats, weatherCasts, baitCasts, biomeCasts, inv, fishRows] = await Promise.all([
+
+    const [stats, weatherCasts, inv, fishRows, runs, weatherDefs, rankings] = await Promise.all([
       db.select().from(schema.playerStats).where(eq(schema.playerStats.playerId, player.id)),
       db.select().from(schema.playerWeatherCasts).where(eq(schema.playerWeatherCasts.playerId, player.id)),
-      db.select().from(schema.playerBaitCasts).where(eq(schema.playerBaitCasts.playerId, player.id)),
-      db.select().from(schema.playerBiomeCasts).where(eq(schema.playerBiomeCasts.playerId, player.id)),
       db.select().from(schema.playerInventoryFish).where(eq(schema.playerInventoryFish.playerId, player.id)),
       db.select().from(schema.fish),
+      db.select().from(schema.fishingRuns).where(eq(schema.fishingRuns.playerId, player.id)),
+      db.select().from(schema.weather).orderBy(schema.weather.orderIndex),
+      computePlayerRankings(player.id),
     ]);
     const st = stats[0];
     const discovered = inv.filter((x) => x.totalCaught > 0).length;
-    const runs = await db.select().from(schema.fishingRuns).where(eq(schema.fishingRuns.playerId, player.id));
-    const fishingGold = runs.reduce((sum, r) => sum + r.batchGold, 0);
-    const fishingExperience = runs.reduce((sum, r) => sum + r.batchExperience, 0);
+    const fishingGold = runs.reduce((sum, r) => sum + Number(r.batchGold ?? 0), 0);
+    const fishingExperience = runs.reduce((sum, r) => sum + Number(r.batchExperience ?? 0), 0);
+
+    let runsRelicDrops = 0;
+    for (const r of runs) {
+      const resultsArr = Array.isArray(r.results) ? (r.results as any[]) : [];
+      let inResults = 0;
+      for (const item of resultsArr) {
+        if ((item?.relics ?? 0) > 0) inResults += 1;
+      }
+      runsRelicDrops += Math.max(inResults, Number(r.batchRelics ?? 0) > 0 && inResults === 0 ? Number(r.batchRelics) : inResults);
+    }
+    const relicDropCount = Math.max(Number(player.totalRelicDrops ?? 0), runsRelicDrops);
+
     const wMap = new Map(weatherCasts.map((x) => [x.weatherId, x.casts]));
-    const bMap = new Map(baitCasts.map((x) => [x.baitId, x.casts]));
-    const bcMap = new Map(biomeCasts.map((x) => [x.biomeId, x.casts]));
-    const weatherDefs = await db.select().from(schema.weather).orderBy(schema.weather.orderIndex);
+    const fishRarityById = new Map(fishRows.map((f) => [f.id, f.rarity]));
+
     return {
+      rankings,
       totals: {
         totalCasts: player.totalCasts,
         onlineCasts: st?.onlineCasts ?? 0,
@@ -132,7 +199,7 @@ export async function registerPlayerRoutes(app: FastifyInstance) {
         fishpediaPercentage: Math.round((discovered / Math.max(1, fishRows.length)) * 10000) / 100,
         fishingGold,
         fishingExperience,
-        relicDropCount: 0,
+        relicDropCount,
         relicQuantity: player.totalRelicQuantity,
         chestsDropped: player.totalChestsDropped,
         gearDropped: player.totalGearDropped,
@@ -145,7 +212,7 @@ export async function registerPlayerRoutes(app: FastifyInstance) {
       rarities: ['common', 'uncommon', 'fine', 'rare', 'epic', 'legendary', 'mythic', 'exotic', 'arcane'].map((r) => ({
         rarity: r,
         name: ({ common: '普通', uncommon: '罕见', fine: '精良', rare: '稀有', epic: '史诗', legendary: '传说', mythic: '神话', exotic: '奇异', arcane: '奥秘' } as Record<string, string>)[r],
-        fishCaught: inv.filter((x) => x.totalCaught > 0 && fishRows.find((f) => f.id === x.fishId)?.rarity === r).reduce((sum, x) => sum + x.totalCaught, 0),
+        fishCaught: inv.filter((x) => x.totalCaught > 0 && fishRarityById.get(x.fishId) === r).reduce((sum, x) => sum + x.totalCaught, 0),
       })),
       serverTime: new Date().toISOString(),
     };
@@ -157,21 +224,37 @@ export async function registerPlayerRoutes(app: FastifyInstance) {
   });
 
   app.put('/api/player-profile/nickname', async (req, reply) => {
-    const player = await requireAuth(req, reply);
+    const authPlayer = await requireAuth(req, reply);
     const nickname = z.string().trim().min(2).max(24).parse((req.body as any)?.nickname);
-    const taken = await db.select().from(schema.players).where(eq(schema.players.nickname, nickname));
-    if (taken.length && taken[0].id !== player.id) throw new AppError('NICKNAME_TAKEN', '该角色名已被使用。');
-    const renameCost = 750;
-    if (player.relics < renameCost) throw new AppError('INSUFFICIENT_RELICS', '遗物不足，无法修改角色名。');
-    const updated = (await db.update(schema.players).set({
-      nickname,
-      relics: sql`${schema.players.relics} - ${renameCost}`,
-    }).where(eq(schema.players.id, player.id)).returning())[0];
+
+    const updated = await withPlayerLock(authPlayer.id, async (tx) => {
+      const taken = await tx.select().from(schema.players).where(eq(schema.players.nickname, nickname));
+      if (taken.length && taken[0].id !== authPlayer.id) throw new AppError('NICKNAME_TAKEN', '该角色名已被使用。');
+
+      const renameKey = `player-rename-count:${authPlayer.id}`;
+      const renameRow = (await tx.select().from(schema.globalSettings).where(eq(schema.globalSettings.key, renameKey)))[0];
+      const usedCount = Number(renameRow?.value ?? 0);
+      const renameCost = usedCount < 1 ? 0 : 750;
+
+      const [row] = renameCost > 0
+        ? await tx.update(schema.players).set({
+            nickname,
+            relics: sql`${schema.players.relics} - ${renameCost}`,
+          }).where(and(eq(schema.players.id, authPlayer.id), sql`${schema.players.relics} >= ${renameCost}`)).returning()
+        : await tx.update(schema.players).set({ nickname }).where(eq(schema.players.id, authPlayer.id)).returning();
+      if (!row) throw new AppError('INSUFFICIENT_RELICS', '遗物不足，无法修改角色名。');
+
+      await tx.insert(schema.globalSettings)
+        .values({ key: renameKey, value: usedCount + 1 })
+        .onConflictDoUpdate({ target: schema.globalSettings.key, set: { value: usedCount + 1, updatedAt: new Date() } });
+      return row;
+    });
+
     const session = await buildSession(updated);
     return {
       identity: session.publicIdentity,
       player: session.player,
-      nextRenameCost: renameCost,
+      nextRenameCost: 750,
       relics: session.player.relics,
       serverTime: session.serverTime,
     };
@@ -180,8 +263,12 @@ export async function registerPlayerRoutes(app: FastifyInstance) {
   app.put('/api/player-profile/avatar', async (req, reply) => {
     const player = await requireAuth(req, reply);
     const avatarId = String((req.body as any)?.avatarId ?? '');
-    const owned = await db.select().from(schema.playerAvatars).where(and(eq(schema.playerAvatars.playerId, player.id), eq(schema.playerAvatars.avatarId, avatarId)));
-    if (!owned.length) throw new AppError('AVATAR_NOT_OWNED', '尚未解锁该头像。');
+    const avatar = (await db.select().from(schema.avatars).where(eq(schema.avatars.id, avatarId)))[0];
+    if (!avatar) throw new AppError('AVATAR_NOT_FOUND', '头像不存在。');
+    if (avatar.source !== 'base') {
+      const owned = await db.select().from(schema.playerAvatars).where(and(eq(schema.playerAvatars.playerId, player.id), eq(schema.playerAvatars.avatarId, avatarId)));
+      if (!owned.length) throw new AppError('AVATAR_NOT_OWNED', '尚未解锁该头像。');
+    }
     await db.update(schema.players).set({ avatarId }).where(eq(schema.players.id, player.id));
     return { identity: await publicIdentity(player.id), serverTime: new Date().toISOString() };
   });
@@ -200,7 +287,7 @@ export async function registerPlayerRoutes(app: FastifyInstance) {
   });
 
   app.put('/api/player-profile/name-style', async (req, reply) => {
-    const player = await requireAuth(req, reply);
+    const authPlayer = await requireAuth(req, reply);
     const body = z.object({
       mode: z.enum(['default', 'solid', 'gradient']),
       color: z.string().optional(),
@@ -210,16 +297,21 @@ export async function registerPlayerRoutes(app: FastifyInstance) {
     const cost = body.mode === 'gradient'
       ? 2500 + Math.max(0, (body.colors?.length ?? 2) - 2) * 500
       : body.mode === 'solid' ? 1500 : 0;
-    const p = (await db.select().from(schema.players).where(eq(schema.players.id, player.id)))[0];
-    if (p.relics < cost) throw new AppError('INSUFFICIENT_RELICS', '遗物不足。');
-    const updated = (await db.update(schema.players).set({
-      relics: sql`${schema.players.relics} - ${cost}`,
-      nameStyleMode: body.mode,
-      nameStyleColors: body.mode === 'default' ? [] : body.mode === 'gradient' ? (body.colors ?? []) : body.color ? [body.color] : [],
-      nameStyleAngle: body.mode === 'gradient' ? (body.angle ?? 180) : null,
-    }).where(eq(schema.players.id, player.id)).returning())[0];
+
+    const updated = await withPlayerLock(authPlayer.id, async (tx) => {
+      const [row] = await tx.update(schema.players).set({
+        relics: sql`${schema.players.relics} - ${cost}`,
+        nameStyleMode: body.mode,
+        nameStyleColors: body.mode === 'default' ? [] : body.mode === 'gradient' ? (body.colors ?? []) : body.color ? [body.color] : [],
+        nameStyleAngle: body.mode === 'gradient' ? (body.angle ?? 180) : null,
+      }).where(and(eq(schema.players.id, authPlayer.id), sql`${schema.players.relics} >= ${cost}`)).returning();
+      if (!row) throw new AppError('INSUFFICIENT_RELICS', '遗物不足。');
+      return row;
+    });
+
     const session = await buildSession(updated);
-    return { identity: session.publicIdentity, player: session.player, nextRenameCost: 750, relics: session.player.relics, serverTime: session.serverTime };
+    const nextRenameCost = await getNextRenameCost(updated.id);
+    return { identity: session.publicIdentity, player: session.player, nextRenameCost, relics: session.player.relics, serverTime: session.serverTime };
   });
 
   app.put('/api/player-profile/fish-showcase', async (req, reply) => {
@@ -231,7 +323,12 @@ export async function registerPlayerRoutes(app: FastifyInstance) {
     if (uniqueFishIds.some((id) => !ownedIds.has(id))) throw new AppError('FISH_NOT_OWNED', '只能展示已钓获的鱼。');
     await db.update(schema.players).set({ showcaseFishIds: uniqueFishIds }).where(eq(schema.players.id, player.id));
     const settings = await playerProfileSettings(player.id);
-    return { fishShowcase: uniqueFishIds, fish: settings.fish, serverTime: new Date().toISOString() };
+    const selectedMap = new Map(settings.fish.map((f) => [f.id, f]));
+    return {
+      fishShowcase: uniqueFishIds,
+      fish: uniqueFishIds.map((id) => selectedMap.get(id)).filter(Boolean),
+      serverTime: new Date().toISOString(),
+    };
   });
 
   app.put('/api/player-profile/achievement-showcase', async (req, reply) => {
@@ -246,7 +343,12 @@ export async function registerPlayerRoutes(app: FastifyInstance) {
     if (uniqueIds.some((id) => !claimedIds.has(id))) throw new AppError('ACHIEVEMENT_NOT_CLAIMED', '只能展示已领取的成就。');
     await db.update(schema.players).set({ achievementShowcaseIds: uniqueIds }).where(eq(schema.players.id, player.id));
     const settings = await playerProfileSettings(player.id);
-    return { achievementShowcase: uniqueIds, achievements: settings.achievements, serverTime: new Date().toISOString() };
+    const achMap = new Map(settings.achievements.map((a) => [a.id, a]));
+    return {
+      achievementShowcase: uniqueIds,
+      achievements: uniqueIds.map((id) => achMap.get(id)).filter(Boolean),
+      serverTime: new Date().toISOString(),
+    };
   });
 
   app.put('/api/player-profile/settings', async (req, reply) => {
@@ -265,38 +367,48 @@ export async function registerPlayerRoutes(app: FastifyInstance) {
     });
     const allocation = allocationSchema.parse(req.body as any);
     const total = allocation.strength + allocation.intelligence + allocation.luck + allocation.endurance;
-    if (total > player.unspentStatPoints) throw new AppError('INSUFFICIENT_STAT_POINTS', '属性点不足。');
     if (total === 0) {
       const session = await buildSession(player);
       return { player: session.player, serverTime: session.serverTime };
     }
 
-    const updated = (await db.update(schema.players).set({
-      baseStrength: sql`${schema.players.baseStrength} + ${allocation.strength}`,
-      baseIntelligence: sql`${schema.players.baseIntelligence} + ${allocation.intelligence}`,
-      baseLuck: sql`${schema.players.baseLuck} + ${allocation.luck}`,
-      baseEndurance: sql`${schema.players.baseEndurance} + ${allocation.endurance}`,
-      unspentStatPoints: sql`${schema.players.unspentStatPoints} - ${total}`,
-    }).where(and(eq(schema.players.id, player.id), sql`${schema.players.unspentStatPoints} >= ${total}`)).returning())[0];
-    if (!updated) throw new AppError('INSUFFICIENT_STAT_POINTS', '属性点不足。');
+    const updated = await withPlayerLock(player.id, async (tx) => {
+      const [row] = await tx.update(schema.players).set({
+        baseStrength: sql`${schema.players.baseStrength} + ${allocation.strength}`,
+        baseIntelligence: sql`${schema.players.baseIntelligence} + ${allocation.intelligence}`,
+        baseLuck: sql`${schema.players.baseLuck} + ${allocation.luck}`,
+        baseEndurance: sql`${schema.players.baseEndurance} + ${allocation.endurance}`,
+        unspentStatPoints: sql`${schema.players.unspentStatPoints} - ${total}`,
+      }).where(and(eq(schema.players.id, player.id), sql`${schema.players.unspentStatPoints} >= ${total}`)).returning();
+      if (!row) throw new AppError('INSUFFICIENT_STAT_POINTS', '属性点不足。');
+      return row;
+    });
+
     const session = await buildSession(updated);
     return { player: session.player, serverTime: session.serverTime };
   });
 
   app.post('/api/player/stats/reset', async (req, reply) => {
-    const player = await requireAuth(req, reply);
+    const authPlayer = await requireAuth(req, reply);
     const meta = (await db.select().from(schema.contentMeta))[0];
     const cost = meta?.statResetCostGold ?? 10000;
-    if (player.gold < cost) throw new AppError('INSUFFICIENT_GOLD', '金币不足。');
-    const allocated = (player.baseStrength + player.baseIntelligence + player.baseLuck + player.baseEndurance) - 100;
-    await db.transaction(async (tx) => {
-      await tx.update(schema.players).set({
+
+    const updated = await withPlayerLock(authPlayer.id, async (tx) => {
+      const p = (await tx.select().from(schema.players).where(eq(schema.players.id, authPlayer.id)))[0];
+      if (!p) throw new AppError('PLAYER_NOT_FOUND', '玩家不存在。', 404);
+      const allocated = (p.baseStrength + p.baseIntelligence + p.baseLuck + p.baseEndurance) - 100;
+      const [row] = await tx.update(schema.players).set({
         gold: sql`${schema.players.gold} - ${cost}`,
-        baseStrength: 0, baseIntelligence: 0, baseLuck: 0, baseEndurance: 100,
+        baseStrength: 0,
+        baseIntelligence: 0,
+        baseLuck: 0,
+        baseEndurance: 100,
         unspentStatPoints: sql`${schema.players.unspentStatPoints} + ${Math.max(0, allocated)}`,
-      }).where(eq(schema.players.id, player.id));
+      }).where(and(eq(schema.players.id, authPlayer.id), sql`${schema.players.gold} >= ${cost}`)).returning();
+      if (!row) throw new AppError('INSUFFICIENT_GOLD', '金币不足。');
+      return row;
     });
-    const updated = (await db.select().from(schema.players).where(eq(schema.players.id, player.id)))[0];
+
     const session = await buildSession(updated);
     return { player: session.player, serverTime: session.serverTime };
   });
@@ -316,7 +428,13 @@ export async function registerPlayerRoutes(app: FastifyInstance) {
   app.get('/api/account', async (req, reply) => {
     const player = await requireAuth(req, reply);
     const account = (await db.select().from(schema.accounts).where(eq(schema.accounts.id, player.accountId)))[0];
-    return { email: account.email, serverTime: new Date().toISOString() };
+    const qqAllowed = await isPlayerAllowedForMarket(player.accountId);
+    return {
+      email: account.email,
+      emailVerified: qqAllowed,
+      emailVerifiedAt: qqAllowed ? account.createdAt.toISOString() : null,
+      serverTime: new Date().toISOString(),
+    };
   });
 }
 
@@ -372,17 +490,33 @@ async function playerProfileSettings(playerId: string) {
   const avatars = allAvatars
     .filter((avatar) => avatar.source === 'base' || ownedAvatarIds.has(avatar.id))
     .map((avatar) => ({ id: avatar.id, name: avatar.name, imagePath: avatar.imagePath, source: avatar.source }));
-  const titleMap = new Map(allTitles.map((title) => [title.id, title.name]));
+  const titleObjMap = new Map(allTitles.map((title) => [title.id, title]));
   const progressMap = new Map(progress.filter((row) => row.status === 'claimed').map((row) => [row.achievementId, row]));
   const achievements = definitions
     .filter((definition) => progressMap.has(definition.id))
-    .map((definition) => ({
-      id: definition.id,
-      name: definition.name,
-      description: definition.description,
-      title: definition.titleId ? { id: definition.titleId, name: titleMap.get(definition.titleId) ?? definition.titleId } : null,
-      isSelected: (player.achievementShowcaseIds ?? []).includes(definition.id),
-    }));
+    .map((definition) => {
+      const rec = progressMap.get(definition.id);
+      const t = definition.titleId ? titleObjMap.get(definition.titleId) : null;
+      return {
+        id: definition.id,
+        name: definition.name,
+        description: definition.description,
+        claimedAt: (rec?.claimedAt ?? player.createdAt).toISOString(),
+        title: t ? {
+          id: t.id,
+          name: t.name,
+          imagePath: t.imagePath,
+          description: t.description,
+          style: t.textColor ? {
+            textColor: t.textColor,
+            backgroundColor: t.backgroundColor,
+            borderColor: t.borderColor,
+            borderEffect: t.borderEffect,
+          } : undefined,
+        } : null,
+        isSelected: (player.achievementShowcaseIds ?? []).includes(definition.id),
+      };
+    });
   const fishDefMap = new Map(fishDefinitions.map((fish) => [fish.id, fish]));
   const biomeMap = new Map(biomes.map((biome) => [biome.id, biome.name]));
   const rarityNames: Record<string, string> = {
@@ -412,13 +546,18 @@ async function playerProfileSettings(playerId: string) {
     titles: titleState.titles,
     achievements,
     fish,
-    nextRenameCost: 750,
+    nextRenameCost: await getNextRenameCost(player.id),
     relics: player.relics,
     nameStyle: identity.nameStyle,
     achievementShowcase: player.achievementShowcaseIds ?? [],
     fishShowcase: showcasedFishIds,
     serverTime: new Date().toISOString(),
   };
+}
+
+async function getNextRenameCost(playerId: string): Promise<number> {
+  const row = (await db.select().from(schema.globalSettings).where(eq(schema.globalSettings.key, `player-rename-count:${playerId}`)))[0];
+  return Number(row?.value ?? 0) < 1 ? 0 : 750;
 }
 
 async function publicIdentity(playerId: string) {
@@ -435,15 +574,5 @@ async function publicIdentity(playerId: string) {
     avatar: avatar[0] ? { id: avatar[0].id, name: avatar[0].name, imagePath: avatar[0].imagePath, isActive: true } : { id: 'moonfall-scout', name: '溪谷巡游者', imagePath: '/fish/b_001_common_01.webp', isActive: true },
     equippedTitle: title[0] ? { id: title[0].id, name: title[0].name, imagePath: title[0].imagePath, description: title[0].description } : null,
     nameStyle: { mode: player.nameStyleMode, colors: player.nameStyleColors ?? [], angle: player.nameStyleAngle ?? undefined },
-  };
-}
-
-async function publicPlayerShort(playerId: string) {
-  const p = (await db.select().from(schema.players).where(eq(schema.players.id, playerId)))[0];
-  return {
-    id: p.id, nickname: p.nickname, level: p.level, experience: p.experience,
-    gold: p.gold, relics: p.relics, fragments: p.fragments, unspentStatPoints: p.unspentStatPoints,
-    baseStrength: p.baseStrength, baseIntelligence: p.baseIntelligence, baseLuck: p.baseLuck, baseEndurance: p.baseEndurance,
-    currentBiomeId: p.currentBiomeId, equippedRodId: p.equippedRodId, selectedBaitId: p.selectedBaitId,
   };
 }
