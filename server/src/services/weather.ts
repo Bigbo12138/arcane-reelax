@@ -39,45 +39,64 @@ async function loadOverride(biomeId: string | null): Promise<string | null> {
   return value.weatherId ?? null;
 }
 
+const UINT32_RANGE = 2 ** 32;
+
 function hashSeed(str: string): number {
   let h = 2166136261;
-  for (let i = 0; i < str.length; i++) {
+  for (let i = 0; i < str.length; i += 1) {
     h ^= str.charCodeAt(i);
     h = Math.imul(h, 16777619);
   }
   return h >>> 0;
 }
 
+function mix32(value: number): number {
+  let n = value >>> 0;
+  n ^= n >>> 16;
+  n = Math.imul(n, 2146121005);
+  n ^= n >>> 15;
+  n = Math.imul(n, 2221713035);
+  n ^= n >>> 16;
+  return n >>> 0;
+}
+
+function firstPrngRoll(seedStr: string): number {
+  const seed = hashSeed(seedStr);
+  return mix32(seed ^ Math.imul(1, 2654435761)) / UINT32_RANGE;
+}
+
 export async function getWeatherForBiome(biomeId: string): Promise<{ weather: WeatherDef; startedAt: Date; endsAt: Date }> {
   const defs = await loadWeather();
   const cycle = cycleStartTime();
   const cycleIndex = Math.floor(cycle.getTime() / WEATHER_CYCLE_MS);
+  const endsAt = nextCycleStart();
 
   // admin override (all or per-biome) takes precedence
   const override = (await loadOverride(biomeId)) ?? (await loadOverride(null));
   if (override && defs.has(override)) {
-    return { weather: defs.get(override)!, startedAt: cycle, endsAt: nextCycleStart() };
+    return { weather: defs.get(override)!, startedAt: cycle, endsAt };
   }
 
-  const seed = hashSeed(`${biomeId}:${cycleIndex}`);
+  // Must match frontend Wg() / C9 / iM deterministic weather roll
   const candidates: WeatherDef[] = [];
   for (const w of defs.values()) {
+    if (w.refreshWeight <= 0) continue;
     if ((w.excludedBiomeIds ?? []).includes(biomeId)) continue;
     candidates.push(w);
   }
   if (candidates.length === 0) {
     const clear = defs.get('clear')!;
-    return { weather: clear, startedAt: cycle, endsAt: nextCycleStart() };
+    return { weather: clear, startedAt: cycle, endsAt };
   }
-  const totalWeight = candidates.reduce((s, w) => s + w.refreshWeight, 0);
-  let roll = seed % totalWeight;
-  let chosen: WeatherDef = candidates[0];
+  const totalWeight = candidates.reduce((s, w) => s + Math.max(0, w.refreshWeight), 0);
+  let roll = firstPrngRoll(`weather:${biomeId}:${String(cycleIndex)}`) * totalWeight;
+  let chosen: WeatherDef = candidates[candidates.length - 1];
   for (const w of candidates) {
-    if (roll < w.refreshWeight) {
+    roll -= Math.max(0, w.refreshWeight);
+    if (roll < 0) {
       chosen = w;
       break;
     }
-    roll -= w.refreshWeight;
   }
-  return { weather: chosen, startedAt: cycle, endsAt: nextCycleStart() };
+  return { weather: chosen, startedAt: cycle, endsAt };
 }

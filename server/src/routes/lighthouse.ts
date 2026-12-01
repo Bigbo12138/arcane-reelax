@@ -1,7 +1,8 @@
 import { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { grantPlayerBuff } from '../services/buffs.js';
-import { reincarnationConfigVersion, reincarnationLevelPoints, reincarnationTalentCost, validateReincarnationRanks } from '../services/reincarnationTalents.js';
+import { reincarnationConfigVersion, reincarnationEffectiveLevel, reincarnationLevelPoints, reincarnationTalentCost, validateReincarnationRanks } from '../services/reincarnationTalents.js';
+import { ensureMagicStoneTx } from '../services/magicStone.js';
 import { and, asc, desc, eq, sql } from 'drizzle-orm';
 import { db } from '../db/client.js';
 import * as schema from '../db/schema.js';
@@ -281,15 +282,15 @@ async function currentLotteryState(playerId: string) {
   const exoticFishAvailable = exoticRows.reduce((sum, row) => sum + Number(row.quantity ?? 0), 0);
   const totalDraws = Number(drawCountRow[0]?.count ?? draws.length);
   const serverTime = new Date().toISOString();
-  const litUntil = lighthouseState.litUntil ?? new Date(Date.now() + 30 * 60_000).toISOString();
+  const litUntil = lighthouseState.litUntil;
   return {
     serverTime,
     poolVersion: CURRENT_LOTTERY_POOL_VERSION,
     lighthouse: {
-      isLit: Date.parse(litUntil) > Date.parse(serverTime),
+      isLit: !!litUntil && Date.parse(litUntil) > Date.parse(serverTime),
       litUntil,
       totalContributedGold: lighthouseState.totalContributedGold,
-      currentStepGold: lighthouseState.currentStepGold,
+      currentStepGold: Math.max(0, Math.min(LIGHTHOUSE_STEP_TARGET, lighthouseState.currentStepGold)),
       stepTargetGold: LIGHTHOUSE_STEP_TARGET,
     },
     player: {
@@ -342,10 +343,11 @@ export async function registerLighthouseRoutes(app: FastifyInstance) {
       .map((def) => ({ ...def, name: extraArtifactNames[def.id] ?? def.name }));
     const ownedRows = await db.select().from(schema.playerArtifacts).where(eq(schema.playerArtifacts.playerId, player.id));
     const ownedMap = new Map(ownedRows.map((item) => [item.artifactId, item]));
+    const initiallyOwnedIds = new Set(ownedRows.map((item) => item.artifactId));
     const remainingDefs = () => defs.filter((def) => (ownedMap.get(def.id)?.level ?? 0) < def.maxLevel);
-    if (!remainingDefs().length) throw new AppError('ARTIFACTS_MAXED', '神器已全部满级，奇异鱼祈愿已关闭。');
 
     const count = body.count;
+    const goldCost = count * LOTTERY_COST;
     const rewards: Array<{ reward: LotteryReward }> = [];
     let exoticFishSpent = 0;
     let consumedTitle: string | null = null;
@@ -353,6 +355,8 @@ export async function registerLighthouseRoutes(app: FastifyInstance) {
     const ownedTitles = new Set(await loadOwnedLighthouseTitleIds(player.id));
 
     if (body.useExoticFish) {
+      if (!remainingDefs().length) throw new AppError('ARTIFACTS_MAXED', '神器已全部满级，奇异鱼祈愿已关闭。');
+      if (player.gold < goldCost) throw new AppError('INSUFFICIENT_GOLD', '金币不足，无法为灯塔提供燃料。');
       if (remainingDefs().length < count) throw new AppError('INSUFFICIENT_ARTIFACT_LEVELS', '剩余神器等级不足，奇异鱼十连已停用。');
       const exoticRows = await db.select({
         fishId: schema.playerInventoryFish.fishId,
@@ -375,6 +379,7 @@ export async function registerLighthouseRoutes(app: FastifyInstance) {
       }
       exoticFishSpent = count * EXOTIC_FISH_PER_DRAW;
       await db.transaction(async (tx) => {
+        await tx.update(schema.players).set({ gold: sql`${schema.players.gold} - ${goldCost}` }).where(eq(schema.players.id, player.id));
         for (const [fishId, amount] of toConsume) {
           await tx.update(schema.playerInventoryFish)
             .set({ quantity: sql`${schema.playerInventoryFish.quantity} - ${amount}` })
@@ -395,8 +400,10 @@ export async function registerLighthouseRoutes(app: FastifyInstance) {
           await tx.insert(schema.lighthouseLotteryDraws).values({ playerId: player.id, costRelics: -1, rewardType: 'artifact', rewardId: def.id, rewardAmount: level });
         }
       });
+      const lighthouseState = await loadLighthouseState();
+      nextLighthouseState = advanceLighthouse(lighthouseState, goldCost);
+      await saveLighthouseState(nextLighthouseState);
     } else {
-      const goldCost = count * LOTTERY_COST;
       if (player.gold < goldCost) throw new AppError('INSUFFICIENT_GOLD', '金币不足，无法为灯塔提供燃料。');
       const [chestRows, allDraws] = await Promise.all([
         db.select().from(schema.chests),
@@ -456,6 +463,7 @@ export async function registerLighthouseRoutes(app: FastifyInstance) {
             const candidates = remainingDefs();
             const def = candidates[Math.floor(Math.random() * candidates.length)]!;
             const level = (ownedMap.get(def.id)?.level ?? 0) + 1;
+            ownedMap.set(def.id, { playerId: player.id, artifactId: def.id, level, acquiredAt: new Date() } as any);
             artifactAdded.set(def.id, level);
             reward = { category: 'artifact', id: def.id, name: def.name, level };
             pityDry = 0;
@@ -471,10 +479,11 @@ export async function registerLighthouseRoutes(app: FastifyInstance) {
           });
         }
         for (const [artifactId, level] of artifactAdded) {
-          if (ownedMap.has(artifactId)) {
+          if (initiallyOwnedIds.has(artifactId)) {
             await tx.update(schema.playerArtifacts).set({ level }).where(and(eq(schema.playerArtifacts.playerId, player.id), eq(schema.playerArtifacts.artifactId, artifactId)));
           } else {
             await tx.insert(schema.playerArtifacts).values({ playerId: player.id, artifactId, level });
+            initiallyOwnedIds.add(artifactId);
           }
         }
         if (goldAdded) await tx.update(schema.players).set({ gold: sql`${schema.players.gold} + ${goldAdded}` }).where(eq(schema.players.id, player.id));
@@ -521,29 +530,53 @@ export async function registerLighthouseRoutes(app: FastifyInstance) {
       if (kind === 'execute') {
         const state = await reincarnationState(player.id);
         if (!state.preview.eligible) throw new AppError('REINCARNATION_NOT_ELIGIBLE', '当前等级或金币不足，无法转生。');
+        const setting = await loadReincarnationSetting(player.id);
         const reinc = (await db.select().from(schema.playerReincarnations).where(eq(schema.playerReincarnations.playerId, player.id)))[0];
         await ensureReincarnation(player.id);
+        const nextRound = (reinc?.round ?? 0) + 1;
         await db.transaction(async (tx) => {
+          await tx.update(schema.fishingRuns).set({
+            status: 'completed',
+            endedAt: new Date(),
+            endReason: 'reincarnation',
+            nextCastAt: null,
+          }).where(and(eq(schema.fishingRuns.playerId, player.id), eq(schema.fishingRuns.status, 'running')));
           await tx.update(schema.players).set({
-            level: 1, experience: 0, gold: 0, unspentStatPoints: 0,
+            level: 1, experience: 0, gold: Math.max(0, state.preview.goldAfter), unspentStatPoints: 0,
             baseStrength: 0, baseIntelligence: 0, baseLuck: 0, baseEndurance: 100,
             currentBiomeId: 'b_001',
           }).where(eq(schema.players.id, player.id));
-          await tx.update(schema.playerReincarnations).set({ round: (reinc?.round ?? 0) + 1, updatedAt: new Date() }).where(eq(schema.playerReincarnations.playerId, player.id));
+          await tx.update(schema.playerReincarnations).set({ round: nextRound, updatedAt: new Date() }).where(eq(schema.playerReincarnations.playerId, player.id));
+          await ensureMagicStoneTx(tx, player.id);
         });
-        const setting = await loadReincarnationSetting(player.id);
         setting.totalPoints += state.preview.awardedPoints;
+        setting.freeResets += 1;
+        setting.arcaneFishBaseline = state.lifetimeArcaneFish;
         setting.revision += 1;
+        setting.history = [
+          {
+            round: nextRound,
+            completedAt: new Date().toISOString(),
+            snapshot: {
+              levelBefore: state.preview.levelBefore,
+              effectiveLevel: state.preview.effectiveLevel,
+              fishPoints: state.preview.fishPoints,
+              levelPoints: state.preview.levelPoints,
+              awardedPoints: state.preview.awardedPoints,
+              goldCost: state.preview.goldCost,
+            },
+          },
+          ...(setting.history ?? []),
+        ].slice(0, 20);
         await saveReincarnationSetting(player.id, setting);
         return reincarnationState(player.id);
       }
       const setting = await loadReincarnationSetting(player.id);
       if (kind === 'allocate') {
         const body = z.object({ configVersion: z.number().optional(), revision: z.number().optional(), ranks: z.record(z.number().int().min(0)) }).parse(req.body as any);
-        const state = await reincarnationState(player.id);
-        const ranks = validateReincarnationRanks(body.ranks);
+        const ranks = validateReincarnationRanks(body.ranks, setting.ranks);
         const requestedCost = reincarnationTalentCost(ranks);
-        if (requestedCost > state.availablePoints) throw new AppError('INSUFFICIENT_REINCARNATION_POINTS', '天赋点不足。');
+        if (requestedCost > setting.totalPoints) throw new AppError('INSUFFICIENT_REINCARNATION_POINTS', '天赋点不足。');
         setting.ranks = ranks;
         setting.spentPoints = requestedCost;
         setting.revision += 1;
@@ -685,6 +718,12 @@ export async function registerLighthouseRoutes(app: FastifyInstance) {
     const rec = (await db.select().from(schema.playerReincarnations).where(eq(schema.playerReincarnations.playerId, player.id)))[0];
     const gain = Math.max(1, 1 + Math.floor(player.level / 50));
     await db.transaction(async (tx) => {
+      await tx.update(schema.fishingRuns).set({
+        status: 'completed',
+        endedAt: new Date(),
+        endReason: 'reincarnation',
+        nextCastAt: null,
+      }).where(and(eq(schema.fishingRuns.playerId, player.id), eq(schema.fishingRuns.status, 'running')));
       await tx.update(schema.players).set({
         level: 1,
         experience: 0,
@@ -713,7 +752,15 @@ export async function registerLighthouseRoutes(app: FastifyInstance) {
   });
 }
 
-type ReincarnationSetting = { totalPoints: number; spentPoints: number; freeResets: number; ranks: Record<string, number>; revision: number };
+type ReincarnationSetting = {
+  totalPoints: number;
+  spentPoints: number;
+  freeResets: number;
+  ranks: Record<string, number>;
+  revision: number;
+  arcaneFishBaseline?: number;
+  history?: Array<{ round: number; completedAt: string; snapshot: Record<string, number> }>;
+};
 
 async function loadReincarnationSetting(playerId: string): Promise<ReincarnationSetting> {
   const [row, reincarnation] = await Promise.all([
@@ -723,11 +770,13 @@ async function loadReincarnationSetting(playerId: string): Promise<Reincarnation
   const value = row[0]?.value as Partial<ReincarnationSetting> | undefined;
   const completedRounds = reincarnation[0]?.round ?? 0;
   return {
-    totalPoints: Number(value?.totalPoints ?? completedRounds * 20),
+    totalPoints: Number(value?.totalPoints ?? 0),
     spentPoints: Number(value?.spentPoints ?? 0),
     freeResets: Number(value?.freeResets ?? completedRounds),
     ranks: value?.ranks ?? { origin: 1 },
     revision: Number(value?.revision ?? 0),
+    arcaneFishBaseline: Number(value?.arcaneFishBaseline ?? 0),
+    history: Array.isArray(value?.history) ? value!.history : [],
   };
 }
 
@@ -746,13 +795,15 @@ async function reincarnationState(playerId: string) {
     db.select().from(schema.fish),
   ]);
   const current = player[0];
+  const round = reinc[0]?.round ?? 0;
   const arcaneIds = new Set(fishRows.filter((fish) => fish.rarity === 'arcane').map((fish) => fish.id));
-  const arcaneFish = inventory.filter((row) => arcaneIds.has(row.fishId)).reduce((sum, row) => sum + Number(row.totalCaught), 0);
+  const lifetimeArcaneFish = inventory.filter((row) => arcaneIds.has(row.fishId)).reduce((sum, row) => sum + Number(row.totalCaught), 0);
+  const roundArcaneFish = round === 0 ? lifetimeArcaneFish : Math.max(0, lifetimeArcaneFish - Number(setting.arcaneFishBaseline ?? 0));
   const level = current.level;
-  const fishPoints = Math.max(20, Math.min(40, arcaneFish));
+  const fishPoints = round === 0 ? Math.max(20, Math.min(40, roundArcaneFish)) : Math.min(40, roundArcaneFish);
   const levelPoints = reincarnationLevelPoints(level);
   const awardedPoints = fishPoints + levelPoints;
-  const goldCost = 100_000_000 * ((reinc[0]?.round ?? 0) + 1);
+  const goldCost = 100_000_000 * (round + 1);
   const spentPoints = reincarnationTalentCost(setting.ranks);
   const availablePoints = Math.max(0, setting.totalPoints - spentPoints);
   const preview = {
@@ -761,7 +812,7 @@ async function reincarnationState(playerId: string) {
     levelBefore: level,
     levelAfter: 1,
     experienceCleared: current.experience,
-    effectiveLevel: level,
+    effectiveLevel: reincarnationEffectiveLevel(level),
     fishPoints, levelPoints, awardedPoints, goldCost,
     goldAfter: current.gold - goldCost,
     refundedStatPoints: current.baseStrength + current.baseIntelligence + current.baseLuck + Math.max(0, current.baseEndurance - 100),
@@ -773,15 +824,15 @@ async function reincarnationState(playerId: string) {
   };
   const session = await buildSession(current);
   session.player.reincarnation = {
-    round: reinc[0]?.round ?? 0,
+    round,
     ranks: setting.ranks,
     equipmentRanks: {},
     equipmentPercentageBasisPoints: { strength: 0, intelligence: 0, luck: 0, endurance: 0 },
   } as any;
   return {
-    round: reinc[0]?.round ?? 0,
-    arcaneFish: fishPoints,
-    lifetimeArcaneFish: arcaneFish,
+    round,
+    arcaneFish: roundArcaneFish,
+    lifetimeArcaneFish,
     totalPoints: setting.totalPoints,
     spentPoints,
     availablePoints,
@@ -793,7 +844,7 @@ async function reincarnationState(playerId: string) {
     previewKey: `preview-${setting.revision}-${level}-${current.gold}`,
     player: session.player,
     serverTime: new Date().toISOString(),
-    history: [],
+    history: setting.history ?? [],
   };
 }
 

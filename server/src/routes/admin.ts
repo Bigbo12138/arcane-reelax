@@ -5,6 +5,8 @@ import * as schema from '../db/schema.js';
 import { eq, and, sql, desc, asc } from 'drizzle-orm';
 import { AppError } from '../util/errors.js';
 import { sendMail } from '../services/mail.js';
+import { loadQqWhitelist, saveQqWhitelist } from '../services/qqWhitelist.js';
+import { getBotSystemStatus, runBotBootstrapAndTick, setBotSimulationEnabled } from '../services/botSimulation.js';
 import { createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import argon2 from 'argon2';
 
@@ -143,16 +145,26 @@ export async function registerAdminRoutes(app: FastifyInstance) {
     const page = Math.max(1, Number(q.page ?? 1));
     const limit = Math.min(100, Number(q.limit ?? 30));
     const search = String(q.q ?? '');
-    const conds: any[] = [];
+    const conds: any[] = [
+      sql`NOT EXISTS (SELECT 1 FROM accounts a WHERE a.id = ${schema.players.accountId} AND (a.email LIKE '%@bot.reelax.local' OR a.email LIKE '%@system.reelax.local'))`,
+    ];
     if (search) {
       conds.push(sql`(${schema.players.nickname} ilike ${'%' + search + '%'} OR ${schema.players.publicId}::text like ${'%' + search + '%'} OR EXISTS (SELECT 1 FROM accounts a WHERE a.id = ${schema.players.accountId} AND a.email ilike ${'%' + search + '%'}))`);
     }
     const rows = await db.select().from(schema.players).where(conds.length ? and(...conds) : undefined)
       .orderBy(desc(schema.players.level)).limit(limit).offset((page - 1) * limit);
-    const total = await db.select({ count: sql<number>`count(*)::int` }).from(schema.players).where(conds.length ? and(...conds) : undefined);
+    const [total, accounts, reincRows] = await Promise.all([
+      db.select({ count: sql<number>`count(*)::int` }).from(schema.players).where(conds.length ? and(...conds) : undefined),
+      db.select({ id: schema.accounts.id, email: schema.accounts.email }).from(schema.accounts),
+      db.select().from(schema.playerReincarnations),
+    ]);
+    const accountEmailMap = new Map(accounts.map((a) => [a.id, a.email]));
+    const reincMap = new Map(reincRows.map((r) => [r.playerId, r.round]));
     return {
       players: rows.map((p) => ({
-        id: p.id, publicId: p.publicId, nickname: p.nickname, level: p.level,
+        id: p.id, publicId: p.publicId, nickname: p.nickname,
+        email: accountEmailMap.get(p.accountId) ?? '',
+        level: p.level, reincarnationRound: reincMap.get(p.id) ?? 0,
         experience: p.experience, gold: p.gold, relics: p.relics, fragments: p.fragments,
         unspentStatPoints: p.unspentStatPoints, marketAccessStatus: p.marketAccessStatus,
         currentBiomeId: p.currentBiomeId, createdAt: p.createdAt.toISOString(),
@@ -161,6 +173,66 @@ export async function registerAdminRoutes(app: FastifyInstance) {
       total: Number(total[0]?.count ?? 0),
       page, limit,
     };
+  });
+
+  app.post('/api/admin/players/grant-all', async (req, reply) => {
+    await requireAdmin(req, reply);
+    const body = z.object({
+      gold: z.number().int().min(0).optional().default(0),
+      relics: z.number().int().min(0).optional().default(0),
+      fragments: z.number().int().min(0).optional().default(0),
+      reason: z.string().max(120).optional().default('全服补偿'),
+    }).parse(req.body as any);
+    if (body.gold <= 0 && body.relics <= 0 && body.fragments <= 0) {
+      throw new AppError('VALIDATION_ERROR', '请至少填写一项发放数值。');
+    }
+    const updated = await db.update(schema.players).set({
+      gold: sql`${schema.players.gold} + ${body.gold}`,
+      relics: sql`${schema.players.relics} + ${body.relics}`,
+      fragments: sql`${schema.players.fragments} + ${body.fragments}`,
+    }).where(sql`NOT EXISTS (SELECT 1 FROM accounts a WHERE a.id = ${schema.players.accountId} AND (a.email LIKE '%@bot.reelax.local' OR a.email LIKE '%@system.reelax.local'))`).returning({ id: schema.players.id });
+    await audit(ADMIN_USERNAME, 'player.grant_all', 'player', 'all', { ...body, affected: updated.length });
+    return { success: true, affected: updated.length };
+  });
+
+  app.post('/api/admin/players/:playerId/grant-items', async (req, reply) => {
+    await requireAdmin(req, reply);
+    const playerId = String((req.params as any).playerId);
+    const body = z.object({
+      chestId: z.string().optional().nullable().default(null),
+      chestQuantity: z.number().int().min(0).max(10000).optional().default(0),
+      itemId: z.string().optional().nullable().default(null),
+      itemQuantity: z.number().int().min(0).max(100000).optional().default(0),
+    }).parse(req.body as any);
+    const p = (await db.select().from(schema.players).where(eq(schema.players.id, playerId)))[0];
+    if (!p) throw new AppError('PLAYER_NOT_FOUND', '玩家不存在。');
+    if (body.chestId && body.chestQuantity > 0) {
+      await db.insert(schema.playerChests)
+        .values({ playerId, chestId: body.chestId, quantity: body.chestQuantity })
+        .onConflictDoUpdate({
+          target: [schema.playerChests.playerId, schema.playerChests.chestId],
+          set: { quantity: sql`${schema.playerChests.quantity} + ${body.chestQuantity}` },
+        });
+    }
+    if (body.itemId && body.itemQuantity > 0) {
+      const key = `player-items:${playerId}`;
+      const row = (await db.select().from(schema.globalSettings).where(eq(schema.globalSettings.key, key)))[0];
+      const counts = row?.value && typeof row.value === 'object' ? { ...(row.value as Record<string, number>) } : {};
+      counts[body.itemId] = Number(counts[body.itemId] ?? 0) + body.itemQuantity;
+      await db.insert(schema.globalSettings).values({ key, value: counts })
+        .onConflictDoUpdate({ target: schema.globalSettings.key, set: { value: counts, updatedAt: new Date() } });
+    }
+    await audit(ADMIN_USERNAME, 'player.grant_items', 'player', playerId, body);
+    return { success: true };
+  });
+
+  app.post('/api/admin/players/:playerId/market-access', async (req, reply) => {
+    await requireAdmin(req, reply);
+    const playerId = String((req.params as any).playerId);
+    const status = z.enum(['enabled', 'disabled']).parse((req.body as any)?.status);
+    await db.update(schema.players).set({ marketAccessStatus: status }).where(eq(schema.players.id, playerId));
+    await audit(ADMIN_USERNAME, 'player.market_access', 'player', playerId, { status });
+    return { success: true, marketAccessStatus: status };
   });
 
   app.post('/api/admin/players/:playerId/grant', async (req, reply) => {
@@ -274,34 +346,48 @@ export async function registerAdminRoutes(app: FastifyInstance) {
       fragments: z.number().int().optional().default(0),
       chestId: z.string().optional().nullable().default(null),
       chestQuantity: z.number().int().optional().default(1),
-      maxRedemptions: z.number().int().min(1).max(1000).default(1),
+      itemId: z.string().optional().nullable().default(null),
+      itemQuantity: z.number().int().min(0).optional().default(0),
+      dualRodEarlyAccess: z.boolean().optional().default(false),
+      maxRedemptions: z.number().int().min(1).max(100000).default(1),
       expiresDays: z.number().int().optional().nullable().default(null),
-      prefix: z.string().max(8).optional().default('ARC'),
+      prefix: z.string().max(12).optional().default('ARC'),
+      customCode: z.string().trim().max(32).optional().nullable().default(null),
     }).parse(req.body as any);
     const codes: string[] = [];
     const rows = [];
-    for (let i = 0; i < body.count; i++) {
-      const code = `${body.prefix.toUpperCase()}-${randomUUID().slice(0, 8).toUpperCase()}`;
+    const totalToCreate = body.customCode ? 1 : body.count;
+    for (let i = 0; i < totalToCreate; i++) {
+      const code = body.customCode
+        ? body.customCode.toUpperCase()
+        : `${body.prefix.toUpperCase()}-${randomUUID().slice(0, 8).toUpperCase()}`;
       codes.push(code);
       rows.push({
         code,
         kind: body.kind,
         payload: {
           gold: body.gold, relics: body.relics, fragments: body.fragments,
-          chestId: body.chestId, quantity: body.chestQuantity,
+          chestId: body.chestId || null, quantity: body.chestQuantity, chestQuantity: body.chestQuantity,
+          itemId: body.itemId || null, itemQuantity: body.itemQuantity,
+          dualRodEarlyAccess: body.dualRodEarlyAccess,
         },
         maxRedemptions: body.maxRedemptions,
         expiresAt: body.expiresDays ? new Date(Date.now() + body.expiresDays * 86400000) : null,
       });
     }
     await db.insert(schema.cdkCodes).values(rows as any);
+    await audit(ADMIN_USERNAME, 'cdk.create', 'cdk', codes[0] ?? 'batch', { count: codes.length, maxRedemptions: body.maxRedemptions });
     return { codes };
   });
 
   app.post('/api/admin/cdks/:code/revoke', async (req, reply) => {
     await requireAdmin(req, reply);
-    const code = String((req.params as any).code);
-    await db.delete(schema.cdkCodes).where(eq(schema.cdkCodes.code, code));
+    const code = decodeURIComponent(String((req.params as any).code));
+    await db.transaction(async (tx) => {
+      await tx.delete(schema.cdkRedemptions).where(eq(schema.cdkRedemptions.code, code));
+      await tx.delete(schema.cdkCodes).where(eq(schema.cdkCodes.code, code));
+    });
+    await audit(ADMIN_USERNAME, 'cdk.revoke', 'cdk', code, {});
     return { success: true };
   });
 
@@ -562,12 +648,163 @@ export async function registerAdminRoutes(app: FastifyInstance) {
   app.get('/api/admin/social/overview', async (req, reply) => {
     await requireAdmin(req, reply);
     const [guilds, boats, members] = await Promise.all([
-      db.select().from(schema.guilds).orderBy(desc(schema.guilds.level)).limit(100),
+      db.select().from(schema.guilds)
+        .where(sql`NOT EXISTS (SELECT 1 FROM players p JOIN accounts a ON a.id = p.account_id WHERE p.id = ${schema.guilds.leaderId} AND a.email LIKE '%@bot.reelax.local')`)
+        .orderBy(desc(schema.guilds.level)).limit(100),
       db.select().from(schema.partyBoats).orderBy(desc(schema.partyBoats.createdAt)).limit(100),
       db.select({ guildId: schema.guildMembers.guildId, count: sql<number>`count(*)::int` }).from(schema.guildMembers).groupBy(schema.guildMembers.guildId),
     ]);
     const memberMap = new Map(members.map((m) => [m.guildId, Number(m.count)]));
     return { guilds: guilds.map((g) => ({ ...g, memberCount: memberMap.get(g.id) ?? 0 })), boats };
+  });
+
+  // ============ AI bots & bot guilds ============
+  app.get('/api/admin/bots/overview', async (req, reply) => {
+    await requireAdmin(req, reply);
+    const [status, botCountRow, botGuilds, memberCounts] = await Promise.all([
+      getBotSystemStatus(),
+      db.select({
+        count: sql<number>`count(*)::int`,
+        minLevel: sql<number>`COALESCE(min(${schema.players.level}), 0)::int`,
+        maxLevel: sql<number>`COALESCE(max(${schema.players.level}), 0)::int`,
+        avgLevel: sql<number>`COALESCE(round(avg(${schema.players.level})), 0)::int`,
+      })
+        .from(schema.players)
+        .innerJoin(schema.accounts, eq(schema.players.accountId, schema.accounts.id))
+        .where(sql`${schema.accounts.email} LIKE '%@bot.reelax.local'`),
+      db.select().from(schema.guilds)
+        .where(sql`EXISTS (SELECT 1 FROM players p JOIN accounts a ON a.id = p.account_id WHERE p.id = ${schema.guilds.leaderId} AND a.email LIKE '%@bot.reelax.local')`)
+        .orderBy(desc(schema.guilds.level), asc(schema.guilds.name)),
+      db.select({ guildId: schema.guildMembers.guildId, count: sql<number>`count(*)::int` }).from(schema.guildMembers).groupBy(schema.guildMembers.guildId),
+    ]);
+    const mMap = new Map(memberCounts.map((m) => [m.guildId, Number(m.count)]));
+    return {
+      status,
+      summary: {
+        botCount: Number(botCountRow[0]?.count ?? 0),
+        botGuildCount: botGuilds.length,
+        minLevel: Number(botCountRow[0]?.minLevel ?? 0),
+        maxLevel: Number(botCountRow[0]?.maxLevel ?? 0),
+        avgLevel: Number(botCountRow[0]?.avgLevel ?? 0),
+      },
+      guilds: botGuilds.map((g) => ({
+        id: g.id,
+        name: g.name,
+        tag: g.tag,
+        level: g.level,
+        treasuryGold: g.treasuryGold,
+        announcement: g.announcement,
+        memberCount: mMap.get(g.id) ?? 0,
+      })),
+    };
+  });
+
+  app.get('/api/admin/bots/players', async (req, reply) => {
+    await requireAdmin(req, reply);
+    const q = (req.query ?? {}) as any;
+    const page = Math.max(1, Number(q.page ?? 1));
+    const limit = Math.min(100, Math.max(10, Number(q.limit ?? 30)));
+    const search = String(q.q ?? '').trim();
+    const guildId = String(q.guildId ?? '').trim();
+
+    const conds: any[] = [
+      sql`EXISTS (SELECT 1 FROM accounts a WHERE a.id = ${schema.players.accountId} AND a.email LIKE '%@bot.reelax.local')`,
+    ];
+    if (search) {
+      conds.push(sql`(${schema.players.nickname} ilike ${'%' + search + '%'} OR ${schema.players.publicId}::text like ${'%' + search + '%'})`);
+    }
+    if (guildId) {
+      conds.push(sql`EXISTS (SELECT 1 FROM guild_members gm WHERE gm.player_id = ${schema.players.id} AND gm.guild_id = ${guildId})`);
+    }
+
+    const [rows, totalRow, memberships, guilds] = await Promise.all([
+      db.select().from(schema.players).where(and(...conds)).orderBy(desc(schema.players.level), asc(schema.players.publicId)).limit(limit).offset((page - 1) * limit),
+      db.select({ count: sql<number>`count(*)::int` }).from(schema.players).where(and(...conds)),
+      db.select().from(schema.guildMembers),
+      db.select({ id: schema.guilds.id, name: schema.guilds.name, tag: schema.guilds.tag }).from(schema.guilds),
+    ]);
+    const guildMap = new Map(guilds.map((g) => [g.id, g]));
+    const memberGuildMap = new Map(memberships.map((m) => [m.playerId, guildMap.get(m.guildId) ?? null]));
+
+    return {
+      items: rows.map((p) => {
+        const g = memberGuildMap.get(p.id);
+        return {
+          id: p.id,
+          publicId: p.publicId,
+          nickname: p.nickname,
+          level: p.level,
+          gold: p.gold,
+          currentBiomeId: p.currentBiomeId,
+          totalCasts: p.totalCasts,
+          totalFishCaught: p.totalFishCaught,
+          baseStrength: p.baseStrength,
+          baseIntelligence: p.baseIntelligence,
+          baseLuck: p.baseLuck,
+          baseEndurance: p.baseEndurance,
+          guildId: g?.id ?? null,
+          guildName: g?.name ?? '无公会',
+          guildTag: g?.tag ?? '',
+        };
+      }),
+      total: Number(totalRow[0]?.count ?? 0),
+      page,
+      limit,
+    };
+  });
+
+  app.post('/api/admin/bots/toggle', async (req, reply) => {
+    await requireAdmin(req, reply);
+    const enabled = z.boolean().parse((req.body as any)?.enabled);
+    const res = await setBotSimulationEnabled(enabled);
+    await audit(ADMIN_USERNAME, 'bots.toggle', 'bot_system', 'global', res);
+    return { success: true, ...res };
+  });
+
+  app.post('/api/admin/bots/sync-now', async (req, reply) => {
+    await requireAdmin(req, reply);
+    await runBotBootstrapAndTick(true);
+    await audit(ADMIN_USERNAME, 'bots.sync_now', 'bot_system', 'global', {});
+    return { success: true };
+  });
+
+  app.put('/api/admin/bots/guilds/:guildId', async (req, reply) => {
+    await requireAdmin(req, reply);
+    const guildId = String((req.params as any).guildId);
+    const body = z.object({
+      name: z.string().trim().min(1).max(24).optional(),
+      tag: z.string().trim().min(1).max(8).optional(),
+      level: z.number().int().min(1).max(500).optional(),
+      announcement: z.string().max(120).optional(),
+    }).parse(req.body as any);
+    const updated = (await db.update(schema.guilds).set(body).where(eq(schema.guilds.id, guildId)).returning())[0];
+    if (!updated) throw new AppError('GUILD_NOT_FOUND', '人机公会不存在。', 404);
+    await audit(ADMIN_USERNAME, 'bots.guild.update', 'guild', guildId, body);
+    return { guild: updated };
+  });
+
+  app.put('/api/admin/bots/players/:playerId', async (req, reply) => {
+    await requireAdmin(req, reply);
+    const playerId = String((req.params as any).playerId);
+    const body = z.object({
+      nickname: z.string().trim().min(1).max(24).optional(),
+      level: z.number().int().min(1).max(20_000).optional(),
+      gold: z.number().int().min(0).optional(),
+    }).parse(req.body as any);
+    const updated = (await db.update(schema.players).set(body).where(eq(schema.players.id, playerId)).returning())[0];
+    if (!updated) throw new AppError('PLAYER_NOT_FOUND', '人机玩家不存在。', 404);
+    await audit(ADMIN_USERNAME, 'bots.player.update', 'player', playerId, body);
+    return { player: updated };
+  });
+
+  app.delete('/api/admin/bots/players/:playerId', async (req, reply) => {
+    await requireAdmin(req, reply);
+    const playerId = String((req.params as any).playerId);
+    const p = (await db.select().from(schema.players).where(eq(schema.players.id, playerId)))[0];
+    if (!p) throw new AppError('PLAYER_NOT_FOUND', '人机玩家不存在。', 404);
+    await db.delete(schema.accounts).where(eq(schema.accounts.id, p.accountId));
+    await audit(ADMIN_USERNAME, 'bots.player.delete', 'player', playerId, { nickname: p.nickname });
+    return { success: true };
   });
 
   app.get('/api/admin/audit', async (req, reply) => {
@@ -590,6 +827,20 @@ export async function registerAdminRoutes(app: FastifyInstance) {
   });
 
   // ============ global buff ============
+  app.get('/api/admin/global-buffs', async (req, reply) => {
+    await requireAdmin(req, reply);
+    const rows = await db.select().from(schema.globalBuffs).where(sql`${schema.globalBuffs.endsAt} > now()`).orderBy(desc(schema.globalBuffs.endsAt));
+    return {
+      items: rows.map((b) => ({
+        id: b.id,
+        buffType: b.buffType,
+        bonusBasisPoints: b.bonusBasisPoints,
+        startsAt: b.startsAt.toISOString(),
+        endsAt: b.endsAt.toISOString(),
+      })),
+    };
+  });
+
   app.post('/api/admin/global-buff', async (req, reply) => {
     await requireAdmin(req, reply);
     const body = z.object({
@@ -603,7 +854,89 @@ export async function registerAdminRoutes(app: FastifyInstance) {
       startsAt: new Date(),
       endsAt: new Date(Date.now() + body.durationHours * 3600 * 1000),
     });
+    await audit(ADMIN_USERNAME, 'global_buff.create', 'buff', body.buffType, body);
     return { success: true };
+  });
+
+  app.delete('/api/admin/global-buffs/:buffId', async (req, reply) => {
+    await requireAdmin(req, reply);
+    const buffId = String((req.params as any).buffId);
+    await db.delete(schema.globalBuffs).where(eq(schema.globalBuffs.id, buffId));
+    await audit(ADMIN_USERNAME, 'global_buff.delete', 'buff', buffId);
+    return { success: true };
+  });
+
+  // ============ lighthouse & broadcast ============
+  app.post('/api/admin/lighthouse/light', async (req, reply) => {
+    await requireAdmin(req, reply);
+    const minutes = z.number().int().min(1).max(43200).parse((req.body as any)?.minutes ?? 60);
+    const key = 'lighthouse-lottery-state';
+    const row = (await db.select().from(schema.globalSettings).where(eq(schema.globalSettings.key, key)))[0];
+    const prev = (row?.value && typeof row.value === 'object' ? row.value : {}) as any;
+    const prevMs = typeof prev.litUntil === 'string' ? Date.parse(prev.litUntil) : Number.NaN;
+    const baseMs = Number.isFinite(prevMs) ? Math.max(Date.now(), prevMs) : Date.now();
+    const nextState = {
+      totalContributedGold: Number(prev.totalContributedGold ?? 0),
+      currentStepGold: Number(prev.currentStepGold ?? 0),
+      litUntil: new Date(baseMs + minutes * 60_000).toISOString(),
+    };
+    await db.insert(schema.globalSettings).values({ key, value: nextState })
+      .onConflictDoUpdate({ target: schema.globalSettings.key, set: { value: nextState, updatedAt: new Date() } });
+    await audit(ADMIN_USERNAME, 'lighthouse.light', 'lighthouse', key, { minutes, litUntil: nextState.litUntil });
+    return { success: true, litUntil: nextState.litUntil };
+  });
+
+  app.post('/api/admin/broadcast', async (req, reply) => {
+    await requireAdmin(req, reply);
+    const body = z.object({
+      message: z.string().trim().min(1).max(200),
+      minutes: z.number().int().min(1).max(1440).optional().default(30),
+    }).parse(req.body as any);
+    const now = new Date();
+    await db.insert(schema.announcements).values({
+      title: '全服通知',
+      content: body.message,
+      level: 'warning',
+      isPinned: true,
+      startsAt: now,
+      endsAt: new Date(now.getTime() + body.minutes * 60_000),
+    } as any);
+    await audit(ADMIN_USERNAME, 'broadcast.send', 'announcement', 'global', body);
+    return { success: true };
+  });
+
+  // ============ QQ whitelist ============
+  app.get('/api/admin/qq-whitelist', async (req, reply) => {
+    await requireAdmin(req, reply);
+    const cfg = await loadQqWhitelist();
+    return {
+      enabled: cfg.enabled,
+      qqNumbers: cfg.qqNumbers,
+      count: cfg.qqNumbers.length,
+      updatedAt: cfg.updatedAt,
+    };
+  });
+
+  app.put('/api/admin/qq-whitelist', async (req, reply) => {
+    await requireAdmin(req, reply);
+    const body = z.object({
+      enabled: z.boolean().optional(),
+      qqNumbers: z.array(z.string()).optional(),
+      rawText: z.string().optional(),
+      mode: z.enum(['replace', 'append', 'remove']).optional().default('replace'),
+    }).parse(req.body as any);
+    const saved = await saveQqWhitelist(body);
+    await audit(ADMIN_USERNAME, 'security.qq_whitelist.update', 'setting', 'security.qqWhitelist', {
+      enabled: saved.enabled,
+      mode: body.mode,
+      count: saved.qqNumbers.length,
+    });
+    return {
+      enabled: saved.enabled,
+      qqNumbers: saved.qqNumbers,
+      count: saved.qqNumbers.length,
+      updatedAt: saved.updatedAt,
+    };
   });
 
   // ============ logs ============
@@ -611,13 +944,36 @@ export async function registerAdminRoutes(app: FastifyInstance) {
     await requireAdmin(req, reply);
     const q = req.query as any;
     const limit = Math.min(200, Number(q.limit ?? 100));
-    const [loginLogs, redemptionLogs] = await Promise.all([
+    const [loginLogs, redemptionLogs, tradeLogs, players] = await Promise.all([
       db.select().from(schema.playerLoginLogs).orderBy(desc(schema.playerLoginLogs.createdAt)).limit(limit),
       db.select().from(schema.cdkRedemptions).orderBy(desc(schema.cdkRedemptions.redeemedAt)).limit(limit),
+      db.select().from(schema.marketTrades).orderBy(desc(schema.marketTrades.createdAt)).limit(limit),
+      db.select({ id: schema.players.id, publicId: schema.players.publicId, nickname: schema.players.nickname }).from(schema.players),
     ]);
+    const pMap = new Map(players.map((p) => [p.id, p]));
     return {
-      logins: loginLogs.map((l) => ({ playerId: l.playerId, ip: l.ip, userAgent: l.userAgent, createdAt: l.createdAt.toISOString() })),
-      redemptions: redemptionLogs.map((r) => ({ code: r.code, playerId: r.playerId, redeemedAt: r.redeemedAt.toISOString() })),
+      logins: loginLogs.map((l) => ({
+        playerId: l.playerId,
+        nickname: pMap.get(l.playerId)?.nickname ?? l.playerId.slice(0, 8),
+        ip: l.ip, userAgent: l.userAgent, createdAt: l.createdAt.toISOString(),
+      })),
+      redemptions: redemptionLogs.map((r) => ({
+        code: r.code,
+        playerId: r.playerId,
+        publicId: pMap.get(r.playerId)?.publicId ?? 0,
+        nickname: pMap.get(r.playerId)?.nickname ?? r.playerId.slice(0, 8),
+        redeemedAt: r.redeemedAt.toISOString(),
+      })),
+      trades: tradeLogs.map((t) => ({
+        id: t.id,
+        assetType: t.assetType,
+        fishId: t.fishId,
+        quantity: t.quantity,
+        unitPrice: t.unitPrice,
+        sellerNickname: pMap.get(t.sellerId)?.nickname ?? t.sellerId.slice(0, 8),
+        buyerNickname: pMap.get(t.buyerId)?.nickname ?? t.buyerId.slice(0, 8),
+        createdAt: t.createdAt.toISOString(),
+      })),
     };
   });
 }

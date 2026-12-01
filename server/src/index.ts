@@ -27,7 +27,7 @@ import { sql } from 'drizzle-orm';
 const PORT = Number(process.env.PORT || 3000);
 
 export async function buildServer() {
-  const app = Fastify({ logger: { level: process.env.LOG_LEVEL || 'warn' } });
+  const app = Fastify({ logger: { level: process.env.LOG_LEVEL || 'warn' }, trustProxy: true });
 
   await app.register(cookie);
   const allowedOrigins = new Set([

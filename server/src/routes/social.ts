@@ -2,11 +2,16 @@ import { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { db } from '../db/client.js';
 import * as schema from '../db/schema.js';
-import { eq, and, sql, desc, asc } from 'drizzle-orm';
+import { eq, and, sql, desc, asc, inArray } from 'drizzle-orm';
 import { requireAuth } from '../services/auth.js';
 import { AppError } from '../util/errors.js';
+import { parseOffsetCursor, paginateSlice, finalizePage } from '../util/pagination.js';
 import { GUILD_CONFIG } from '../constants.js';
 import { randomUUID } from 'node:crypto';
+import { withPlayersLock } from '../services/playerLock.js';
+import { settleAllRunsTx, buildFishingState, summarizeSettlement, startFishingRunTx } from './fishing.js';
+import { buildSession } from './auth.js';
+import { syncAchievementProgress } from '../services/achievements.js';
 
 export async function registerSocialRoutes(app: FastifyInstance) {
   // ============ GUILDS ============
@@ -16,14 +21,18 @@ export async function registerSocialRoutes(app: FastifyInstance) {
     let guild = null;
     let membershipOut = null;
     if (membership) {
-      const g = (await db.select().from(schema.guilds).where(eq(schema.guilds.id, membership.guildId)))[0];
-      const memberCount = await db.select({ count: sql<number>`count(*)::int` }).from(schema.guildMembers).where(eq(schema.guildMembers.guildId, g.id));
+      const g = await syncGuildLevel(membership.guildId);
+      const [memberCount, totems] = await Promise.all([
+        db.select({ count: sql<number>`count(*)::int` }).from(schema.guildMembers).where(eq(schema.guildMembers.guildId, g.id)),
+        db.select().from(schema.guildTotems).where(eq(schema.guildTotems.guildId, g.id)),
+      ]);
+      const membersTotemLevel = totems.find((t) => t.type === 'members')?.level ?? 0;
       guild = {
         ...guildPublic(g),
         memberCount: Number(memberCount[0]?.count ?? 1),
-        memberCapacity: GUILD_CONFIG.baseMemberCapacity + g.level,
-        experienceToNextLevel: Math.max(1, g.level * 10000),
-        availablePower: 0,
+        memberCapacity: GUILD_CONFIG.baseMemberCapacity + membersTotemLevel,
+        experienceToNextLevel: guildExpToNextLevel(g.level),
+        availablePower: availablePowerForGuild(g, totems),
         taxRate: g.taxRatePercent,
       };
       const canLead = membership.role === 'leader' || membership.role === 'co_leader';
@@ -77,10 +86,12 @@ export async function registerSocialRoutes(app: FastifyInstance) {
   app.get('/api/guilds/search', async (req, reply) => {
     const player = await requireAuth(req, reply);
     const q = String((req.query as any).query ?? (req.query as any).q ?? '');
-    const limit = Math.min(30, Number((req.query as any).limit ?? 30));
+    const limit = Math.min(30, Math.max(1, Number((req.query as any).limit ?? 30)));
+    const offset = parseOffsetCursor((req.query as any).cursor);
     const conds: any[] = [];
     if (q) conds.push(sql`(${schema.guilds.name} ilike ${'%' + q + '%'} OR ${schema.guilds.tag} ilike ${'%' + q + '%'})`);
-    const rows = await db.select().from(schema.guilds).where(conds.length ? and(...conds) : undefined).orderBy(desc(schema.guilds.level)).limit(limit);
+    const rawRows = await db.select().from(schema.guilds).where(conds.length ? and(...conds) : undefined).orderBy(desc(schema.guilds.level), asc(schema.guilds.id)).limit(limit + 1).offset(offset);
+    const { items: rows, nextCursor } = finalizePage(rawRows, offset, limit);
     const out = [];
     for (const g of rows) {
       const count = await db.select({ count: sql<number>`count(*)::int` }).from(schema.guildMembers).where(eq(schema.guildMembers.guildId, g.id));
@@ -101,12 +112,13 @@ export async function registerSocialRoutes(app: FastifyInstance) {
         hasPendingApplication: applied.length > 0,
       });
     }
-    return { guilds: out, nextCursor: null, serverTime: new Date().toISOString() };
+    return { guilds: out, nextCursor, serverTime: new Date().toISOString() };
   });
 
   app.get('/api/guilds/rankings', async (req, reply) => {
-    const limit = Math.min(100, Number((req.query as any).limit ?? 50));
-    const rows = await db.select({
+    const limit = Math.min(100, Math.max(1, Number((req.query as any).limit ?? 20)));
+    const offset = parseOffsetCursor((req.query as any).cursor);
+    const rawRows = await db.select({
       guildId: schema.guilds.id,
       name: schema.guilds.name,
       tag: schema.guilds.tag,
@@ -115,7 +127,8 @@ export async function registerSocialRoutes(app: FastifyInstance) {
       nameStyleMode: schema.guilds.nameStyleMode,
       nameStyleColors: schema.guilds.nameStyleColors,
       memberCount: sql<number>`(select count(*) from guild_members gm where gm.guild_id = guilds.id)::int`,
-    }).from(schema.guilds).orderBy(desc(schema.guilds.level), desc(schema.guilds.experience)).limit(limit);
+    }).from(schema.guilds).orderBy(desc(schema.guilds.level), desc(schema.guilds.experience), asc(schema.guilds.id)).limit(limit + 1).offset(offset);
+    const { items: rows, nextCursor } = finalizePage(rawRows, offset, limit);
     return {
       guilds: rows.map((row, index) => ({
         id: row.guildId,
@@ -127,9 +140,9 @@ export async function registerSocialRoutes(app: FastifyInstance) {
         memberCount: Number(row.memberCount),
         memberCapacity: GUILD_CONFIG.baseMemberCapacity + row.level,
         nameStyle: { mode: row.nameStyleMode, colors: row.nameStyleColors ?? [] },
-        rank: index + 1,
+        rank: offset + index + 1,
       })),
-      nextCursor: null,
+      nextCursor,
       serverTime: new Date().toISOString(),
     };
   });
@@ -156,12 +169,16 @@ export async function registerSocialRoutes(app: FastifyInstance) {
     return { guild: guildPublic(guild), serverTime: new Date().toISOString() };
   });
 
-  app.post('/api/guilds/:guildId/apply', async (req, reply) => {
+  const applyToGuildHandler = async (req: any, reply: any) => {
     const player = await requireAuth(req, reply);
     const guildId = String((req.params as any).guildId);
     const message = String((req.body as any)?.message ?? '').slice(0, 120);
     const guild = (await db.select().from(schema.guilds).where(eq(schema.guilds.id, guildId)))[0];
     if (!guild) throw new AppError('GUILD_NOT_FOUND', '公会不存在。');
+    if (guild.recruitmentMode === 'closed') throw new AppError('GUILD_CLOSED', '该公会当前不接受申请。');
+    if (player.level < (guild.minimumApplicationLevel ?? 0)) {
+      throw new AppError('LEVEL_REQUIREMENT', `需要等级 ${guild.minimumApplicationLevel} 才能申请加入该公会。`);
+    }
     const member = await db.select().from(schema.guildMembers).where(eq(schema.guildMembers.playerId, player.id));
     if (member.length) throw new AppError('ALREADY_IN_GUILD', '你已在公会中。');
     const existing = await db.select().from(schema.guildApplications).where(and(
@@ -169,8 +186,10 @@ export async function registerSocialRoutes(app: FastifyInstance) {
     ));
     if (existing.length) throw new AppError('ALREADY_APPLIED', '已提交申请，请等待审核。');
     await db.insert(schema.guildApplications).values({ guildId, playerId: player.id, message });
-    return { success: true };
-  });
+    return { success: true, serverTime: new Date().toISOString() };
+  };
+  app.post('/api/guilds/:guildId/apply', applyToGuildHandler);
+  app.post('/api/guilds/:guildId/applications', applyToGuildHandler);
 
   app.post('/api/guilds/:guildId/join', async (req, reply) => {
     const player = await requireAuth(req, reply);
@@ -212,8 +231,16 @@ export async function registerSocialRoutes(app: FastifyInstance) {
       applications: rows.map((a) => {
         const p = playerMap.get(a.playerId);
         return {
-          id: a.id, playerId: a.playerId, nickname: p?.nickname ?? '未知', level: p?.level ?? 0,
-          publicId: p?.publicId ?? 0, message: a.message, createdAt: a.createdAt.toISOString(),
+          id: a.id,
+          playerId: a.playerId,
+          nickname: p?.nickname ?? '未知',
+          applicantNickname: p?.nickname ?? '未知',
+          level: p?.level ?? 0,
+          applicantLevel: p?.level ?? 0,
+          publicId: p?.publicId ?? 0,
+          applicantPublicId: p?.publicId ?? 0,
+          message: a.message,
+          createdAt: a.createdAt.toISOString(),
         };
       }),
     };
@@ -263,17 +290,19 @@ export async function registerSocialRoutes(app: FastifyInstance) {
 
   app.post('/api/guilds/me/transfer-leadership', async (req, reply) => {
     const player = await requireAuth(req, reply);
-    const targetPlayerId = String((req.body as any)?.playerId ?? '');
+    const targetPlayerId = String((req.body as any)?.membershipId ?? (req.body as any)?.playerId ?? '');
+    if (!targetPlayerId) throw new AppError('MEMBER_NOT_FOUND', '目标成员不存在。');
+    if (targetPlayerId === player.id) throw new AppError('INVALID_TARGET', '不能转让给自己。');
     const membership = (await db.select().from(schema.guildMembers).where(eq(schema.guildMembers.playerId, player.id)))[0];
     if (!membership || membership.role !== 'leader') throw new AppError('NOT_LEADER', '只有会长可以转让。');
     const target = (await db.select().from(schema.guildMembers).where(and(eq(schema.guildMembers.guildId, membership.guildId), eq(schema.guildMembers.playerId, targetPlayerId))))[0];
     if (!target) throw new AppError('MEMBER_NOT_FOUND', '目标成员不存在。');
     await db.transaction(async (tx) => {
-      await tx.update(schema.guildMembers).set({ role: 'member' }).where(and(eq(schema.guildMembers.playerId, player.id), eq(schema.guildMembers.guildId, membership.guildId)));
+      await tx.update(schema.guildMembers).set({ role: 'co_leader' }).where(and(eq(schema.guildMembers.playerId, player.id), eq(schema.guildMembers.guildId, membership.guildId)));
       await tx.update(schema.guildMembers).set({ role: 'leader' }).where(and(eq(schema.guildMembers.playerId, targetPlayerId), eq(schema.guildMembers.guildId, membership.guildId)));
       await tx.update(schema.guilds).set({ leaderId: targetPlayerId }).where(eq(schema.guilds.id, membership.guildId));
     });
-    return { success: true };
+    return { success: true, serverTime: new Date().toISOString() };
   });
 
   app.get('/api/guilds/me/members', async (req, reply) => {
@@ -281,11 +310,28 @@ export async function registerSocialRoutes(app: FastifyInstance) {
     const membership = (await db.select().from(schema.guildMembers).where(eq(schema.guildMembers.playerId, player.id)))[0];
     if (!membership) return { members: [], nextCursor: null, serverTime: new Date().toISOString() };
     const rows = await db.select().from(schema.guildMembers).where(eq(schema.guildMembers.guildId, membership.guildId));
-    const players = await db.select().from(schema.players);
+    const [players, runs, reincRows] = await Promise.all([
+      db.select().from(schema.players),
+      db.select().from(schema.fishingRuns).orderBy(desc(schema.fishingRuns.lastSyncAt)),
+      db.select().from(schema.playerReincarnations),
+    ]);
     const pMap = new Map(players.map((p) => [p.id, p]));
-    return {
-      members: rows.map((m) => {
+    const reincMap = new Map(reincRows.map((r) => [r.playerId, r.round]));
+    const runningRunByPlayer = new Map<string, typeof schema.fishingRuns.$inferSelect>();
+    const latestRunByPlayer = new Map<string, typeof schema.fishingRuns.$inferSelect>();
+    for (const run of runs) {
+      if (!latestRunByPlayer.has(run.playerId)) latestRunByPlayer.set(run.playerId, run);
+      if (run.status === 'running' && !runningRunByPlayer.has(run.playerId)) runningRunByPlayer.set(run.playerId, run);
+    }
+    const q = (req.query ?? {}) as any;
+    const limit = Math.min(100, Math.max(1, Number(q.limit ?? 30)));
+    const allMembers = rows.map((m) => {
         const p = pMap.get(m.playerId);
+        const activeRun = runningRunByPlayer.get(m.playerId);
+        const latestRun = activeRun ?? latestRunByPlayer.get(m.playerId);
+        const fishingStatus = activeRun
+          ? (activeRun.mode === 'offline' ? 'offline_fishing' : 'online_fishing')
+          : 'offline';
         return {
           membershipId: m.playerId,
           playerId: m.playerId,
@@ -302,13 +348,16 @@ export async function registerSocialRoutes(app: FastifyInstance) {
           totalDonatedGold: m.totalDonatedGold,
           totalTaxContributed: m.totalTaxContributed,
           currentBiomeId: p?.currentBiomeId ?? null,
-          lastFishedAt: null,
-          fishingStatus: 'offline',
-          reincarnationRound: 0,
+          lastFishedAt: latestRun?.lastSyncAt?.toISOString() ?? null,
+          fishingStatus,
+          reincarnationRound: reincMap.get(m.playerId) ?? 0,
           nameStyle: { mode: p?.nameStyleMode ?? 'default', colors: p?.nameStyleColors ?? [], angle: p?.nameStyleAngle ?? undefined },
         };
-      }),
-      nextCursor: null,
+      });
+    const paged = paginateSlice(allMembers, q.cursor, limit);
+    return {
+      members: paged.items,
+      nextCursor: paged.nextCursor,
       serverTime: new Date().toISOString(),
     };
   });
@@ -332,8 +381,8 @@ export async function registerSocialRoutes(app: FastifyInstance) {
   app.patch('/api/guilds/me/settings', async (req, reply) => {
     const player = await requireAuth(req, reply);
     const body = z.object({
-      publicDescription: z.string().max(120).optional(),
-      announcement: z.string().max(120).optional(),
+      publicDescription: z.string().max(500).optional(),
+      announcement: z.string().max(500).optional(),
       recruitmentMode: z.enum(['open', 'application', 'closed']).optional(),
       minimumApplicationLevel: z.number().int().min(0).max(100_000).optional(),
       taxRate: z.number().int().min(0).max(50).optional(),
@@ -341,21 +390,18 @@ export async function registerSocialRoutes(app: FastifyInstance) {
     }).parse(req.body as any);
     const membership = (await db.select().from(schema.guildMembers).where(eq(schema.guildMembers.playerId, player.id)))[0];
     if (!membership) throw new AppError('NOT_IN_GUILD', '你不在公会中。');
-    if (body.publicDescription !== undefined) {
-      await db.update(schema.guilds).set({ publicDescription: body.publicDescription }).where(eq(schema.guilds.id, membership.guildId));
-    }
-    if (body.announcement !== undefined && membership.role !== 'member') {
-      await db.update(schema.guilds).set({ announcement: body.announcement }).where(eq(schema.guilds.id, membership.guildId));
-    }
+    if (membership.role === 'member') throw new AppError('PERMISSION_DENIED', '没有修改公会设置的权限。');
     const taxRate = body.taxRate ?? body.taxRatePercent;
-    if ((taxRate !== undefined || body.recruitmentMode !== undefined || body.minimumApplicationLevel !== undefined) && membership.role !== 'member') {
-      await db.update(schema.guilds).set({
-        ...(taxRate !== undefined ? { taxRatePercent: taxRate } : {}),
-        ...(body.recruitmentMode !== undefined ? { recruitmentMode: body.recruitmentMode } : {}),
-        ...(body.minimumApplicationLevel !== undefined ? { minimumApplicationLevel: body.minimumApplicationLevel } : {}),
-      }).where(eq(schema.guilds.id, membership.guildId));
+    const patch: Record<string, unknown> = {};
+    if (body.publicDescription !== undefined) patch.publicDescription = body.publicDescription;
+    if (body.announcement !== undefined) patch.announcement = body.announcement;
+    if (body.recruitmentMode !== undefined) patch.recruitmentMode = body.recruitmentMode;
+    if (body.minimumApplicationLevel !== undefined) patch.minimumApplicationLevel = body.minimumApplicationLevel;
+    if (taxRate !== undefined && membership.role === 'leader') patch.taxRatePercent = taxRate;
+    if (Object.keys(patch).length > 0) {
+      await db.update(schema.guilds).set(patch as any).where(eq(schema.guilds.id, membership.guildId));
     }
-    return { success: true };
+    return { success: true, serverTime: new Date().toISOString() };
   });
 
   app.patch('/api/guilds/me/identity', async (req, reply) => {
@@ -373,39 +419,68 @@ export async function registerSocialRoutes(app: FastifyInstance) {
 
   app.patch('/api/guilds/me/name-style', async (req, reply) => {
     const player = await requireAuth(req, reply);
+    const styleSchema = z.object({
+      mode: z.enum(['default', 'solid', 'gradient']),
+      color: z.string().nullable().optional(),
+      colors: z.array(z.string()).max(4).optional(),
+      angle: z.number().int().min(0).max(360).nullable().optional(),
+    });
     const parsed = z.object({
-      mode: z.enum(['default', 'solid', 'gradient']).optional(), color: z.string().optional(), colors: z.array(z.string()).max(4).optional(), angle: z.number().int().min(0).max(360).optional(),
-      nameStyle: z.object({ mode: z.enum(['default', 'solid', 'gradient']), color: z.string().optional(), colors: z.array(z.string()).max(4).optional(), angle: z.number().int().min(0).max(360).optional() }).optional(),
+      mode: z.enum(['default', 'solid', 'gradient']).optional(),
+      color: z.string().nullable().optional(),
+      colors: z.array(z.string()).max(4).optional(),
+      angle: z.number().int().min(0).max(360).nullable().optional(),
+      nameStyle: styleSchema.optional(),
     }).parse(req.body as any);
     const body = parsed.nameStyle ?? parsed;
     if (!body.mode) throw new AppError('VALIDATION_ERROR', '名称样式无效。');
     const membership = (await db.select().from(schema.guildMembers).where(eq(schema.guildMembers.playerId, player.id)))[0];
     if (!membership || membership.role === 'member') throw new AppError('PERMISSION_DENIED', '没有权限。');
     const guild = (await db.select().from(schema.guilds).where(eq(schema.guilds.id, membership.guildId)))[0];
-    const cost = body.mode === 'gradient' ? GUILD_CONFIG.nameStyleGradientBaseCost + Math.max(0, (body.colors?.length ?? 2) - 2) * GUILD_CONFIG.nameStyleGradientAdditionalColorCost : body.mode === 'solid' ? GUILD_CONFIG.nameStyleSolidCost : 0;
+    const cost = body.mode === 'gradient'
+      ? GUILD_CONFIG.nameStyleGradientBaseCost + Math.max(0, (body.colors?.length ?? 2) - 2) * GUILD_CONFIG.nameStyleGradientAdditionalColorCost
+      : body.mode === 'solid' ? GUILD_CONFIG.nameStyleSolidCost : 0;
     if (!guild || guild.treasuryGold < cost) throw new AppError('INSUFFICIENT_TREASURY', '公会金库金币不足。');
-    const colors = body.mode === 'default' ? [] : body.mode === 'gradient' ? (body.colors ?? []) : body.color ? [body.color] : [];
+    const colors = body.mode === 'default'
+      ? []
+      : body.mode === 'gradient'
+        ? (body.colors ?? [])
+        : (body.colors?.length ? body.colors.slice(0, 1) : body.color ? [body.color] : []);
     await db.transaction(async (tx) => {
-      await tx.update(schema.guilds).set({ treasuryGold: sql`${schema.guilds.treasuryGold} - ${cost}`, nameStyleMode: body.mode!, nameStyleColors: colors, nameStyleAngle: body.angle ?? 35 }).where(eq(schema.guilds.id, membership.guildId));
+      await tx.update(schema.guilds).set({
+        treasuryGold: sql`${schema.guilds.treasuryGold} - ${cost}`,
+        nameStyleMode: body.mode!,
+        nameStyleColors: colors,
+        nameStyleAngle: body.angle ?? 35,
+      }).where(eq(schema.guilds.id, membership.guildId));
       await tx.insert(schema.guildNameStyleLogs).values({ guildId: membership.guildId, mode: body.mode!, colors, costGold: cost });
     });
-    return { success: true };
+    return { success: true, serverTime: new Date().toISOString() };
   });
 
   app.get('/api/guilds/me/totems', async (req, reply) => {
     const player = await requireAuth(req, reply);
     const membership = (await db.select().from(schema.guildMembers).where(eq(schema.guildMembers.playerId, player.id)))[0];
-    if (!membership) return { totems: [] };
+    if (!membership) return { totems: [], availablePower: 0, canUpgrade: false, serverTime: new Date().toISOString() };
     const requiredTypes = ['strength', 'luck', 'experience', 'members', 'treasure'];
     const existing = await db.select().from(schema.guildTotems).where(eq(schema.guildTotems.guildId, membership.guildId));
     const existingTypes = new Set(existing.map((totem) => totem.type));
     for (const type of requiredTypes) {
-      if (!existingTypes.has(type)) await db.insert(schema.guildTotems).values({ guildId: membership.guildId, type });
+      if (!existingTypes.has(type)) await db.insert(schema.guildTotems).values({ guildId: membership.guildId, type, level: 0 });
     }
-    const rows = (await db.select().from(schema.guildTotems).where(eq(schema.guildTotems.guildId, membership.guildId)))
+    const [allRows, syncedGuild] = await Promise.all([
+      db.select().from(schema.guildTotems).where(eq(schema.guildTotems.guildId, membership.guildId)),
+      syncGuildLevel(membership.guildId),
+    ]);
+    const rows = allRows
       .filter((totem) => requiredTypes.includes(totem.type))
       .sort((left, right) => requiredTypes.indexOf(left.type) - requiredTypes.indexOf(right.type));
-    return { totems: rows.map(totemPublic), availablePower: (await db.select().from(schema.guilds).where(eq(schema.guilds.id, membership.guildId)))[0]?.experience ?? 0, serverTime: new Date().toISOString() };
+    return {
+      totems: rows.map(totemPublic),
+      availablePower: availablePowerForGuild(syncedGuild, rows),
+      canUpgrade: membership.role !== 'member',
+      serverTime: new Date().toISOString(),
+    };
   });
 
   app.post('/api/guilds/me/totems/:totemId/donate', async (req, reply) => {
@@ -473,19 +548,32 @@ export async function registerSocialRoutes(app: FastifyInstance) {
 
   app.post('/api/guilds/me/donations', async (req, reply) => {
     const player = await requireAuth(req, reply);
-    const gold = Math.max(1, Number((req.body as any)?.amount ?? (req.body as any)?.gold ?? 0));
+    const gold = Math.floor(Number((req.body as any)?.amount ?? (req.body as any)?.gold ?? 0));
+    if (!Number.isFinite(gold) || gold < 1) throw new AppError('INVALID_AMOUNT', '存入金额无效。');
     if (player.gold < gold) throw new AppError('INSUFFICIENT_GOLD', '金币不足。');
     const membership = (await db.select().from(schema.guildMembers).where(eq(schema.guildMembers.playerId, player.id)))[0];
     if (!membership) throw new AppError('NOT_IN_GUILD', '你不在公会中。');
-    await db.transaction(async (tx) => {
-      await tx.update(schema.players).set({ gold: sql`${schema.players.gold} - ${gold}` }).where(eq(schema.players.id, player.id));
-      await tx.update(schema.guilds).set({
+    const result = await db.transaction(async (tx) => {
+      const [updatedPlayer] = await tx.update(schema.players)
+        .set({ gold: sql`${schema.players.gold} - ${gold}` })
+        .where(and(eq(schema.players.id, player.id), sql`${schema.players.gold} >= ${gold}`))
+        .returning();
+      if (!updatedPlayer) throw new AppError('INSUFFICIENT_GOLD', '金币不足。');
+      const expGain = Math.max(0, Math.floor(gold / 10000));
+      const [updatedGuild] = await tx.update(schema.guilds).set({
         treasuryGold: sql`${schema.guilds.treasuryGold} + ${gold}`,
-        experience: sql`${schema.guilds.experience} + ${gold}`,
-      }).where(eq(schema.guilds.id, membership.guildId));
+        experience: sql`${schema.guilds.experience} + ${expGain}`,
+      }).where(eq(schema.guilds.id, membership.guildId)).returning();
       await tx.update(schema.guildMembers).set({ totalDonatedGold: sql`${schema.guildMembers.totalDonatedGold} + ${gold}` }).where(eq(schema.guildMembers.playerId, player.id));
+      return { updatedPlayer, updatedGuild };
     });
-    return { success: true };
+    await syncGuildLevel(membership.guildId);
+    return {
+      success: true,
+      playerGold: result.updatedPlayer.gold,
+      treasuryGold: result.updatedGuild?.treasuryGold ?? 0,
+      serverTime: new Date().toISOString(),
+    };
   });
 
   app.get('/api/guilds/me/treasury', async (req, reply) => {
@@ -572,7 +660,11 @@ export async function registerSocialRoutes(app: FastifyInstance) {
     if (!guild) throw new AppError('GUILD_NOT_FOUND', '公会不存在。', 404);
     const [members, players] = await Promise.all([db.select().from(schema.guildMembers).where(eq(schema.guildMembers.guildId, guild.id)), db.select().from(schema.players)]);
     const playerMap = new Map(players.map((item) => [item.id, item]));
-    return { items: members.map((member) => { const owner = playerMap.get(member.playerId); return owner ? { membershipId: member.playerId, identity: guildIdentity(owner), role: member.role, joinedAt: member.joinedAt.toISOString(), contribution: member.totalDonatedGold } : null; }).filter(Boolean), nextCursor: null, serverTime: new Date().toISOString() };
+    const q = (req.query ?? {}) as any;
+    const limit = Math.min(100, Math.max(1, Number(q.limit ?? 30)));
+    const allItems = members.map((member) => { const owner = playerMap.get(member.playerId); return owner ? { membershipId: member.playerId, identity: guildIdentity(owner), role: member.role, joinedAt: member.joinedAt.toISOString(), contribution: member.totalDonatedGold } : null; }).filter(Boolean);
+    const paged = paginateSlice(allItems, q.cursor, limit);
+    return { items: paged.items, nextCursor: paged.nextCursor, serverTime: new Date().toISOString() };
   });
 
   app.get('/api/guilds/:publicId/tournament-history', async (req, reply) => { await requireAuth(req, reply); return { items: [], nextCursor: null, serverTime: new Date().toISOString() }; });
@@ -583,38 +675,82 @@ export async function registerSocialRoutes(app: FastifyInstance) {
     const player = await requireAuth(req, reply);
     const membership = (await db.select().from(schema.guildMembers).where(eq(schema.guildMembers.playerId, player.id)))[0];
     if (!membership || membership.role === 'member') throw new AppError('PERMISSION_DENIED', '没有审批权限。');
-    const application = (await db.select().from(schema.guildApplications).where(eq(schema.guildApplications.id, String((req.params as any).applicationId))))[0];
+    const application = (await db.select().from(schema.guildApplications).where(and(
+      eq(schema.guildApplications.id, String((req.params as any).applicationId)),
+      eq(schema.guildApplications.guildId, membership.guildId),
+    )))[0];
     if (!application) throw new AppError('APPLICATION_NOT_FOUND', '申请不存在。');
     await db.transaction(async (tx) => {
-      await tx.update(schema.guildApplications).set({ status: 'approved' }).where(eq(schema.guildApplications.id, application.id));
+      await tx.update(schema.guildApplications).set({ status: 'approved', reviewedAt: new Date() }).where(eq(schema.guildApplications.id, application.id));
       await tx.insert(schema.guildMembers).values({ guildId: membership.guildId, playerId: application.playerId, role: 'member' }).onConflictDoNothing();
     });
-    return { success: true };
+    return { success: true, applicationId: application.id, status: 'approved', serverTime: new Date().toISOString() };
   });
   app.post('/api/guilds/me/applications/:applicationId/reject', async (req, reply) => {
-    await requireAuth(req, reply);
+    const player = await requireAuth(req, reply);
+    const membership = (await db.select().from(schema.guildMembers).where(eq(schema.guildMembers.playerId, player.id)))[0];
+    if (!membership || membership.role === 'member') throw new AppError('PERMISSION_DENIED', '没有审批权限。');
     const applicationId = String((req.params as any).applicationId);
-    await db.update(schema.guildApplications).set({ status: 'rejected' }).where(eq(schema.guildApplications.id, applicationId));
-    return { success: true };
+    const application = (await db.select().from(schema.guildApplications).where(and(
+      eq(schema.guildApplications.id, applicationId),
+      eq(schema.guildApplications.guildId, membership.guildId),
+    )))[0];
+    if (!application) throw new AppError('APPLICATION_NOT_FOUND', '申请不存在。');
+    await db.update(schema.guildApplications).set({ status: 'rejected', reviewedAt: new Date() }).where(eq(schema.guildApplications.id, applicationId));
+    return { success: true, applicationId, status: 'rejected', serverTime: new Date().toISOString() };
   });
 
-  app.patch('/api/guilds/me/members/:membershipId', async (req, reply) => {
-    await requireAuth(req, reply);
-    const membership = (await db.select().from(schema.guildMembers).where(eq(schema.guildMembers.playerId, String((req.params as any).membershipId))))[0];
-    if (!membership) throw new AppError('MEMBER_NOT_FOUND', '成员不存在。');
-    const role = z.enum(['member', 'officer']).parse((req.body as any)?.role);
-    await db.update(schema.guildMembers).set({ role }).where(eq(schema.guildMembers.playerId, membership.playerId));
-    return { success: true };
-  });
-  app.patch('/api/guilds/me/members/:membershipId/role', async (req, reply) => {
-    const role = z.enum(['member', 'officer']).parse((req.body as any)?.role);
-    await db.update(schema.guildMembers).set({ role }).where(eq(schema.guildMembers.playerId, String((req.params as any).membershipId)));
-    return { success: true };
-  });
+  const updateMemberRoleHandler = async (req: any, reply: any) => {
+    const player = await requireAuth(req, reply);
+    const caller = (await db.select().from(schema.guildMembers).where(eq(schema.guildMembers.playerId, player.id)))[0];
+    if (!caller || (caller.role !== 'leader' && caller.role !== 'co_leader')) {
+      throw new AppError('PERMISSION_DENIED', '没有调整职位的权限。');
+    }
+    const targetId = String((req.params as any).membershipId);
+    const target = (await db.select().from(schema.guildMembers).where(and(
+      eq(schema.guildMembers.guildId, caller.guildId),
+      eq(schema.guildMembers.playerId, targetId),
+    )))[0];
+    if (!target) throw new AppError('MEMBER_NOT_FOUND', '成员不存在。');
+    if (target.role === 'leader') throw new AppError('PERMISSION_DENIED', '不能调整会长职位。');
+    const role = z.enum(['member', 'officer', 'co_leader']).parse((req.body as any)?.role);
+    if (role === 'co_leader' && caller.role !== 'leader') {
+      throw new AppError('PERMISSION_DENIED', '只有会长可以任命副会长。');
+    }
+    if (target.role === 'co_leader' && caller.role !== 'leader') {
+      throw new AppError('PERMISSION_DENIED', '只有会长可以调整副会长职位。');
+    }
+    await db.update(schema.guildMembers).set({ role }).where(and(
+      eq(schema.guildMembers.guildId, caller.guildId),
+      eq(schema.guildMembers.playerId, target.playerId),
+    ));
+    return { success: true, serverTime: new Date().toISOString() };
+  };
+  app.patch('/api/guilds/me/members/:membershipId', updateMemberRoleHandler);
+  app.patch('/api/guilds/me/members/:membershipId/role', updateMemberRoleHandler);
+
   app.delete('/api/guilds/me/members/:membershipId', async (req, reply) => {
-    await db.delete(schema.guildMembers).where(eq(schema.guildMembers.playerId, String((req.params as any).membershipId)));
-    return { success: true };
+    const player = await requireAuth(req, reply);
+    const caller = (await db.select().from(schema.guildMembers).where(eq(schema.guildMembers.playerId, player.id)))[0];
+    if (!caller || caller.role === 'member') throw new AppError('PERMISSION_DENIED', '没有移出成员的权限。');
+    const targetId = String((req.params as any).membershipId);
+    if (targetId === player.id) throw new AppError('INVALID_TARGET', '不能移出自己。');
+    const target = (await db.select().from(schema.guildMembers).where(and(
+      eq(schema.guildMembers.guildId, caller.guildId),
+      eq(schema.guildMembers.playerId, targetId),
+    )))[0];
+    if (!target) throw new AppError('MEMBER_NOT_FOUND', '成员不存在。');
+    const rankOrder: Record<string, number> = { member: 1, officer: 2, co_leader: 3, leader: 4 };
+    if ((rankOrder[caller.role] ?? 0) <= (rankOrder[target.role] ?? 0)) {
+      throw new AppError('PERMISSION_DENIED', '权限不足，无法移出该成员。');
+    }
+    await db.delete(schema.guildMembers).where(and(
+      eq(schema.guildMembers.guildId, caller.guildId),
+      eq(schema.guildMembers.playerId, targetId),
+    ));
+    return { success: true, serverTime: new Date().toISOString() };
   });
+
   app.post('/api/guilds/me/boosts/:biomeId', async (req, reply) => {
     const player = await requireAuth(req, reply);
     const membership = (await db.select().from(schema.guildMembers).where(eq(schema.guildMembers.playerId, player.id)))[0];
@@ -624,43 +760,117 @@ export async function registerSocialRoutes(app: FastifyInstance) {
     const biome = (await db.select().from(schema.biomes).where(eq(schema.biomes.id, biomeId)))[0];
     if (!biome) throw new AppError('BIOME_NOT_FOUND', '地图不存在。');
     const cost = units * GUILD_CONFIG.boostUnitCost;
-    if (player.gold < cost) throw new AppError('INSUFFICIENT_GOLD', '金币不足。');
+    const guild = (await db.select().from(schema.guilds).where(eq(schema.guilds.id, membership.guildId)))[0];
+    if (!guild || guild.treasuryGold < cost) throw new AppError('INSUFFICIENT_TREASURY', '公会金库金币不足。');
     const row = (await db.select().from(schema.guildBoosts).where(and(
       eq(schema.guildBoosts.guildId, membership.guildId), eq(schema.guildBoosts.type, biomeId),
     )))[0];
     const now = Date.now();
     const endsAt = new Date(Math.max(now, row?.endsAt?.getTime() ?? 0) + units * GUILD_CONFIG.boostDurationMinutes * 60 * 1000);
     await db.transaction(async (tx) => {
-      await tx.update(schema.players).set({ gold: sql`${schema.players.gold} - ${cost}` }).where(eq(schema.players.id, player.id));
-      await tx.insert(schema.guildBoosts).values({
-        guildId: membership.guildId, type: biomeId, isActive: true, startsAt: new Date(now), endsAt, purchasedUnits: units,
-      }).onConflictDoUpdate({
-        target: [schema.guildBoosts.guildId, schema.guildBoosts.type],
-        set: { isActive: true, startsAt: new Date(now), endsAt, purchasedUnits: (row?.purchasedUnits ?? 0) + units },
-      });
+      const [deducted] = await tx.update(schema.guilds)
+        .set({ treasuryGold: sql`${schema.guilds.treasuryGold} - ${cost}` })
+        .where(and(eq(schema.guilds.id, membership.guildId), sql`${schema.guilds.treasuryGold} >= ${cost}`))
+        .returning();
+      if (!deducted) throw new AppError('INSUFFICIENT_TREASURY', '公会金库金币不足。');
+      const existingBoost = (await tx.select().from(schema.guildBoosts).where(and(
+        eq(schema.guildBoosts.guildId, membership.guildId),
+        eq(schema.guildBoosts.type, biomeId),
+      )))[0];
+      if (existingBoost) {
+        await tx.update(schema.guildBoosts)
+          .set({ isActive: true, startsAt: new Date(now), endsAt, purchasedUnits: (existingBoost.purchasedUnits ?? 0) + units })
+          .where(eq(schema.guildBoosts.id, existingBoost.id));
+      } else {
+        await tx.insert(schema.guildBoosts).values({
+          guildId: membership.guildId, type: biomeId, isActive: true, startsAt: new Date(now), endsAt, purchasedUnits: units,
+        });
+      }
+      // Immediately sync running fishing run snapshots for guild members on this biome
+      const memberRows = await tx.select({ playerId: schema.guildMembers.playerId }).from(schema.guildMembers).where(eq(schema.guildMembers.guildId, membership.guildId));
+      const memberIds = memberRows.map((m) => m.playerId);
+      if (memberIds.length > 0) {
+        const runningRuns = await tx.select().from(schema.fishingRuns).where(and(
+          inArray(schema.fishingRuns.playerId, memberIds),
+          eq(schema.fishingRuns.status, 'running'),
+          eq(schema.fishingRuns.biomeId, biomeId),
+        ));
+        for (const run of runningRuns) {
+          const snap: any = { ...(run.snapshot ?? {}) };
+          const prevEff = snap.effects && typeof snap.effects === 'object' ? snap.effects : {};
+          const prevGuild = prevEff.guild && typeof prevEff.guild === 'object' ? prevEff.guild : {
+            id: guild.id,
+            name: guild.name,
+            tag: guild.tag,
+            taxRatePercent: guild.taxRatePercent,
+            experienceBonusBasisPoints: 0,
+            trophyStatBonus: 0,
+            statBonus: { strength: 0, intelligence: 0, luck: 0, endurance: 0 },
+          };
+          snap.effects = {
+            ...prevEff,
+            guild: {
+              ...prevGuild,
+              biomeBoostExperienceBasisPoints: 5000,
+              biomeBoostEndsAt: endsAt.toISOString(),
+            },
+          };
+          await tx.update(schema.fishingRuns).set({ snapshot: snap }).where(eq(schema.fishingRuns.id, run.id));
+        }
+      }
     });
-    return { success: true, endsAt: endsAt.toISOString(), serverTime: new Date().toISOString() };
+    const startsAtIso = new Date(now).toISOString();
+    const endsAtIso = endsAt.toISOString();
+    return {
+      success: true,
+      action: 'activated',
+      boost: {
+        biomeId,
+        isActive: true,
+        experienceBonusBasisPoints: 5000,
+        startsAt: startsAtIso,
+        endsAt: endsAtIso,
+      },
+      endsAt: endsAtIso,
+      serverTime: new Date().toISOString(),
+    };
   });
 
   app.post('/api/guilds/me/totems/:totemId/upgrade', async (req, reply) => {
     const player = await requireAuth(req, reply);
-    const totemId = String((req.params as any).totemId);
+    const totemKey = String((req.params as any).totemId);
     const membership = (await db.select().from(schema.guildMembers).where(eq(schema.guildMembers.playerId, player.id)))[0];
     if (!membership || membership.role === 'member') throw new AppError('PERMISSION_DENIED', '没有升级图腾的权限。');
-    const [totem, guild] = await Promise.all([
-      db.select().from(schema.guildTotems).where(eq(schema.guildTotems.id, totemId)),
-      db.select().from(schema.guilds).where(eq(schema.guilds.id, membership.guildId)),
+    const requiredTypes = ['strength', 'luck', 'experience', 'members', 'treasure'];
+    const existingTotems = await db.select().from(schema.guildTotems).where(eq(schema.guildTotems.guildId, membership.guildId));
+    const existingTypes = new Set(existingTotems.map((t) => t.type));
+    for (const type of requiredTypes) {
+      if (!existingTypes.has(type)) {
+        await db.insert(schema.guildTotems).values({ guildId: membership.guildId, type, level: 0 });
+      }
+    }
+    const [allTotems, guild] = await Promise.all([
+      db.select().from(schema.guildTotems).where(eq(schema.guildTotems.guildId, membership.guildId)),
+      syncGuildLevel(membership.guildId),
     ]);
-    if (!totem[0] || totem[0].guildId !== membership.guildId) throw new AppError('TOTEM_NOT_FOUND', '图腾不存在。');
-    if (totem[0].level >= 10) throw new AppError('TOTEM_MAX_LEVEL', '图腾已满级。');
-    const cost = levelUpCostFor(totem[0].level);
-    if (guild[0].experience < cost) throw new AppError('INSUFFICIENT_GUILD_POWER', '公会力量不足。');
-    await db.transaction(async (tx) => {
-      await tx.update(schema.guilds).set({ experience: sql`${schema.guilds.experience} - ${cost}` }).where(eq(schema.guilds.id, membership.guildId));
-      await tx.update(schema.guildTotems).set({ level: totem[0].level + 1, donatedGold: 0 }).where(eq(schema.guildTotems.id, totem[0].id));
-    });
-    const updated = (await db.select().from(schema.guildTotems).where(eq(schema.guildTotems.id, totemId)))[0];
-    return { success: true, totem: totemPublic(updated), availablePower: (await db.select().from(schema.guilds).where(eq(schema.guilds.id, membership.guildId)))[0].experience, serverTime: new Date().toISOString() };
+    const targetTotem = allTotems.find((t) => t.type === totemKey || t.id === totemKey);
+    if (!targetTotem || !guild) throw new AppError('TOTEM_NOT_FOUND', '图腾不存在。');
+    const maxLevel = totemMaxLevelFor(targetTotem.type);
+    if (targetTotem.level >= maxLevel) throw new AppError('TOTEM_MAX_LEVEL', '图腾已满级。');
+    const cost = levelUpCostFor(targetTotem.level);
+    const currentPower = availablePowerForGuild(guild, allTotems);
+    if (currentPower < cost) throw new AppError('INSUFFICIENT_GUILD_POWER', '公会力量不足。');
+    const [updatedTotem] = await db.update(schema.guildTotems)
+      .set({ level: targetTotem.level + 1, donatedGold: 0 })
+      .where(eq(schema.guildTotems.id, targetTotem.id))
+      .returning();
+    const updatedTotems = allTotems.map((t) => (t.id === updatedTotem.id ? updatedTotem : t));
+    return {
+      success: true,
+      totem: totemPublic(updatedTotem),
+      availablePower: availablePowerForGuild(guild, updatedTotems),
+      serverTime: new Date().toISOString(),
+    };
   });
 
   // ============ PARTY BOATS ============
@@ -732,7 +942,7 @@ export async function registerSocialRoutes(app: FastifyInstance) {
         role: myBoatOut?.role ?? null,
         canChangeBoatBiome: myBoatOut?.role === 'captain' || myBoatOut?.role === 'helm',
         status: myBoatOut ? 'active' : null,
-        source: null,
+        source: myBoatOut ? (myBoatOut.isPermanent ? 'owned' : 'rented') : null,
         boatDefinitionId: myBoatOut?.boatDefinitionId ?? null,
         boatName: myBoatOut?.boatName ?? null,
         visibility: myBoatOut?.visibility ?? null,
@@ -887,17 +1097,232 @@ export async function registerSocialRoutes(app: FastifyInstance) {
   });
 
   app.post('/api/party-boats/current-biome', async (req, reply) => {
-    const player = await requireAuth(req, reply);
+    const authPlayer = await requireAuth(req, reply);
     const biomeId = z.string().min(1).max(16).parse((req.body as any)?.biomeId);
-    const previousBiomeId = player.currentBiomeId;
-    const member = (await db.select().from(schema.partyBoatMembers).where(eq(schema.partyBoatMembers.playerId, player.id)))[0];
-    const boat = member ? (await db.select().from(schema.partyBoats).where(eq(schema.partyBoats.id, member.boatId)))[0] : null;
-    const previousBoatBiomeId = boat?.biomeId ?? null;
-    await db.transaction(async (tx) => {
-      await tx.update(schema.players).set({ currentBiomeId: biomeId }).where(eq(schema.players.id, player.id));
-      if (boat) await tx.update(schema.partyBoats).set({ biomeId }).where(eq(schema.partyBoats.id, boat.id));
+    const biome = (await db.select().from(schema.biomes).where(eq(schema.biomes.id, biomeId)))[0];
+    if (!biome) throw new AppError('BIOME_NOT_FOUND', '地图不存在。');
+
+    const initialMember = (await db.select().from(schema.partyBoatMembers).where(eq(schema.partyBoatMembers.playerId, authPlayer.id)))[0];
+    if (!initialMember) throw new AppError('NOT_IN_PARTY', '你当前不在任何船队中。');
+    if (initialMember.role !== 'captain' && initialMember.role !== 'helm') {
+      throw new AppError('FORBIDDEN', '只有船长或舵手可以切换船队地图。', 403);
+    }
+
+    const initialCrew = await db.select().from(schema.partyBoatMembers).where(eq(schema.partyBoatMembers.boatId, initialMember.boatId));
+    const lockIds = [...new Set([authPlayer.id, ...initialCrew.map((m) => m.playerId)])];
+
+    const txResult = await withPlayersLock(lockIds, async (tx) => {
+      const member = (await tx.select().from(schema.partyBoatMembers).where(eq(schema.partyBoatMembers.playerId, authPlayer.id)))[0];
+      if (!member) throw new AppError('NOT_IN_PARTY', '你当前不在任何船队中。');
+      if (member.role !== 'captain' && member.role !== 'helm') {
+        throw new AppError('FORBIDDEN', '只有船长或舵手可以切换船队地图。', 403);
+      }
+
+      const boat = (await tx.select().from(schema.partyBoats).where(eq(schema.partyBoats.id, member.boatId)))[0];
+      if (!boat) throw new AppError('BOAT_NOT_FOUND', '船只不存在。');
+
+      const operator = (await tx.select().from(schema.players).where(eq(schema.players.id, authPlayer.id)))[0];
+      if (!operator) throw new AppError('PLAYER_NOT_FOUND', '玩家不存在。', 404);
+
+      if (biomeId !== 'b_001') {
+        const opUnlocked = (await tx.select().from(schema.playerBiomes).where(and(
+          eq(schema.playerBiomes.playerId, authPlayer.id),
+          eq(schema.playerBiomes.biomeId, biomeId),
+        )))[0];
+        if (!opUnlocked?.isUnlocked) throw new AppError('BIOME_LOCKED', '该地图尚未解锁。');
+      }
+
+      const previousBiomeId = operator.currentBiomeId;
+      const previousBoatBiomeId = boat.biomeId;
+      const crewRows = await tx.select().from(schema.partyBoatMembers).where(eq(schema.partyBoatMembers.boatId, boat.id));
+
+      // Idempotent no-op if boat and all unlocked crew are already in biomeId
+      const crewPlayers = await Promise.all(
+        crewRows.map((m: any) => tx.select().from(schema.players).where(eq(schema.players.id, m.playerId)).then((r: any[]) => r[0])),
+      );
+      const memberResults: Array<{ playerId: string; result: 'moved' | 'biome_locked' | 'not_on_boat_biome' | 'guild_competition' | 'unchanged' }> = [];
+
+      if (previousBoatBiomeId === biomeId && previousBiomeId === biomeId && crewPlayers.every((cp: any) => !cp || cp.currentBiomeId === biomeId)) {
+        for (const m of crewRows) {
+          memberResults.push({ playerId: m.playerId, result: 'unchanged' });
+        }
+        return {
+          noOp: true,
+          previousBiomeId,
+          previousBoatBiomeId,
+          movedCount: 0,
+          skippedLockedCount: 0,
+          skippedAwayCount: 0,
+          skippedGuildCompetitionCount: 0,
+          memberResults,
+          crewPlayers,
+          operatorUpdated: operator,
+          operatorSettled: { results: [] as any[], mode: 'online' as const },
+          settledPlayerIds: [] as string[],
+        };
+      }
+
+      const activeGuildTournaments = await tx.select().from(schema.tournaments).where(and(
+        eq(schema.tournaments.type, 'guild'),
+        eq(schema.tournaments.status, 'active'),
+      ));
+
+      let movedCount = 0;
+      let skippedLockedCount = 0;
+      const skippedAwayCount = 0;
+      let skippedGuildCompetitionCount = 0;
+      let operatorUpdated = operator;
+      let operatorSettled: { results: any[]; mode: 'online' | 'offline' } = { results: [], mode: 'online' };
+      let operatorRun: any = null;
+      const settledPlayerIds: string[] = [];
+
+      for (const m of crewRows) {
+        const cp = crewPlayers.find((p: any) => p?.id === m.playerId);
+        if (!cp) continue;
+
+        let isUnlocked = biomeId === 'b_001';
+        if (!isUnlocked) {
+          const pb = (await tx.select().from(schema.playerBiomes).where(and(
+            eq(schema.playerBiomes.playerId, m.playerId),
+            eq(schema.playerBiomes.biomeId, biomeId),
+          )))[0];
+          isUnlocked = Boolean(pb?.isUnlocked);
+        }
+        if (!isUnlocked) {
+          skippedLockedCount += 1;
+          memberResults.push({ playerId: m.playerId, result: 'biome_locked' });
+          continue;
+        }
+
+        if (m.playerId !== authPlayer.id && activeGuildTournaments.length > 0 && cp.currentBiomeId !== biomeId) {
+          const gm = (await tx.select().from(schema.guildMembers).where(eq(schema.guildMembers.playerId, m.playerId)))[0];
+          if (gm) {
+            let inGuildComp = false;
+            for (const gt of activeGuildTournaments) {
+              if (gt.biomeId !== cp.currentBiomeId) continue;
+              const reg = (await tx.select().from(schema.tournamentRegistrations).where(and(
+                eq(schema.tournamentRegistrations.tournamentId, gt.id),
+                eq(schema.tournamentRegistrations.guildId, gm.guildId),
+              )))[0];
+              if (reg) {
+                inGuildComp = true;
+                break;
+              }
+            }
+            if (inGuildComp) {
+              skippedGuildCompetitionCount += 1;
+              memberResults.push({ playerId: m.playerId, result: 'guild_competition' });
+              continue;
+            }
+          }
+        }
+
+        const settled = await settleAllRunsTx(tx, m.playerId, 'party_biome_changed');
+        if (settled.results.length > 0) settledPlayerIds.push(m.playerId);
+
+        const [updatedMember] = await tx.update(schema.players)
+          .set({ currentBiomeId: biomeId })
+          .where(eq(schema.players.id, m.playerId))
+          .returning();
+        const startedRun = await startFishingRunTx(tx, m.playerId, 'online');
+
+        if (cp.currentBiomeId !== biomeId || m.playerId === authPlayer.id) {
+          movedCount += 1;
+          memberResults.push({ playerId: m.playerId, result: 'moved' });
+        } else {
+          memberResults.push({ playerId: m.playerId, result: 'unchanged' });
+        }
+        if (m.playerId === authPlayer.id) {
+          operatorUpdated = updatedMember ?? operatorUpdated;
+          operatorSettled = settled;
+          operatorRun = startedRun;
+        }
+      }
+
+      await tx.update(schema.partyBoats)
+        .set({ biomeId })
+        .where(eq(schema.partyBoats.id, boat.id));
+
+      return {
+        noOp: false,
+        previousBiomeId,
+        previousBoatBiomeId,
+        movedCount,
+        skippedLockedCount,
+        skippedAwayCount,
+        skippedGuildCompetitionCount,
+        memberResults,
+        crewPlayers,
+        operatorUpdated,
+        operatorSettled,
+        operatorRun,
+        settledPlayerIds,
+      };
     });
-    return { previousBiomeId, currentBiomeId: biomeId, changed: previousBiomeId !== biomeId, previousBoatBiomeId, currentBoatBiomeId: boat ? biomeId : null, movedCount: boat ? 1 : 0, skippedLockedCount: 0, skippedAwayCount: 0, serverTime: new Date().toISOString() };
+
+    for (const pid of txResult.settledPlayerIds) {
+      syncAchievementProgress(pid).catch(() => {});
+    }
+
+    const cpMap = new Map<string, any>((txResult.crewPlayers ?? []).filter(Boolean).map((p: any) => [p.id, p]));
+    const formattedMembers = (txResult.memberResults ?? []).map((mr: any) => {
+      const p = cpMap.get(mr.playerId);
+      return {
+        identity: {
+          publicId: p?.publicId ?? 0,
+          nickname: p?.nickname ?? '未知玩家',
+          guildTag: null,
+          level: p?.level ?? 1,
+          avatar: { id: p?.avatarId ?? 'moonfall-scout', name: p?.avatarId ?? 'moonfall-scout', imagePath: `/api/avatars/${p?.avatarId ?? 'moonfall-scout'}/image`, isActive: true },
+          equippedTitle: null,
+          nameStyle: { mode: p?.nameStyleMode ?? 'default', colors: p?.nameStyleColors ?? [], angle: p?.nameStyleAngle ?? undefined },
+        },
+        result: mr.result,
+      };
+    });
+
+    const serverTime = new Date().toISOString();
+    if (txResult.noOp) {
+      return {
+        previousBiomeId: txResult.previousBiomeId,
+        currentBiomeId: biomeId,
+        changed: false,
+        previousBoatBiomeId: txResult.previousBoatBiomeId,
+        currentBoatBiomeId: biomeId,
+        movedCount: 0,
+        skippedLockedCount: 0,
+        skippedAwayCount: 0,
+        skippedGuildCompetitionCount: 0,
+        members: formattedMembers,
+        serverTime,
+      };
+    }
+
+    const operatorSession = await buildSession(txResult.operatorUpdated);
+    const operatorSettlementOverride = txResult.operatorSettled.results.length > 0
+      ? await summarizeSettlement(txResult.operatorSettled.results, txResult.operatorSettled.mode)
+      : undefined;
+    const operatorFishingState = await buildFishingState(authPlayer.id, (txResult as any).operatorRun ?? null, operatorSettlementOverride);
+
+    return {
+      previousBiomeId: txResult.previousBiomeId,
+      currentBiomeId: biomeId,
+      changed: txResult.previousBoatBiomeId !== biomeId || txResult.previousBiomeId !== biomeId,
+      previousBoatBiomeId: txResult.previousBoatBiomeId,
+      currentBoatBiomeId: biomeId,
+      movedCount: txResult.movedCount,
+      skippedLockedCount: txResult.skippedLockedCount,
+      skippedAwayCount: txResult.skippedAwayCount,
+      skippedGuildCompetitionCount: txResult.skippedGuildCompetitionCount,
+      members: formattedMembers,
+      operatorFishingAction: {
+        ...operatorFishingState,
+        player: operatorSession.player,
+        publicIdentity: operatorSession.publicIdentity,
+        serverTime: operatorSession.serverTime,
+      },
+      serverTime,
+    };
   });
 
   app.get('/api/party-boats/public', async (req, reply) => {
@@ -1041,6 +1466,14 @@ export async function registerSocialRoutes(app: FastifyInstance) {
     const player = await requireAuth(req, reply);
     const boat = (await db.select().from(schema.partyBoats).where(eq(schema.partyBoats.id, String((req.params as any).boatId))))[0];
     if (!boat || boat.visibility !== 'public' || boat.status !== 'active') throw new AppError('BOAT_NOT_FOUND', '公开船只不存在。');
+    const existingSelf = await db.select().from(schema.partyBoatMembers).where(eq(schema.partyBoatMembers.playerId, player.id));
+    if (existingSelf.length) throw new AppError('ALREADY_IN_PARTY', '你已在船队中。');
+    const [defRows, currentMembers] = await Promise.all([
+      db.select().from(schema.boatDefinitions).where(eq(schema.boatDefinitions.id, boat.boatDefinitionId)),
+      db.select().from(schema.partyBoatMembers).where(eq(schema.partyBoatMembers.boatId, boat.id)),
+    ]);
+    const cap = defRows[0]?.capacity ?? 3;
+    if (currentMembers.length >= cap) throw new AppError('BOAT_FULL', '该船只人数已满。');
     await db.insert(schema.partyBoatMembers).values({ boatId: boat.id, playerId: player.id, role: 'crew' }).onConflictDoNothing();
     return { success: true };
   });
@@ -1232,13 +1665,15 @@ async function currentCrowdfunding(boatId: string) {
 }
 
 async function buildCrewSnapshot(boat: typeof schema.partyBoats.$inferSelect, defs: (typeof schema.boatDefinitions.$inferSelect)[], currentPlayerId: string) {
-  const [memberRows, allPlayers, titleRows] = await Promise.all([
+  const [memberRows, allPlayers, titleRows, runningRuns] = await Promise.all([
     db.select().from(schema.partyBoatMembers).where(eq(schema.partyBoatMembers.boatId, boat.id)),
     db.select().from(schema.players),
     db.select().from(schema.titles),
+    db.select().from(schema.fishingRuns).where(eq(schema.fishingRuns.status, 'running')),
   ]);
   const playerMap = new Map(allPlayers.map((player) => [player.id, player]));
   const titleMap = new Map(titleRows.map((title) => [title.id, title]));
+  const runMap = new Map(runningRuns.map((r) => [r.playerId, r]));
   const def = defs.find((item) => item.id === boat.boatDefinitionId);
   const status = boat.isPermanent
     ? (boat.maintenanceDueAt && boat.maintenanceDueAt < new Date() ? 'maintenance_due' : 'active')
@@ -1247,6 +1682,10 @@ async function buildCrewSnapshot(boat: typeof schema.partyBoats.$inferSelect, de
     const player = playerMap.get(member.playerId);
     if (!player) return null;
     const title = player.equippedTitleId ? titleMap.get(player.equippedTitleId) : null;
+    const activeRun = runMap.get(player.id);
+    const fishingStatus = activeRun
+      ? (activeRun.mode === 'offline' ? 'offline_fishing' : 'online_fishing')
+      : 'not_fishing';
     return {
       identity: {
         publicId: player.publicId,
@@ -1260,22 +1699,30 @@ async function buildCrewSnapshot(boat: typeof schema.partyBoats.$inferSelect, de
       role: member.role === 'helm' ? 'helmsman' : member.role,
       currentBiomeId: player.currentBiomeId,
       joinedAt: member.joinedAt.toISOString(),
-      isEffectiveForCurrentPlayer: player.currentBiomeId === boat.biomeId,
-      fishingStatus: player.currentBiomeId === boat.biomeId ? 'online_fishing' : 'not_fishing',
+      isEffectiveForCurrentPlayer: status === 'active' && player.currentBiomeId === boat.biomeId,
+      fishingStatus,
     };
   }).filter(Boolean).sort((a: any, b: any) => (a.role === 'captain' ? -1 : b.role === 'captain' ? 1 : a.identity.publicId - b.identity.publicId));
+  const effectiveCrewCount = status === 'active'
+    ? members.filter((m: any) => m.currentBiomeId === boat.biomeId).length
+    : 1;
+  const capacity = def?.capacity ?? 3;
+  const maxBonusBp = def?.crewExperienceBonusBasisPoints ?? (Math.max(1, capacity - 1) * 500);
+  const partyBonusBasisPoints = status === 'active' && effectiveCrewCount > 1
+    ? Math.round(maxBonusBp * Math.min(capacity - 1, effectiveCrewCount - 1) / Math.max(1, capacity - 1))
+    : 0;
   return {
     id: boat.id,
     boatId: boat.id,
     name: boat.name,
     boatDefinitionId: boat.boatDefinitionId,
-    capacity: def?.capacity ?? 3,
+    capacity,
     status,
     source: boat.isPermanent ? 'owned' : 'rented',
     visibility: boat.visibility,
     joinCode: boat.joinCode,
     currentBiomeId: boat.biomeId,
-    partyBonusBasisPoints: Math.max(0, members.length - 1) * 500,
+    partyBonusBasisPoints,
     treasuryGold: boat.treasuryGold,
     rentalEndsAt: boat.rentalEndsAt?.toISOString() ?? null,
     maintenanceDueAt: boat.maintenanceDueAt?.toISOString() ?? null,
@@ -1285,8 +1732,51 @@ async function buildCrewSnapshot(boat: typeof schema.partyBoats.$inferSelect, de
   };
 }
 
+function guildExpToNextLevel(level: number): number {
+  return Math.max(1000, level * 1000);
+}
+
+async function syncGuildLevel(guildId: string) {
+  let g = (await db.select().from(schema.guilds).where(eq(schema.guilds.id, guildId)))[0];
+  if (!g) throw new AppError('GUILD_NOT_FOUND', '公会不存在。');
+  let level = Number(g.level ?? 1);
+  let exp = Number(g.experience ?? 0);
+  let changed = false;
+  while (level < 200 && exp >= guildExpToNextLevel(level)) {
+    exp -= guildExpToNextLevel(level);
+    level += 1;
+    changed = true;
+  }
+  if (changed) {
+    const [updated] = await db.update(schema.guilds)
+      .set({ level, experience: exp })
+      .where(eq(schema.guilds.id, guildId))
+      .returning();
+    g = updated ?? g;
+  }
+  return g;
+}
+
+function totemMaxLevelFor(type: string): number {
+  return type === 'members' ? 20 : 20;
+}
+
 function levelUpCostFor(level: number): number {
-  return Math.floor(100000 * Math.pow(2, level - 1));
+  return Math.max(1, Math.min(5, Math.floor(Math.max(0, level) / 5) + 1));
+}
+
+function spentPowerForTotems(totems: Array<{ level: number }>): number {
+  let spent = 0;
+  for (const t of totems) {
+    for (let lv = 0; lv < t.level; lv += 1) {
+      spent += levelUpCostFor(lv);
+    }
+  }
+  return spent;
+}
+
+function availablePowerForGuild(g: { level: number }, totems: Array<{ level: number }>): number {
+  return Math.max(0, Number(g.level ?? 1) - spentPowerForTotems(totems));
 }
 
 function totemPublic(t: typeof schema.guildTotems.$inferSelect) {
@@ -1296,14 +1786,15 @@ function totemPublic(t: typeof schema.guildTotems.$inferSelect) {
   const effectPerLevel: Record<string, number> = {
     strength: 1, luck: 1, experience: 1, members: 1, treasure: 1,
   };
+  const maxLevel = totemMaxLevelFor(t.type);
   return {
     id: t.id,
     type: t.type,
     name: typeNames[t.type] ?? t.type,
     level: t.level,
-    maxLevel: 10,
+    maxLevel,
     upgradeCost: levelUpCostFor(t.level),
-    nextLevelCost: t.level >= 10 ? null : levelUpCostFor(t.level),
+    nextLevelCost: t.level >= maxLevel ? null : levelUpCostFor(t.level),
     effectPerLevel: effectPerLevel[t.type] ?? 1,
     donatedGold: t.donatedGold,
     activatedUntil: t.activatedUntil?.toISOString() ?? null,
