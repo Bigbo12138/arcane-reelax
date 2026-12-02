@@ -27,11 +27,16 @@ export async function grantPlayerBuff(
   const endsAt = new Date(now.getTime() + remainingMs + input.durationSeconds * 1000);
   if (rows.length) {
     if (isPersonalShop) {
-      await tx.delete(schema.playerBuffs).where(and(
-        eq(schema.playerBuffs.playerId, input.playerId),
-        eq(schema.playerBuffs.buffType, input.buffType),
-        inArray(schema.playerBuffs.source, ['personal_shop', 'player_shop']),
-      ));
+      // 官服行为：同类不同档位的商店 Buff（如碎光顿悟 +25% 与潮痕研习 +30%）同时生效、各自计时，
+      // 钓鱼结算对同类 Buff 求和叠加。这里只合并替换"同类型同档位"的记录。
+      if (sameTierRows.length) {
+        await tx.delete(schema.playerBuffs).where(and(
+          eq(schema.playerBuffs.playerId, input.playerId),
+          eq(schema.playerBuffs.buffType, input.buffType),
+          eq(schema.playerBuffs.bonusBasisPoints, input.bonusBasisPoints),
+          inArray(schema.playerBuffs.source, ['personal_shop', 'player_shop']),
+        ));
+      }
     } else {
       await tx.delete(schema.playerBuffs).where(and(
         eq(schema.playerBuffs.playerId, input.playerId),

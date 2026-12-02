@@ -6,6 +6,7 @@ import { eq, and, sql, asc } from 'drizzle-orm';
 import { requireAuth, requireAuthOrNull } from '../services/auth.js';
 import { AppError } from '../util/errors.js';
 import { loadPlayerContext } from '../services/playerState.js';
+import { PERSONAL_MEDAL_BONUS, PERSONAL_MEDAL_STAT_CAP } from '../services/tournamentScoring.js';
 import { buildSession } from './auth.js';
 import { computePlayerRankings } from './leaderboards.js';
 import { withPlayerLock } from '../services/playerLock.js';
@@ -80,6 +81,27 @@ export async function registerPlayerRoutes(app: FastifyInstance) {
     };
     const biomesAll = await db.select().from(schema.biomes);
     const biomeNameMap = new Map(biomesAll.map((b) => [b.id, b.name]));
+    const [personalMedalRows, playerTrophyRows] = await Promise.all([
+      db.select({ medalType: schema.playerTournamentMedals.medalType }).from(schema.playerTournamentMedals).where(eq(schema.playerTournamentMedals.playerId, player.id)),
+      db.select({ trophyId: schema.playerTrophies.trophyId }).from(schema.playerTrophies).where(eq(schema.playerTrophies.playerId, player.id)),
+    ]);
+    const personalMedalDefs = [
+      { type: 'diamond', bonusPerMedal: PERSONAL_MEDAL_BONUS.diamond },
+      { type: 'platinum', bonusPerMedal: PERSONAL_MEDAL_BONUS.platinum },
+      { type: 'gold', bonusPerMedal: PERSONAL_MEDAL_BONUS.gold },
+      { type: 'silver', bonusPerMedal: PERSONAL_MEDAL_BONUS.silver },
+      { type: 'bronze', bonusPerMedal: PERSONAL_MEDAL_BONUS.bronze },
+      { type: 'participation', bonusPerMedal: PERSONAL_MEDAL_BONUS.participation },
+    ];
+    const personalMedalCounts: Record<string, number> = Object.fromEntries(personalMedalDefs.map((d) => [d.type, 0]));
+    for (const m of personalMedalRows) personalMedalCounts[m.medalType] = (personalMedalCounts[m.medalType] ?? 0) + 1;
+    const personalRawBonus = personalMedalDefs.reduce((sum, d) => sum + (personalMedalCounts[d.type] ?? 0) * d.bonusPerMedal, 0);
+    const ownedTrophyIds = new Set(playerTrophyRows.map((r) => r.trophyId));
+    const sacrificeTrophyDefs = [
+      { type: 'arcane_chaser', name: '奥术追逐者', bonusPerTrophy: 5 },
+      { type: 'arcane_chased', name: '被奥术追逐者', bonusPerTrophy: 5 },
+      { type: 'arcane_researcher', name: '奥术研究员', bonusPerTrophy: 2 },
+    ];
 
     return {
       identity: {
@@ -89,7 +111,7 @@ export async function registerPlayerRoutes(app: FastifyInstance) {
         guildName,
         level: player.level,
         reincarnationRound: ctx.reincarnation?.round ?? 0,
-        avatar: avatar[0] ? { id: avatar[0].id, name: avatar[0].name, imagePath: avatar[0].imagePath, isActive: true } : { id: 'moonfall-scout', name: '溪谷巡游者', imagePath: '/fish/b_001_common_01.webp', isActive: true },
+        avatar: avatar[0] ? { id: avatar[0].id, name: avatar[0].name, imagePath: avatar[0].imagePath, isActive: true } : { id: player.avatarId || 'moonfall-scout', name: player.avatarId || 'moonfall-scout', imagePath: `/api/avatars/${player.avatarId || 'moonfall-scout'}/image`, isActive: true },
         equippedTitle: title[0] ? { id: title[0].id, name: title[0].name, imagePath: title[0].imagePath, description: title[0].description } : null,
         nameStyle: { mode: player.nameStyleMode, colors: player.nameStyleColors ?? [], angle: player.nameStyleAngle ?? undefined },
         equippedFishShowcaseId: player.equippedFishShowcaseId,
@@ -108,21 +130,21 @@ export async function registerPlayerRoutes(app: FastifyInstance) {
       currentBiome: currentBiome ? { id: currentBiome.id, name: currentBiome.name } : null,
       guild: guildTag ? { publicId: 0, name: guildName, tag: guildTag, nameStyle: { mode: 'default', colors: [] } } : null,
       medals: {
-        personalTournament: { medals: [
-          { type: 'diamond', count: 0, bonusPerMedal: 5 }, { type: 'platinum', count: 0, bonusPerMedal: 4 },
-          { type: 'gold', count: 0, bonusPerMedal: 3 }, { type: 'silver', count: 0, bonusPerMedal: 2 },
-          { type: 'bronze', count: 0, bonusPerMedal: 2 }, { type: 'participation', count: 0, bonusPerMedal: 2 },
-        ], totalStatBonus: 0 },
+        personalTournament: {
+          medals: personalMedalDefs.map((d) => ({ ...d, count: personalMedalCounts[d.type] ?? 0 })),
+          rawStatBonus: personalRawBonus,
+          statBonusCap: PERSONAL_MEDAL_STAT_CAP,
+          totalStatBonus: Math.min(personalRawBonus, PERSONAL_MEDAL_STAT_CAP),
+        },
         weeklyTournament: { medals: [
           { type: 'champion', count: 0, bonusPerMedal: 20 }, { type: 'runner_up', count: 0, bonusPerMedal: 18 },
           { type: 'third', count: 0, bonusPerMedal: 16 }, { type: 'fourth', count: 0, bonusPerMedal: 14 },
           { type: 'fifth', count: 0, bonusPerMedal: 12 }, { type: 'participation', count: 0, bonusPerMedal: 10 },
         ], rawStatBonus: 0, effectiveStatBonus: 0, statBonusCap: 1000 },
-        arcaneSacrifice: { trophies: [
-          { type: 'arcane_chaser', name: '奥术追逐者', count: 0, bonusPerTrophy: 5 },
-          { type: 'arcane_chased', name: '被奥术追逐者', count: 0, bonusPerTrophy: 5 },
-          { type: 'arcane_researcher', name: '奥术研究员', count: 0, bonusPerTrophy: 2 },
-        ], totalStatBonus: 0 },
+        arcaneSacrifice: {
+          trophies: sacrificeTrophyDefs.map((d) => ({ ...d, count: ownedTrophyIds.has(d.type) ? 1 : 0 })),
+          totalStatBonus: sacrificeTrophyDefs.filter((d) => ownedTrophyIds.has(d.type)).reduce((sum, d) => sum + d.bonusPerTrophy, 0),
+        },
       },
       achievements: showcasedAchievements,
       fish: fishShowcase.map((item: any) => {
@@ -159,30 +181,24 @@ export async function registerPlayerRoutes(app: FastifyInstance) {
     const player = (await db.select().from(schema.players).where(eq(schema.players.publicId, publicId)))[0];
     if (!player) throw new AppError('PLAYER_NOT_FOUND', '玩家不存在。', 404);
 
-    const [stats, weatherCasts, inv, fishRows, runs, weatherDefs, rankings] = await Promise.all([
+    const [stats, weatherCasts, inv, fishRows, runAgg, weatherDefs, rankings] = await Promise.all([
       db.select().from(schema.playerStats).where(eq(schema.playerStats.playerId, player.id)),
       db.select().from(schema.playerWeatherCasts).where(eq(schema.playerWeatherCasts.playerId, player.id)),
       db.select().from(schema.playerInventoryFish).where(eq(schema.playerInventoryFish.playerId, player.id)),
       db.select().from(schema.fish),
-      db.select().from(schema.fishingRuns).where(eq(schema.fishingRuns.playerId, player.id)),
+      db.select({
+        fishingGold: sql<number>`coalesce(sum(${schema.fishingRuns.batchGold}), 0)::bigint`,
+        fishingExperience: sql<number>`coalesce(sum(${schema.fishingRuns.batchExperience}), 0)::bigint`,
+        batchRelics: sql<number>`coalesce(sum(${schema.fishingRuns.batchRelics}), 0)::bigint`,
+      }).from(schema.fishingRuns).where(eq(schema.fishingRuns.playerId, player.id)),
       db.select().from(schema.weather).orderBy(schema.weather.orderIndex),
       computePlayerRankings(player.id),
     ]);
     const st = stats[0];
     const discovered = inv.filter((x) => x.totalCaught > 0).length;
-    const fishingGold = runs.reduce((sum, r) => sum + Number(r.batchGold ?? 0), 0);
-    const fishingExperience = runs.reduce((sum, r) => sum + Number(r.batchExperience ?? 0), 0);
-
-    let runsRelicDrops = 0;
-    for (const r of runs) {
-      const resultsArr = Array.isArray(r.results) ? (r.results as any[]) : [];
-      let inResults = 0;
-      for (const item of resultsArr) {
-        if ((item?.relics ?? 0) > 0) inResults += 1;
-      }
-      runsRelicDrops += Math.max(inResults, Number(r.batchRelics ?? 0) > 0 && inResults === 0 ? Number(r.batchRelics) : inResults);
-    }
-    const relicDropCount = Math.max(Number(player.totalRelicDrops ?? 0), runsRelicDrops);
+    const fishingGold = Number(runAgg[0]?.fishingGold ?? 0);
+    const fishingExperience = Number(runAgg[0]?.fishingExperience ?? 0);
+    const relicDropCount = Math.max(Number(player.totalRelicDrops ?? 0), Number(runAgg[0]?.batchRelics ?? 0));
 
     const wMap = new Map(weatherCasts.map((x) => [x.weatherId, x.casts]));
     const fishRarityById = new Map(fishRows.map((f) => [f.id, f.rarity]));
@@ -415,7 +431,8 @@ export async function registerPlayerRoutes(app: FastifyInstance) {
 
   app.post('/api/player/gold-penalty/acknowledge', async (req, reply) => {
     const player = await requireAuth(req, reply);
-    const total = Number((req.body as any)?.total ?? 0);
+    // 安全修复：忽略客户端上报的数值，只允许确认服务端记录的真实罚款额
+    const total = player.goldPenaltyTotal;
     await db.update(schema.players).set({ acknowledgedGoldPenaltyTotal: total }).where(eq(schema.players.id, player.id));
     return { goldPenaltyTotal: total, acknowledgedGoldPenaltyTotal: total, serverTime: new Date().toISOString() };
   });
@@ -571,7 +588,7 @@ async function publicIdentity(playerId: string) {
     nickname: player.nickname,
     guildTag: null,
     level: player.level,
-    avatar: avatar[0] ? { id: avatar[0].id, name: avatar[0].name, imagePath: avatar[0].imagePath, isActive: true } : { id: 'moonfall-scout', name: '溪谷巡游者', imagePath: '/fish/b_001_common_01.webp', isActive: true },
+    avatar: avatar[0] ? { id: avatar[0].id, name: avatar[0].name, imagePath: avatar[0].imagePath, isActive: true } : { id: player.avatarId || 'moonfall-scout', name: player.avatarId || 'moonfall-scout', imagePath: `/api/avatars/${player.avatarId || 'moonfall-scout'}/image`, isActive: true },
     equippedTitle: title[0] ? { id: title[0].id, name: title[0].name, imagePath: title[0].imagePath, description: title[0].description } : null,
     nameStyle: { mode: player.nameStyleMode, colors: player.nameStyleColors ?? [], angle: player.nameStyleAngle ?? undefined },
   };

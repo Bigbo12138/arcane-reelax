@@ -2,12 +2,12 @@ import { and, asc, eq, inArray, sql } from 'drizzle-orm';
 import { db } from '../db/client.js';
 import * as schema from '../db/schema.js';
 import { LEVEL_EXP_FORMULA, RARITY_ORDER } from '../constants.js';
-import { rollFishingCategory, rollFishingRarity, rollFishQuantity } from '../config/fishingProbability.js';
+import { rollFishingCategory, rollFishingRarity, rollFishQuantity, ensurePlayerProbabilityOverrides } from '../config/fishingProbability.js';
 import { ONLINE_GEAR_TEMPLATES, qualityStarsFor, rollGearStats } from './gearGeneration.js';
 import { levelMultiplier } from './playerState.js';
-import { recordWeeklyTournamentScoresTx } from './tournamentScoring.js';
+import { GUILD_TOP_MEMBERS_CAP, PERSONAL_UPPER_GROUP_IDS, personalGroupForPlayer, recordWeeklyTournamentScoresTx, resolveGroupConfigs } from './tournamentScoring.js';
 import { getWeatherForBiome } from './weather.js';
-import { joinWorldBossAsBot } from '../routes/worldBoss.js';
+import { listBotCaughtFishOnMarket } from './botFishMarket.js';
 
 const MAX_PLAYER_LEVEL = 20_000;
 const BOT_EMAIL_DOMAIN = '@bot.reelax.local';
@@ -17,7 +17,6 @@ const BOT_GROWTH_SYNC_INTERVAL_MS = 10 * 60_000;
 const BOTS_PER_NORMAL_TICK = 80; // 400 bots / 80 = 5-min full cycle -> 50 casts per bot per cycle = 10 casts/min (6s/cast)
 const CASTS_PER_NORMAL_CYCLE = 50;
 const CASTS_PER_TOURNAMENT_TICK = 10;
-const MAX_WORLD_BOSS_BOTS = 45;
 
 type BuildProfile = 'balanced' | 'intelligence' | 'luck' | 'strength' | 'endurance';
 
@@ -157,13 +156,13 @@ function buildBotProfiles(): BotProfileSpec[] {
     const role: 'leader' | 'officer' | 'member' = memberSlot === 0 ? 'leader' : memberSlot <= 2 ? 'officer' : 'member';
     // Natural tier curve across each guild's 20 members (top 2 competitive, mid bulk, some newcomers for rookie/wave groups)
     const tierCurve = [
-      1.08, 1.02, 0.96, 0.91, 0.86,
-      0.81, 0.76, 0.71, 0.66, 0.61,
-      0.56, 0.50, 0.45, 0.39, 0.33,
-      0.27, 0.21, 0.15, 0.09, 0.04,
+      0.88, 0.84, 0.80, 0.76, 0.72,
+      0.68, 0.64, 0.60, 0.56, 0.52,
+      0.48, 0.44, 0.40, 0.35, 0.30,
+      0.25, 0.20, 0.15, 0.10, 0.05,
     ];
-    const guildVariance = 0.94 + ((BOT_GUILDS.findIndex((g) => g.key === guildKey) * 17) % 13) * 0.01; // 0.94..1.06
-    const tierFactor = Number(Math.max(0.03, Math.min(1.12, (tierCurve[memberSlot] ?? 0.5) * guildVariance)).toFixed(3));
+    const guildVariance = 0.95 + ((BOT_GUILDS.findIndex((g) => g.key === guildKey) * 17) % 8) * 0.01; // 0.95..1.02
+    const tierFactor = Number(Math.max(0.03, Math.min(0.90, (tierCurve[memberSlot] ?? 0.5) * guildVariance)).toFixed(3));
     const code = i < 99 ? `bot${String(i + 1).padStart(2, '0')}` : `bot${i + 1}`;
     const build = builds[(i * 3 + memberSlot) % builds.length]!;
     const activityRate = Math.max(0.55, Math.min(0.95, 0.6 + tierFactor * 0.32));
@@ -212,7 +211,7 @@ function rarityExpMult(rarity: string): number {
 }
 
 function allocateBaseStats(level: number, build: BuildProfile) {
-  const totalPoints = Math.max(0, (Math.max(1, Math.floor(level)) - 1) * 3);
+  const totalPoints = Math.floor(Math.max(0, (Math.max(1, Math.floor(level)) - 1) * 3) * 0.82);
   const ratio = BUILD_RATIOS[build];
   const strength = Math.floor(totalPoints * ratio.strength);
   const intelligence = Math.floor(totalPoints * ratio.intelligence);
@@ -223,20 +222,20 @@ function allocateBaseStats(level: number, build: BuildProfile) {
 }
 
 function gearRarityForLevel(level: number): string {
-  if (level >= 2500) return 'mythic';
-  if (level >= 1500) return 'legendary';
-  if (level >= 800) return 'epic';
-  if (level >= 350) return 'rare';
-  if (level >= 150) return 'fine';
+  if (level >= 4000) return 'mythic';
+  if (level >= 2500) return 'legendary';
+  if (level >= 1500) return 'epic';
+  if (level >= 700) return 'rare';
+  if (level >= 250) return 'fine';
   return 'uncommon';
 }
 
 function gearUpgradeForLevel(level: number): number {
-  if (level >= 2500) return 8;
-  if (level >= 1500) return 6;
-  if (level >= 800) return 5;
-  if (level >= 350) return 3;
-  return 2;
+  if (level >= 4000) return 6;
+  if (level >= 2500) return 5;
+  if (level >= 1500) return 4;
+  if (level >= 700) return 2;
+  return 1;
 }
 
 function pickBaitForLevel(level: number, allBaits: (typeof schema.baits.$inferSelect)[]): typeof schema.baits.$inferSelect | null {
@@ -260,7 +259,7 @@ function pickRodForLevel(level: number, build: BuildProfile, allRods: (typeof sc
   return eligible.sort((a, b) => b.requiredLevel - a.requiredLevel)[0] ?? null;
 }
 
-async function computeMainstreamBenchmark(): Promise<{ anchorLevel: number; medianLevel: number; topLevel: number }> {
+async function computeMainstreamBenchmark(): Promise<{ anchorLevel: number; medianLevel: number; topLevel: number; maxBotLevel: number }> {
   const rows = await db.select({
     level: schema.players.level,
     totalCasts: schema.players.totalCasts,
@@ -275,25 +274,27 @@ async function computeMainstreamBenchmark(): Promise<{ anchorLevel: number; medi
     .sort((a, b) => a - b);
 
   if (!realLevels.length) {
-    return { anchorLevel: 1, medianLevel: 1, topLevel: 1 };
+    return { anchorLevel: 1, medianLevel: 1, topLevel: 1, maxBotLevel: 1 };
   }
   const pct = (p: number) => realLevels[Math.min(realLevels.length - 1, Math.floor((realLevels.length - 1) * p))]!;
   const medianLevel = pct(0.5);
   const p75 = pct(0.75);
-  const p90 = pct(0.9);
-  const anchorLevel = Math.max(1, Math.round(p75 * 0.35 + p90 * 0.65));
-  return { anchorLevel, medianLevel, topLevel: realLevels[realLevels.length - 1]! };
+  const topLevel = realLevels[realLevels.length - 1]!;
+  const maxBotLevel = Math.max(1, Math.floor(topLevel * 0.85));
+  const anchorLevel = Math.max(1, Math.min(maxBotLevel, Math.round(medianLevel * 0.50 + p75 * 0.50)));
+  return { anchorLevel, medianLevel, topLevel, maxBotLevel };
 }
 
 interface BotRuntimeEntry {
   playerId: string;
   spec: BotProfileSpec;
   guildId: string | null;
+  targetLevel: number;
   approxStats: { strength: number; intelligence: number; luck: number; endurance: number };
 }
 
 async function syncBotPopulation(initialBootstrap = false): Promise<Map<string, BotRuntimeEntry>> {
-  const [benchmark, allAvatars, allBiomes, allRods, allBaits, allTemplates, existingAccounts, existingPlayers, existingGuilds] = await Promise.all([
+  const [benchmark, allAvatars, allBiomes, allRods, allBaits, allTemplates, existingAccounts, existingPlayers, existingGuilds, realUnlockedRows] = await Promise.all([
     computeMainstreamBenchmark(),
     db.select().from(schema.avatars).orderBy(asc(schema.avatars.orderIndex)),
     db.select().from(schema.biomes).orderBy(asc(schema.biomes.orderIndex)),
@@ -303,7 +304,19 @@ async function syncBotPopulation(initialBootstrap = false): Promise<Map<string, 
     db.select().from(schema.accounts).where(sql`${schema.accounts.email} LIKE ${'%' + BOT_EMAIL_DOMAIN}`),
     db.select().from(schema.players),
     db.select().from(schema.guilds),
+    db.select({ biomeId: schema.playerBiomes.biomeId })
+      .from(schema.playerBiomes)
+      .innerJoin(schema.players, eq(schema.players.id, schema.playerBiomes.playerId))
+      .innerJoin(schema.accounts, eq(schema.accounts.id, schema.players.accountId))
+      .where(and(
+        eq(schema.playerBiomes.isUnlocked, true),
+        sql`${schema.accounts.email} NOT LIKE ${'%' + BOT_EMAIL_DOMAIN}`,
+        sql`${schema.accounts.email} NOT LIKE ${'%' + SYSTEM_EMAIL_DOMAIN}`,
+      )),
   ]);
+
+  const realUnlockedBiomeIds = new Set<string>(['b_001', ...realUnlockedRows.map((r) => r.biomeId)]);
+  const realUnlockedBiomes = allBiomes.filter((b) => realUnlockedBiomeIds.has(b.id));
 
   const avatarIds = allAvatars.length ? allAvatars.map((a) => a.id) : ['moonfall-scout'];
   const accountByEmail = new Map(existingAccounts.map((a) => [a.email, a]));
@@ -338,12 +351,14 @@ async function syncBotPopulation(initialBootstrap = false): Promise<Map<string, 
     const account = accountByEmail.get(email);
     if (!account) continue;
 
-    const targetLevel = Math.min(MAX_PLAYER_LEVEL, Math.max(1, Math.round(benchmark.anchorLevel * spec.tierFactor)));
+    const targetLevel = Math.min(MAX_PLAYER_LEVEL, benchmark.maxBotLevel, Math.max(1, Math.round(benchmark.anchorLevel * spec.tierFactor)));
+    const maxBiomeCount = Math.max(1, Math.min(realUnlockedBiomes.length, Math.ceil(realUnlockedBiomes.length * Math.min(1, spec.tierFactor / 0.85))));
+    const allowedBiomes = realUnlockedBiomes.slice(0, maxBiomeCount).filter((b) => b.id === 'b_001' || b.requiredLevel <= targetLevel);
     const existing = playerByAccount.get(account.id);
     if (!existing) {
       nextPublicId += 1;
       const baseStats = allocateBaseStats(targetLevel, spec.build);
-      const unlockedBiomes = allBiomes.filter((b) => b.requiredLevel <= targetLevel);
+      const unlockedBiomes = allowedBiomes;
       const topBiome = unlockedBiomes[unlockedBiomes.length - 1] ?? allBiomes[0];
       const rod = pickRodForLevel(targetLevel, spec.build, allRods);
       const bait = pickBaitForLevel(targetLevel, allBaits);
@@ -378,7 +393,9 @@ async function syncBotPopulation(initialBootstrap = false): Promise<Map<string, 
       pendingPlayers.push({ idx, spec, accountId: account.id, targetLevel });
     } else {
       let nextLevel = existing.level;
-      if (targetLevel > existing.level) {
+      if (existing.level > targetLevel) {
+        nextLevel = targetLevel;
+      } else if (targetLevel > existing.level) {
         const delta = targetLevel - existing.level;
         const step = initialBootstrap ? delta : Math.max(3, Math.ceil(delta * 0.35));
         nextLevel = Math.min(targetLevel, existing.level + step);
@@ -387,9 +404,29 @@ async function syncBotPopulation(initialBootstrap = false): Promise<Map<string, 
       const rod = pickRodForLevel(nextLevel, spec.build, allRods);
       const bait = pickBaitForLevel(nextLevel, allBaits);
       const minGold = nextLevel <= 1 ? 0 : Math.round(nextLevel * 600);
-      if (nextLevel !== existing.level || existing.equippedRodId !== (rod?.id ?? existing.equippedRodId) || Number(existing.gold) < minGold) {
+      const statsOutOfSync =
+        existing.baseStrength !== baseStats.strength ||
+        existing.baseIntelligence !== baseStats.intelligence ||
+        existing.baseLuck !== baseStats.luck ||
+        existing.baseEndurance !== baseStats.endurance;
+      const existingAllowedBiomes = realUnlockedBiomes
+        .slice(0, maxBiomeCount)
+        .filter((b) => b.id === 'b_001' || b.requiredLevel <= nextLevel);
+      const allowedBiomeSet = new Set(existingAllowedBiomes.map((b) => b.id));
+      const safeBiomeId = allowedBiomeSet.has(existing.currentBiomeId)
+        ? existing.currentBiomeId
+        : (existingAllowedBiomes[existingAllowedBiomes.length - 1]?.id ?? 'b_001');
+      if (
+        nextLevel !== existing.level ||
+        statsOutOfSync ||
+        existing.equippedRodId !== (rod?.id ?? existing.equippedRodId) ||
+        existing.currentBiomeId !== safeBiomeId ||
+        Number(existing.gold) < minGold
+      ) {
         await db.update(schema.players).set({
           level: nextLevel,
+          experience: nextLevel < existing.level ? 0 : existing.experience,
+          currentBiomeId: safeBiomeId,
           baseStrength: baseStats.strength,
           baseIntelligence: baseStats.intelligence,
           baseLuck: baseStats.luck,
@@ -399,11 +436,12 @@ async function syncBotPopulation(initialBootstrap = false): Promise<Map<string, 
           gold: Math.max(Number(existing.gold), minGold),
         }).where(eq(schema.players.id, existing.id));
       }
-      const approxBoost = Math.round(nextLevel * 0.6);
+      const approxBoost = Math.round(nextLevel * 0.25);
       botMap.set(spec.code, {
         playerId: existing.id,
         spec,
         guildId: null,
+        targetLevel,
         approxStats: {
           strength: baseStats.strength + approxBoost,
           intelligence: baseStats.intelligence + approxBoost,
@@ -438,11 +476,12 @@ async function syncBotPopulation(initialBootstrap = false): Promise<Map<string, 
       const p = playerByAccount.get(item.accountId);
       if (!p) continue;
       const baseStats = allocateBaseStats(p.level, item.spec.build);
-      const approxBoost = Math.round(p.level * 0.6);
+      const approxBoost = Math.round(p.level * 0.25);
       botMap.set(item.spec.code, {
         playerId: p.id,
         spec: item.spec,
         guildId: null,
+        targetLevel: item.targetLevel,
         approxStats: {
           strength: baseStats.strength + approxBoost,
           intelligence: baseStats.intelligence + approxBoost,
@@ -460,21 +499,54 @@ async function syncBotPopulation(initialBootstrap = false): Promise<Map<string, 
     : [];
   const botPlayerById = new Map(botPlayerRows.map((p) => [p.id, p]));
 
+  const existingBotBiomes = allBotPlayerIds.length
+    ? await db.select({
+        playerId: schema.playerBiomes.playerId,
+        biomeId: schema.playerBiomes.biomeId,
+        isUnlocked: schema.playerBiomes.isUnlocked,
+      }).from(schema.playerBiomes).where(inArray(schema.playerBiomes.playerId, allBotPlayerIds))
+    : [];
+  const existingUnlockedByBot = new Map<string, Set<string>>();
+  for (const eb of existingBotBiomes) {
+    if (!eb.isUnlocked) continue;
+    let set = existingUnlockedByBot.get(eb.playerId);
+    if (!set) {
+      set = new Set<string>();
+      existingUnlockedByBot.set(eb.playerId, set);
+    }
+    set.add(eb.biomeId);
+  }
+
   const biomeInserts: Array<typeof schema.playerBiomes.$inferInsert> = [];
+  const biomesToRelock: Array<{ playerId: string; biomeId: string }> = [];
   const rodInserts: Array<typeof schema.playerRods.$inferInsert> = [];
   for (const [, info] of botMap) {
     const p = botPlayerById.get(info.playerId);
     if (!p) continue;
-    for (const b of allBiomes) {
-      if (b.requiredLevel <= p.level) {
-        biomeInserts.push({
-          playerId: p.id,
-          biomeId: b.id,
-          isUnlocked: true,
-          masteryLevel: Math.min(20, Math.floor(p.level / 150)),
-          xpBonusBasisPoints: Math.min(2000, Math.floor(p.level / 150) * 100),
-          directGoldBonusBasisPoints: Math.min(1000, Math.floor(p.level / 200) * 50),
-        });
+    const maxBiomeCount = Math.max(1, Math.min(realUnlockedBiomes.length, Math.ceil(realUnlockedBiomes.length * Math.min(1, info.spec.tierFactor / 0.85))));
+    const allowedBiomes = realUnlockedBiomes
+      .slice(0, maxBiomeCount)
+      .filter((b) => b.id === 'b_001' || b.requiredLevel <= p.level);
+    const allowedIds = new Set(allowedBiomes.map((b) => b.id));
+    allowedIds.add('b_001');
+    const masteryLevel = Math.min(5, Math.floor(p.level / 500));
+    const masteryBp = masteryLevel * 600;
+    for (const b of allowedBiomes) {
+      biomeInserts.push({
+        playerId: p.id,
+        biomeId: b.id,
+        isUnlocked: true,
+        masteryLevel,
+        xpBonusBasisPoints: masteryBp,
+        directGoldBonusBasisPoints: masteryBp,
+      });
+    }
+    const prevUnlocked = existingUnlockedByBot.get(p.id);
+    if (prevUnlocked) {
+      for (const bid of prevUnlocked) {
+        if (!allowedIds.has(bid)) {
+          biomesToRelock.push({ playerId: p.id, biomeId: bid });
+        }
       }
     }
     const rod = allRods.find((r) => r.id === p.equippedRodId) ?? allRods[0];
@@ -482,16 +554,63 @@ async function syncBotPopulation(initialBootstrap = false): Promise<Map<string, 
       rodInserts.push({
         playerId: p.id,
         rodId: rod.id,
-        level: Math.max(1, Math.min(rod.maxLevel, Math.floor(p.level / 5))),
+        level: Math.max(1, Math.min(rod.maxLevel, Math.floor(p.level / 12))),
         isOwned: true,
       });
     }
   }
   for (let i = 0; i < biomeInserts.length; i += 250) {
-    await db.insert(schema.playerBiomes).values(biomeInserts.slice(i, i + 250)).onConflictDoNothing();
+    await db.insert(schema.playerBiomes).values(biomeInserts.slice(i, i + 250)).onConflictDoUpdate({
+      target: [schema.playerBiomes.playerId, schema.playerBiomes.biomeId],
+      set: {
+        isUnlocked: sql`excluded.is_unlocked`,
+        masteryLevel: sql`excluded.mastery_level`,
+        xpBonusBasisPoints: sql`excluded.xp_bonus_basis_points`,
+        directGoldBonusBasisPoints: sql`excluded.direct_gold_basis_points`,
+      },
+    });
+  }
+  for (const relock of biomesToRelock) {
+    await db.update(schema.playerBiomes).set({ isUnlocked: false }).where(and(
+      eq(schema.playerBiomes.playerId, relock.playerId),
+      eq(schema.playerBiomes.biomeId, relock.biomeId),
+    ));
   }
   for (let i = 0; i < rodInserts.length; i += 200) {
-    await db.insert(schema.playerRods).values(rodInserts.slice(i, i + 200)).onConflictDoNothing();
+    await db.insert(schema.playerRods).values(rodInserts.slice(i, i + 200)).onConflictDoUpdate({
+      target: [schema.playerRods.playerId, schema.playerRods.rodId],
+      set: {
+        level: sql`excluded.level`,
+        isOwned: true,
+      },
+    });
+  }
+
+  // Cap existing equipped gear rarity/upgrade for rebalanced bots
+  if (allBotPlayerIds.length > 0) {
+    const existingBotGear = await db.select().from(schema.gearItems).where(and(
+      inArray(schema.gearItems.ownerId, allBotPlayerIds),
+      eq(schema.gearItems.isEquipped, true),
+    ));
+    for (const g of existingBotGear) {
+      const bp = botPlayerById.get(g.ownerId);
+      if (!bp) continue;
+      const desiredRarity = gearRarityForLevel(bp.level);
+      const desiredUpgrade = gearUpgradeForLevel(bp.level);
+      const curRarIdx = RARITY_ORDER.indexOf(g.rarity as (typeof RARITY_ORDER)[number]);
+      const desRarIdx = RARITY_ORDER.indexOf(desiredRarity as (typeof RARITY_ORDER)[number]);
+      if (curRarIdx > desRarIdx) {
+        await db.update(schema.gearItems).set({
+          rarity: desiredRarity,
+          baseStats: rollGearStats(g.templateId, g.quality, desiredRarity),
+          upgradeLevel: desiredUpgrade,
+        }).where(eq(schema.gearItems.id, g.id));
+      } else if (g.upgradeLevel > desiredUpgrade) {
+        await db.update(schema.gearItems).set({
+          upgradeLevel: desiredUpgrade,
+        }).where(eq(schema.gearItems.id, g.id));
+      }
+    }
   }
 
   // Batch create equipped gear for newly created bots
@@ -596,15 +715,19 @@ async function registerBotsForCompetitions(botMap: Map<string, BotRuntimeEntry>)
   const botPlayerIds = [...botMap.values()].map((b) => b.playerId);
   if (!botPlayerIds.length) return;
 
-  const [tournaments, botPlayers, botBiomes] = await Promise.all([
-    db.select().from(schema.tournaments).where(sql`${schema.tournaments.status} IN ('active', 'scheduled') AND ${schema.tournaments.endAt} > ${now}`),
+  const [tournaments, botPlayers, botBiomes, botReincs] = await Promise.all([
+    db.select().from(schema.tournaments).where(sql`${schema.tournaments.status} IN ('active', 'scheduled') AND ${schema.tournaments.endAt} > now()`),
     db.select({ id: schema.players.id, level: schema.players.level }).from(schema.players).where(inArray(schema.players.id, botPlayerIds)),
     db.select({ playerId: schema.playerBiomes.playerId, biomeId: schema.playerBiomes.biomeId, isUnlocked: schema.playerBiomes.isUnlocked })
       .from(schema.playerBiomes)
       .where(inArray(schema.playerBiomes.playerId, botPlayerIds)),
+    db.select({ playerId: schema.playerReincarnations.playerId, round: schema.playerReincarnations.round })
+      .from(schema.playerReincarnations)
+      .where(inArray(schema.playerReincarnations.playerId, botPlayerIds)),
   ]);
 
   const levelMap = new Map(botPlayers.map((p) => [p.id, p.level]));
+  const reincMap = new Map(botReincs.map((r) => [r.playerId, Number(r.round ?? 0)]));
   const unlockedByPlayer = new Map<string, Set<string>>();
   for (const pb of botBiomes) {
     if (!pb.isUnlocked) continue;
@@ -617,23 +740,35 @@ async function registerBotsForCompetitions(botMap: Map<string, BotRuntimeEntry>)
   }
 
   for (const t of tournaments) {
-    const existingRegs = await db.select({ playerId: schema.tournamentRegistrations.playerId, guildId: schema.tournamentRegistrations.guildId })
-      .from(schema.tournamentRegistrations)
-      .where(eq(schema.tournamentRegistrations.tournamentId, t.id));
+    const configs = resolveGroupConfigs(t as any);
+    const existingRegs = await db.select({
+      playerId: schema.tournamentRegistrations.playerId,
+      guildId: schema.tournamentRegistrations.guildId,
+      groupId: schema.tournamentRegistrations.groupId,
+    }).from(schema.tournamentRegistrations).where(eq(schema.tournamentRegistrations.tournamentId, t.id));
 
     if (t.type === 'personal') {
       const registeredIds = new Set(existingRegs.map((r) => r.playerId));
+      const upperGroups = PERSONAL_UPPER_GROUP_IDS.filter((id) => Boolean(configs[id]));
+      const pool = upperGroups.length > 0 ? upperGroups : ['wave', 'tide'];
+      const groupCounts: Record<string, number> = {};
+      for (const g of pool) {
+        groupCounts[g] = existingRegs.filter((r) => r.groupId === g).length;
+      }
       const regInserts: Array<typeof schema.tournamentRegistrations.$inferInsert> = [];
       for (const [, info] of botMap) {
         if (registeredIds.has(info.playerId)) continue;
         const lv = levelMap.get(info.playerId);
         if (lv === undefined) continue;
+        const groupId = personalGroupForPlayer(lv, reincMap.get(info.playerId) ?? 0, groupCounts, pool);
+        const targetBiomeId = configs[groupId]?.biomeId ?? t.biomeId;
         const unlocked = unlockedByPlayer.get(info.playerId) ?? new Set(['b_001']);
-        if (!unlocked.has(t.biomeId)) continue;
+        if (!unlocked.has(targetBiomeId)) continue;
+        if (groupId in groupCounts) groupCounts[groupId] = (groupCounts[groupId] ?? 0) + 1;
         regInserts.push({
           tournamentId: t.id,
           playerId: info.playerId,
-          groupId: groupForLevel(lv),
+          groupId,
           score: 0,
         });
       }
@@ -646,27 +781,25 @@ async function registerBotsForCompetitions(botMap: Map<string, BotRuntimeEntry>)
       for (const [, info] of botMap) {
         if (info.guildId && info.spec.role === 'leader') guildLeaders.set(info.guildId, info.playerId);
       }
+      const hasTwoBiomes = Boolean(configs['map-2-a']);
+      let map1Cnt = existingRegs.filter((r) => r.groupId === 'map-1-a').length;
+      let map2Cnt = existingRegs.filter((r) => r.groupId === 'map-2-a').length;
       const regInserts: Array<typeof schema.tournamentRegistrations.$inferInsert> = [];
       for (const [guildId, leaderId] of guildLeaders) {
         if (registeredGuilds.has(guildId)) continue;
-        regInserts.push({ tournamentId: t.id, playerId: leaderId, guildId, score: 0 });
+        const slot = hasTwoBiomes && map2Cnt < map1Cnt ? 2 : 1;
+        if (slot === 1) map1Cnt += 1;
+        else map2Cnt += 1;
+        const gA = `map-${slot}-a`;
+        const gB = `map-${slot}-b`;
+        regInserts.push({ tournamentId: t.id, playerId: leaderId, guildId, groupId: gA, score: 0 });
+        if (configs[gB]) {
+          regInserts.push({ tournamentId: t.id, playerId: leaderId, guildId, groupId: gB, score: 0 });
+        }
       }
       if (regInserts.length > 0) {
         await db.insert(schema.tournamentRegistrations).values(regInserts).onConflictDoNothing();
       }
-    }
-  }
-
-  // Have up to MAX_WORLD_BOSS_BOTS join any active/preparing World Boss session
-  const bots = [...botMap.values()];
-  let joinedCount = 0;
-  for (let i = 0; i < bots.length && joinedCount < MAX_WORLD_BOSS_BOTS; i += Math.max(1, Math.floor(bots.length / MAX_WORLD_BOSS_BOTS))) {
-    const info = bots[i]!;
-    try {
-      const joined = await joinWorldBossAsBot(info.playerId, info.approxStats, i % 4 !== 0);
-      if (joined) joinedCount += 1;
-    } catch {
-      break;
     }
   }
 }
@@ -680,7 +813,7 @@ async function simulateBotFishingTick(botMap: Map<string, BotRuntimeEntry>) {
   if (!allBots.length) return;
 
   const [activeTournaments, allBiomes, allFish, allBaits] = await Promise.all([
-    db.select().from(schema.tournaments).where(and(eq(schema.tournaments.status, 'active'), sql`${schema.tournaments.endAt} > ${now}`)),
+    db.select().from(schema.tournaments).where(and(eq(schema.tournaments.status, 'active'), sql`${schema.tournaments.endAt} > now()`)),
     db.select().from(schema.biomes).orderBy(asc(schema.biomes.orderIndex)),
     db.select().from(schema.fish),
     db.select().from(schema.baits),
@@ -732,6 +865,25 @@ async function simulateBotFishingTick(botMap: Map<string, BotRuntimeEntry>) {
     fishByBiomeRarity.set(key, list);
   }
 
+  const activeTournamentIds = activeTournaments.map((t) => t.id);
+  const activeRegs = activeTournamentIds.length
+    ? await db.select().from(schema.tournamentRegistrations).where(inArray(schema.tournamentRegistrations.tournamentId, activeTournamentIds))
+    : [];
+  const personalRegByKey = new Map<string, typeof schema.tournamentRegistrations.$inferSelect>();
+  const guildRegsByKey = new Map<string, Array<typeof schema.tournamentRegistrations.$inferSelect>>();
+  for (const r of activeRegs) {
+    if (r.guildId) {
+      const gk = `${r.tournamentId}:${r.guildId}`;
+      const list = guildRegsByKey.get(gk) ?? [];
+      list.push(r);
+      guildRegsByKey.set(gk, list);
+    } else {
+      personalRegByKey.set(`${r.tournamentId}:${r.playerId}`, r);
+    }
+  }
+
+  const fishById = new Map(allFish.map((f) => [f.id, f]));
+  const tickFishToList = new Map<string, { quantity: number; sellerId: string }>();
   const weatherCache = new Map<string, any>();
   const castsToRoll = isTournamentActive ? CASTS_PER_TOURNAMENT_TICK : CASTS_PER_NORMAL_CYCLE;
 
@@ -743,10 +895,19 @@ async function simulateBotFishingTick(botMap: Map<string, BotRuntimeEntry>) {
     try {
       const unlockedSet = unlockedByPlayer.get(info.playerId) ?? new Set(['b_001']);
       let targetBiomeId = player.currentBiomeId;
-      if (activeGuild && unlockedSet.has(activeGuild.biomeId)) {
-        targetBiomeId = activeGuild.biomeId;
-      } else if (activePersonal && unlockedSet.has(activePersonal.biomeId)) {
-        targetBiomeId = activePersonal.biomeId;
+      const myGuildRegs = activeGuild && info.guildId ? (guildRegsByKey.get(`${activeGuild.id}:${info.guildId}`) ?? []) : [];
+      const myGuildCfg = activeGuild && myGuildRegs[0]
+        ? resolveGroupConfigs(activeGuild as any)[myGuildRegs[0].groupId ?? 'map-1-a']
+        : null;
+      const myPersonalReg = activePersonal ? personalRegByKey.get(`${activePersonal.id}:${info.playerId}`) : undefined;
+      const myPersonalCfg = activePersonal && myPersonalReg
+        ? resolveGroupConfigs(activePersonal as any)[myPersonalReg.groupId ?? 'rookie']
+        : null;
+
+      if (myGuildCfg && unlockedSet.has(myGuildCfg.biomeId)) {
+        targetBiomeId = myGuildCfg.biomeId;
+      } else if (myPersonalCfg && unlockedSet.has(myPersonalCfg.biomeId)) {
+        targetBiomeId = myPersonalCfg.biomeId;
       } else {
         const unlockedBiomes = allBiomes.filter((b) => unlockedSet.has(b.id));
         const preferred = unlockedBiomes[unlockedBiomes.length - 1];
@@ -769,9 +930,11 @@ async function simulateBotFishingTick(botMap: Map<string, BotRuntimeEntry>) {
       let totalGold = 0;
       let totalExp = 0;
       let totalFishQty = 0;
+      let totalRelicDrops = 0;
       let totalRelics = 0;
       const fishByRarity: Record<string, number> = {};
       const fishAgg = new Map<string, number>();
+      const botProbability = await ensurePlayerProbabilityOverrides(info.playerId);
 
       for (let i = 0; i < castsToRoll; i++) {
         const category = rollFishingCategory({
@@ -782,6 +945,7 @@ async function simulateBotFishingTick(botMap: Map<string, BotRuntimeEntry>) {
           chestRodMultiplier: 1,
           weatherGearMultiplier: 1,
           weatherRelicMultiplier: w?.relicCategoryMultiplier ?? 1,
+          adminMultipliers: botProbability.categoryMultipliers,
         });
         const rarity = rollFishingRarity({
           minRarityIndex: bait?.minRarityIndex ?? 0,
@@ -790,14 +954,16 @@ async function simulateBotFishingTick(botMap: Map<string, BotRuntimeEntry>) {
           baitLuck: Number(bait?.luck ?? 0),
           baitMultipliers: bait?.fishRarityMultipliers ?? {},
           weatherMultipliers: (w?.rarityMultipliers ?? {}) as Record<string, number>,
+          adminMultipliers: botProbability.rarityMultipliers,
         });
 
         let fishRow: typeof schema.fish.$inferSelect | null = null;
         let quantity = 0;
         let relics = 0;
         if (category === 'relic') {
-          relics = 1;
-          totalRelics += 1;
+          relics = 6 + Math.floor(Math.random() * 7);
+          totalRelicDrops += 1;
+          totalRelics += relics;
         } else {
           const pool = fishByBiomeRarity.get(`${biome.id}:${rarity}`) ?? fishByBiomeRarity.get(`${biome.id}:common`) ?? [];
           fishRow = pool.length ? pool[Math.floor(Math.random() * pool.length)]! : null;
@@ -838,11 +1004,12 @@ async function simulateBotFishingTick(botMap: Map<string, BotRuntimeEntry>) {
       await db.transaction(async (tx) => {
         let newExp = Number(player.experience) + totalExp;
         let newLevel = Number(player.level);
-        while (newLevel < MAX_PLAYER_LEVEL && newExp >= LEVEL_EXP_FORMULA(newLevel)) {
+        const levelCap = Math.min(MAX_PLAYER_LEVEL, Math.max(1, info.targetLevel));
+        while (newLevel < levelCap && newExp >= LEVEL_EXP_FORMULA(newLevel)) {
           newExp -= LEVEL_EXP_FORMULA(newLevel);
           newLevel += 1;
         }
-        if (newLevel >= MAX_PLAYER_LEVEL) {
+        if (newLevel >= levelCap) {
           newExp = 0;
         }
         const baseStats = newLevel > player.level ? allocateBaseStats(newLevel, info.spec.build) : null;
@@ -861,7 +1028,7 @@ async function simulateBotFishingTick(botMap: Map<string, BotRuntimeEntry>) {
           } : {}),
           totalCasts: sql`${schema.players.totalCasts} + ${castsToRoll}`,
           totalFishCaught: sql`${schema.players.totalFishCaught} + ${totalFishQty}`,
-          totalRelicDrops: sql`${schema.players.totalRelicDrops} + ${totalRelics}`,
+          totalRelicDrops: sql`${schema.players.totalRelicDrops} + ${totalRelicDrops}`,
           totalRelicQuantity: sql`${schema.players.totalRelicQuantity} + ${totalRelics}`,
         }).where(eq(schema.players.id, info.playerId));
 
@@ -869,14 +1036,13 @@ async function simulateBotFishingTick(botMap: Map<string, BotRuntimeEntry>) {
           await tx.insert(schema.playerInventoryFish).values({
             playerId: info.playerId,
             fishId,
-            quantity: qty,
+            quantity: 0,
             totalCaught: qty,
             firstCaughtAt: now,
             lastCaughtAt: now,
           }).onConflictDoUpdate({
             target: [schema.playerInventoryFish.playerId, schema.playerInventoryFish.fishId],
             set: {
-              quantity: sql`${schema.playerInventoryFish.quantity} + ${qty}`,
               totalCaught: sql`${schema.playerInventoryFish.totalCaught} + ${qty}`,
               lastCaughtAt: now,
             },
@@ -950,54 +1116,83 @@ async function simulateBotFishingTick(botMap: Map<string, BotRuntimeEntry>) {
         }
 
         for (const t of activeTournaments) {
-          const targets = (t.targets as Array<{ fishId: string; rarity: string; pointsPerFish: number }>) ?? [];
-          const targetMap = new Map(targets.map((tg) => [tg.fishId, tg]));
-          const caughtHere = results.filter((r) => r.kind === 'fish' && r.fishId && targetMap.has(r.fishId));
-          if (!caughtHere.length) continue;
-
-          let pts = 0;
-          let qtySum = 0;
-          for (const r of caughtHere) {
-            const tg = targetMap.get(r.fishId)!;
-            pts += tg.pointsPerFish * (r.quantity ?? 1);
-            qtySum += r.quantity ?? 1;
-          }
-          if (pts <= 0) continue;
-
+          const configs = resolveGroupConfigs(t as any);
           if (t.type === 'personal') {
             const reg = (await tx.select().from(schema.tournamentRegistrations).where(and(
               eq(schema.tournamentRegistrations.tournamentId, t.id),
               eq(schema.tournamentRegistrations.playerId, info.playerId),
             )))[0];
-            if (reg) {
-              await tx.update(schema.tournamentRegistrations)
-                .set({ score: sql`${schema.tournamentRegistrations.score} + ${pts}` })
-                .where(eq(schema.tournamentRegistrations.id, reg.id));
+            if (!reg || !reg.groupId) continue;
+            const cfg = configs[reg.groupId];
+            if (!cfg || cfg.biomeId !== biome.id) continue;
+            const targetMap = new Map(cfg.targets.map((tg) => [tg.fishId, tg]));
+            const caughtHere = results.filter((r) => r.kind === 'fish' && r.fishId && targetMap.has(r.fishId));
+            if (!caughtHere.length) continue;
+
+            let totalPts = 0;
+            for (const r of caughtHere) {
+              const tg = targetMap.get(r.fishId)!;
+              const pts = tg.pointsPerFish;
+              totalPts += pts;
               await tx.insert(schema.tournamentCatchEvents).values({
                 tournamentId: t.id,
                 playerId: info.playerId,
-                fishId: caughtHere[0].fishId,
+                groupId: reg.groupId,
+                fishId: r.fishId,
                 points: pts,
-                quantity: qtySum,
+                quantity: 1,
+                caughtAt: now,
               });
             }
+            if (totalPts > 0) {
+              await tx.update(schema.tournamentRegistrations)
+                .set({ score: sql`${schema.tournamentRegistrations.score} + ${totalPts}` })
+                .where(eq(schema.tournamentRegistrations.id, reg.id));
+            }
           } else if (t.type === 'guild' && info.guildId) {
-            const reg = (await tx.select().from(schema.tournamentRegistrations).where(and(
+            const regs = await tx.select().from(schema.tournamentRegistrations).where(and(
               eq(schema.tournamentRegistrations.tournamentId, t.id),
               eq(schema.tournamentRegistrations.guildId, info.guildId),
-            )))[0];
-            if (reg) {
+            ));
+            for (const reg of regs) {
+              const gKey = reg.groupId || 'map-1-a';
+              const cfg = configs[gKey] ?? configs['map-1-a'] ?? Object.values(configs)[0];
+              if (!cfg || cfg.biomeId !== biome.id) continue;
+              const targetMap = new Map(cfg.targets.map((tg) => [tg.fishId, tg]));
+              const caughtHere = results.filter((r) => r.kind === 'fish' && r.fishId && targetMap.has(r.fishId));
+              if (!caughtHere.length) continue;
+
+              for (const r of caughtHere) {
+                const tg = targetMap.get(r.fishId)!;
+                await tx.insert(schema.tournamentCatchEvents).values({
+                  tournamentId: t.id,
+                  playerId: info.playerId,
+                  guildId: info.guildId,
+                  groupId: reg.groupId ?? gKey,
+                  fishId: r.fishId,
+                  points: tg.pointsPerFish,
+                  quantity: 1,
+                  caughtAt: now,
+                });
+              }
+
+              const sumRes = await tx.execute(sql`
+                SELECT COALESCE(SUM(member_pts), 0)::bigint AS total
+                FROM (
+                  SELECT SUM(e.points)::bigint AS member_pts
+                  FROM tournament_catch_events e
+                  INNER JOIN guild_members gm ON gm.player_id = e.player_id AND gm.guild_id = ${info.guildId}
+                  WHERE e.tournament_id = ${t.id} AND e.guild_id = ${info.guildId}
+                    ${reg.groupId ? sql`AND (e.group_id = ${reg.groupId} OR e.group_id IS NULL)` : sql``}
+                  GROUP BY e.player_id
+                  ORDER BY member_pts DESC
+                  LIMIT ${GUILD_TOP_MEMBERS_CAP}
+                ) sub
+              `);
+              const topSum = Number((sumRes as any).rows?.[0]?.total ?? (Array.isArray(sumRes) ? (sumRes as any)[0]?.total : 0) ?? 0);
               await tx.update(schema.tournamentRegistrations)
-                .set({ score: sql`${schema.tournamentRegistrations.score} + ${pts}` })
+                .set({ score: topSum })
                 .where(eq(schema.tournamentRegistrations.id, reg.id));
-              await tx.insert(schema.tournamentCatchEvents).values({
-                tournamentId: t.id,
-                playerId: info.playerId,
-                guildId: info.guildId,
-                fishId: caughtHere[0].fishId,
-                points: pts,
-                quantity: qtySum,
-              });
             }
           }
         }
@@ -1026,9 +1221,23 @@ async function simulateBotFishingTick(botMap: Map<string, BotRuntimeEntry>) {
           }
         }
       });
+      for (const [fishId, qty] of fishAgg) {
+        if (qty <= 0) continue;
+        const prev = tickFishToList.get(fishId);
+        if (prev) {
+          prev.quantity += qty;
+        } else {
+          tickFishToList.set(fishId, { quantity: qty, sellerId: info.playerId });
+        }
+      }
     } catch (err) {
       console.error('[bot] fishing tick error for', info.spec.code, err);
     }
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+
+  if (tickFishToList.size > 0) {
+    await listBotCaughtFishOnMarket(tickFishToList, fishById);
   }
 }
 

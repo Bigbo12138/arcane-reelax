@@ -2,15 +2,19 @@ import { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { db } from '../db/client.js';
 import * as schema from '../db/schema.js';
+import { computeCurrentStageMasteryFishIds } from '../services/mastery.js';
+import { isDismantlableGearRarity, dismantleGearReward } from '../services/gearDismantle.js';
 import { eq, and, sql, desc, asc, inArray } from 'drizzle-orm';
 import { requireAuth } from '../services/auth.js';
+import { withPlayerLock } from '../services/playerLock.js';
 import { buildSession } from './auth.js';
 import { AppError } from '../util/errors.js';
 import { parseOffsetCursor, finalizePage } from '../util/pagination.js';
 import { ARCANE_CHEST_HARD_PITY, RARITY_ORDER } from '../constants.js';
 import { randomUUID } from 'node:crypto';
-import { gearSellValue, gearStatsAtLevel, gearUpgradeCost, qualityStarsFor, rollGearStats } from '../services/gearGeneration.js';
+import { gearSellValue, gearStatsAtLevel, gearUpgradeCost, gearStatBudget, qualityStarsFor, rollGearStats } from '../services/gearGeneration.js';
 import { reincarnationTalentEffects } from '../services/reincarnationTalents.js';
+import { reconcileTitanTiers, planTitanSale, isTitanRarity } from '../services/titanFish.js';
 import {
   MAGIC_STONE_ASCEND_MIN_LB,
   MAGIC_STONE_ASCEND_RULES,
@@ -31,19 +35,31 @@ export async function registerInventoryRoutes(app: FastifyInstance) {
   app.post('/api/inventory/fish/sell', async (req, reply) => {
     const player = await requireAuth(req, reply);
     const parsed = z.object({
-      items: z.array(z.object({ fishId: z.string().min(1), quantity: z.number().int().positive() })).min(1).max(1000),
+      items: z.array(z.object({ fishId: z.string().min(1), quantity: z.number().int().positive().max(2_147_483_647) })).min(1).max(1000),
     }).parse(req.body as any);
     const requested = parsed.items;
 
     const quantities = new Map<string, number>();
-    for (const item of requested) quantities.set(item.fishId, (quantities.get(item.fishId) ?? 0) + item.quantity);
+    for (const item of requested) {
+      const quantity = (quantities.get(item.fishId) ?? 0) + item.quantity;
+      if (!Number.isSafeInteger(quantity) || quantity > 2_147_483_647) throw new AppError('INVALID_QUANTITY', '出售数量超出限制。');
+      quantities.set(item.fishId, quantity);
+    }
 
-    const [inventoryRows, fishDefs, masteryProtection, reincSettingRow] = await Promise.all([
-      db.select().from(schema.playerInventoryFish).where(eq(schema.playerInventoryFish.playerId, player.id)),
-      db.select().from(schema.fish),
-      loadFishMasteryProtection(player.id),
-      db.select().from(schema.globalSettings).where(eq(schema.globalSettings.key, `reincarnation:${player.id}`)),
+    const { goldEarned, soldQuantity, soldItems } = await withPlayerLock(player.id, async (tx: typeof db) => {
+    const [inventoryRows, titanRows, fishDefs, masteryProtection, reincSettingRow] = await Promise.all([
+      tx.select().from(schema.playerInventoryFish).where(eq(schema.playerInventoryFish.playerId, player.id)),
+      tx.select().from(schema.playerInventoryFishTitanValues).where(eq(schema.playerInventoryFishTitanValues.playerId, player.id)),
+      tx.select().from(schema.fish),
+      loadFishMasteryProtection(player.id, tx),
+      tx.select().from(schema.globalSettings).where(eq(schema.globalSettings.key, `reincarnation:${player.id}`)),
     ]);
+    const titanRowsByFish = new Map<string, Array<{ titanMultiplierUnits: number; quantity: number }>>();
+    for (const row of titanRows) {
+      const list = titanRowsByFish.get(row.fishId) ?? [];
+      list.push({ titanMultiplierUnits: Number(row.titanMultiplierUnits), quantity: Number(row.quantity ?? 0) });
+      titanRowsByFish.set(row.fishId, list);
+    }
     const reincEffects = reincarnationTalentEffects(((reincSettingRow[0]?.value as any)?.ranks) ?? { origin: 1 });
     const npcFishPriceMult = 1 + Math.max(0, Number(reincEffects.npc_fish_price ?? 0)) / 100;
     const inventoryMap = new Map(inventoryRows.map((row) => [row.fishId, row]));
@@ -51,6 +67,7 @@ export async function registerInventoryRoutes(app: FastifyInstance) {
     let goldEarned = 0;
     let soldQuantity = 0;
     const soldItems: Array<{ fishId: string; name: string; quantity: number; gold: number }> = [];
+    const titanUpdates: Array<{ fishId: string; hasRows: boolean; rarity: string; nextPersistedTiers: Array<{ titanMultiplierUnits: number; quantity: number }> }> = [];
     const skippedLockedNames: string[] = [];
 
     for (const [fishId, quantity] of quantities) {
@@ -66,10 +83,20 @@ export async function registerInventoryRoutes(app: FastifyInstance) {
         continue;
       }
       if (!inventory || inventory.quantity < quantity) throw new AppError('INSUFFICIENT_FISH', `${fish.name}数量不足。`);
-      const gold = Math.round(fish.sellPrice * quantity * npcFishPriceMult);
+      const existingTitanRows = titanRowsByFish.get(fishId) ?? [];
+      const salePlan = planTitanSale(fish.rarity, inventory.quantity, existingTitanRows, fish.sellPrice, quantity);
+      const gold = Math.round(salePlan.grossBaseGold * npcFishPriceMult);
       goldEarned += gold;
       soldQuantity += quantity;
       soldItems.push({ fishId, name: fish.name, quantity, gold });
+      if (isTitanRarity(fish.rarity) || existingTitanRows.length > 0) {
+        titanUpdates.push({
+          fishId,
+          hasRows: existingTitanRows.length > 0,
+          rarity: fish.rarity,
+          nextPersistedTiers: salePlan.nextPersistedTiers,
+        });
+      }
     }
 
     if (soldItems.length === 0) {
@@ -79,11 +106,29 @@ export async function registerInventoryRoutes(app: FastifyInstance) {
       throw new AppError('INSUFFICIENT_FISH', '没有可出售的鱼获。');
     }
 
-    await db.transaction(async (tx) => {
       for (const item of soldItems) {
-        await tx.update(schema.playerInventoryFish)
-          .set({ quantity: sql`GREATEST(0, ${schema.playerInventoryFish.quantity} - ${item.quantity})` })
-          .where(and(eq(schema.playerInventoryFish.playerId, player.id), eq(schema.playerInventoryFish.fishId, item.fishId)));
+        const [consumed] = await tx.update(schema.playerInventoryFish)
+          .set({ quantity: sql`${schema.playerInventoryFish.quantity} - ${item.quantity}` })
+          .where(and(eq(schema.playerInventoryFish.playerId, player.id), eq(schema.playerInventoryFish.fishId, item.fishId),
+            eq(schema.playerInventoryFish.isLocked, false), sql`${schema.playerInventoryFish.quantity} >= ${item.quantity}`))
+          .returning({ fishId: schema.playerInventoryFish.fishId });
+        if (!consumed) throw new AppError('INSUFFICIENT_FISH', '鱼获数量或锁定状态已变化，请刷新后重试。');
+      }
+      for (const tu of titanUpdates) {
+        if (tu.hasRows || tu.nextPersistedTiers.length > 0) {
+          await tx.delete(schema.playerInventoryFishTitanValues)
+            .where(and(eq(schema.playerInventoryFishTitanValues.playerId, player.id), eq(schema.playerInventoryFishTitanValues.fishId, tu.fishId)));
+          if (tu.nextPersistedTiers.length > 0) {
+            await tx.insert(schema.playerInventoryFishTitanValues).values(
+              tu.nextPersistedTiers.map((t) => ({
+                playerId: player.id,
+                fishId: tu.fishId,
+                titanMultiplierUnits: t.titanMultiplierUnits,
+                quantity: t.quantity,
+              })),
+            );
+          }
+        }
       }
       await tx.update(schema.players)
         .set({
@@ -92,6 +137,7 @@ export async function registerInventoryRoutes(app: FastifyInstance) {
           npcFishSoldGold: sql`${schema.players.npcFishSoldGold} + ${goldEarned}`,
         })
         .where(eq(schema.players.id, player.id));
+    return { goldEarned, soldQuantity, soldItems };
     });
 
     return {
@@ -220,12 +266,12 @@ export async function registerInventoryRoutes(app: FastifyInstance) {
   app.post('/api/inventory/gear/:gearId/toggle-equipped', async (req, reply) => {
     const player = await requireAuth(req, reply);
     const gearId = String((req.params as any).gearId);
-    const gear = (await db.select().from(schema.gearItems).where(and(eq(schema.gearItems.id, gearId), eq(schema.gearItems.ownerId, player.id))))[0];
+    await withPlayerLock(player.id, async (tx: typeof db) => {
+    const gear = (await tx.select().from(schema.gearItems).where(and(eq(schema.gearItems.id, gearId), eq(schema.gearItems.ownerId, player.id))).for('update'))[0];
     if (!gear) throw new AppError('GEAR_NOT_FOUND', '装备不存在。');
     if (gear.slot === 'magic_stone') throw new AppError('MAGIC_STONE_BOUND', '魔法石永久绑定，不能卸下、出售、分解或转移。');
     if (gear.isMarketListed) throw new AppError('GEAR_MARKET_LISTED', '上架中的装备无法穿戴。');
 
-    await db.transaction(async (tx) => {
       if (!gear.isEquipped) {
         // unequip same-slot items
         if (gear.slot === 'ring') {
@@ -254,14 +300,18 @@ export async function registerInventoryRoutes(app: FastifyInstance) {
     const uniqueIds = [...new Set(body.gearIds)];
     let total = 0;
     const soldGearIds: string[] = [];
-    await db.transaction(async (tx) => {
+    await withPlayerLock(player.id, async (tx: typeof db) => {
       for (const id of uniqueIds) {
-        const gear = (await tx.select().from(schema.gearItems).where(and(eq(schema.gearItems.id, id), eq(schema.gearItems.ownerId, player.id))))[0];
+        const gear = (await tx.select().from(schema.gearItems).where(and(eq(schema.gearItems.id, id), eq(schema.gearItems.ownerId, player.id))).for('update'))[0];
         if (!gear || gear.slot === 'magic_stone' || gear.isEquipped || gear.isLocked || gear.isMarketListed) continue;
+        const [removed] = await tx.delete(schema.gearItems).where(and(
+          eq(schema.gearItems.id, gear.id), eq(schema.gearItems.ownerId, player.id),
+          eq(schema.gearItems.isMarketListed, false), eq(schema.gearItems.isEquipped, false), eq(schema.gearItems.isLocked, false),
+        )).returning({ id: schema.gearItems.id });
+        if (!removed) throw new AppError('GEAR_UNAVAILABLE', '装备状态已变化，请刷新后重试。');
         const value = gearValue(gear);
         total += value;
         soldGearIds.push(gear.id);
-        await tx.delete(schema.gearItems).where(eq(schema.gearItems.id, id));
       }
       if (total > 0) {
         await tx.update(schema.players).set({ gold: sql`${schema.players.gold} + ${total}` }).where(eq(schema.players.id, player.id));
@@ -362,27 +412,75 @@ export async function registerInventoryRoutes(app: FastifyInstance) {
     const itemId = String((req.params as any).itemId);
     const item = INVENTORY_ITEMS.find((entry) => entry.itemId === itemId);
     if (!item) throw new AppError('ITEM_NOT_FOUND', '道具不存在。');
-    const counts = await loadItemCounts(player.id);
-    if ((counts[itemId] ?? 0) < 1) throw new AppError('INSUFFICIENT_ITEMS', '道具数量不足。');
     if (!item.openReward) throw new AppError('ITEM_NOT_OPENABLE', '该道具无法开启。');
-    counts[itemId] -= 1;
-    await saveItemCounts(player.id, counts);
-    await db.update(schema.players).set({
-      relics: sql`${schema.players.relics} + ${item.openReward.relics ?? 0}`,
-      fragments: sql`${schema.players.fragments} + ${item.openReward.fragments ?? 0}`,
-    }).where(eq(schema.players.id, player.id));
+    const body = z.object({
+      quantity: z.coerce.number().int().min(1).max(100).optional().default(1),
+    }).parse((req.body ?? {}) as any);
+    const quantity = body.quantity;
+    const relicsGained = Number(item.openReward.relics ?? 0) * quantity;
+    const fragmentsGained = Number(item.openReward.fragments ?? 0) * quantity;
+
+    const counts = await withPlayerLock(player.id, async (tx) => {
+      const current = { ...(await loadItemCounts(player.id, tx)) };
+      const ownedQty = Math.floor(Number(current[itemId] ?? 0));
+      if (ownedQty < quantity) throw new AppError('INSUFFICIENT_ITEMS', '道具数量不足。');
+      current[itemId] = ownedQty - quantity;
+      await saveItemCounts(player.id, current, tx);
+      await tx.update(schema.players).set({
+        relics: sql`${schema.players.relics} + ${relicsGained}`,
+        fragments: sql`${schema.players.fragments} + ${fragmentsGained}`,
+      }).where(eq(schema.players.id, player.id));
+      return current;
+    });
     const rows = await playerRow(player.id);
+    const items = INVENTORY_ITEMS.map((entry) => ({
+      ...entry,
+      sellerFeeBasisPoints: entry.marketSellerFeeBasisPoints,
+      quantity: Number(counts[entry.itemId] ?? 0),
+    }));
+    const updatedItem = items.find((entry) => entry.itemId === itemId)!;
     return {
-      items: INVENTORY_ITEMS.map((entry) => ({ ...entry, sellerFeeBasisPoints: entry.marketSellerFeeBasisPoints, quantity: counts[entry.itemId] ?? 0 })),
+      item: updatedItem,
+      items,
+      quantityOpened: quantity,
+      rewards: { relics: relicsGained, fragments: fragmentsGained },
+      reward: { relics: relicsGained, fragments: fragmentsGained },
       balances: { relics: rows.relics, fragments: rows.fragments },
-      reward: item.openReward,
       serverTime: new Date().toISOString(),
     };
   });
 
   app.get('/api/inventory/fish/:fishId/titan-values', async (req, reply) => {
-    await requireAuth(req, reply);
-    return { values: [], nextCursor: null, serverTime: new Date().toISOString() };
+    const player = await requireAuth(req, reply);
+    const fishId = String((req.params as any).fishId);
+    const q = (req.query ?? {}) as any;
+    const limit = Math.min(100, Math.max(1, Number(q.limit ?? 50) || 50));
+    const offset = parseOffsetCursor(q.cursor);
+    const [invRows, fishRows, titanRows] = await Promise.all([
+      db.select().from(schema.playerInventoryFish).where(and(
+        eq(schema.playerInventoryFish.playerId, player.id),
+        eq(schema.playerInventoryFish.fishId, fishId),
+      )),
+      db.select().from(schema.fish).where(eq(schema.fish.id, fishId)),
+      db.select().from(schema.playerInventoryFishTitanValues).where(and(
+        eq(schema.playerInventoryFishTitanValues.playerId, player.id),
+        eq(schema.playerInventoryFishTitanValues.fishId, fishId),
+      )),
+    ]);
+    const inv = invRows[0];
+    const fishDef = fishRows[0];
+    if (!inv || !fishDef || inv.quantity <= 0) {
+      return { values: [], nextCursor: null, serverTime: new Date().toISOString() };
+    }
+    const { tiers } = reconcileTitanTiers(
+      fishDef.rarity,
+      inv.quantity,
+      titanRows.map((r) => ({ titanMultiplierUnits: Number(r.titanMultiplierUnits), quantity: Number(r.quantity ?? 0) })),
+      fishDef.sellPrice,
+    );
+    const values = tiers.slice(offset, offset + limit);
+    const nextCursor = offset + limit < tiers.length ? String(offset + limit) : null;
+    return { values, nextCursor, serverTime: new Date().toISOString() };
   });
 
   app.get('/api/inventory/chests', async (req, reply) => {
@@ -392,56 +490,8 @@ export async function registerInventoryRoutes(app: FastifyInstance) {
 
   app.post('/api/inventory/gear/:gearId/upgrade', async (req, reply) => {
     const player = await requireAuth(req, reply);
-    const gearId = String((req.params as any).gearId);
-    const gear = (await db.select().from(schema.gearItems).where(and(eq(schema.gearItems.id, gearId), eq(schema.gearItems.ownerId, player.id))))[0];
-    if (!gear) throw new AppError('GEAR_NOT_FOUND', '装备不存在。');
-    if (gear.isMarketListed) throw new AppError('GEAR_MARKET_LISTED', '上架中的装备无法强化。');
-
-    if (gear.upgradeLevel >= 10) throw new AppError('GEAR_MAX_UPGRADE', '该装备已达到最高强化等级。');
-    const cost = upgradeCost(gear);
-    if (player.gold < cost.gold) throw new AppError('INSUFFICIENT_GOLD', '金币不足。');
-
-    await db.transaction(async (tx) => {
-      await tx.update(schema.players).set({
-        gold: sql`${schema.players.gold} - ${cost.gold}`,
-        totalGearUpgrades: sql`${schema.players.totalGearUpgrades} + 1`,
-      }).where(eq(schema.players.id, player.id));
-      await tx.update(schema.gearItems).set({ upgradeLevel: gear.upgradeLevel + 1, updatedAt: new Date() }).where(eq(schema.gearItems.id, gear.id));
-    });
-    const updated = (await db.select().from(schema.gearItems).where(eq(schema.gearItems.id, gear.id)))[0];
+    const updated = await upgradeOwnedGear(player.id, String((req.params as any).gearId));
     return { gear: gearPublic(updated), success: true, player: await fullPlayer(player.id), serverTime: new Date().toISOString() };
-  });
-
-  app.post('/api/inventory/gear/:gearId/reroll', async (req, reply) => {
-    const player = await requireAuth(req, reply);
-    const gearId = String((req.params as any).gearId);
-    const gear = (await db.select().from(schema.gearItems).where(and(eq(schema.gearItems.id, gearId), eq(schema.gearItems.ownerId, player.id))))[0];
-    if (!gear) throw new AppError('GEAR_NOT_FOUND', '装备不存在。');
-    const cost = rerollCost(gear);
-    if (player.relics < cost) throw new AppError('INSUFFICIENT_RELICS', '遗物不足。');
-
-    const template = (await db.select().from(schema.gearTemplates).where(eq(schema.gearTemplates.id, gear.templateId)))[0];
-    const baseStats = template ? rollGearStats(template.id, gear.quality, gear.rarity) : gear.baseStats;
-
-    await db.transaction(async (tx) => {
-      await tx.update(schema.players).set({ relics: sql`${schema.players.relics} - ${cost}` }).where(eq(schema.players.id, player.id));
-      await tx.update(schema.gearItems).set({ baseStats, updatedAt: new Date() }).where(eq(schema.gearItems.id, gear.id));
-    });
-    const updated = (await db.select().from(schema.gearItems).where(eq(schema.gearItems.id, gear.id)))[0];
-    return { gear: gearPublic(updated), player: await fullPlayer(player.id), serverTime: new Date().toISOString() };
-  });
-
-  app.post('/api/inventory/gear/:gearId/salvage', async (req, reply) => {
-    const player = await requireAuth(req, reply);
-    const gearId = String((req.params as any).gearId);
-    const gear = (await db.select().from(schema.gearItems).where(and(eq(schema.gearItems.id, gearId), eq(schema.gearItems.ownerId, player.id))))[0];
-    if (!gear) throw new AppError('GEAR_NOT_FOUND', '装备不存在。');
-    const relics = salvageRelics(gear);
-    await db.transaction(async (tx) => {
-      await tx.delete(schema.gearItems).where(eq(schema.gearItems.id, gear.id));
-      await tx.update(schema.players).set({ relics: sql`${schema.players.relics} + ${relics}` }).where(eq(schema.players.id, player.id));
-    });
-    return { relicsGained: relics, player: await fullPlayer(player.id), serverTime: new Date().toISOString() };
   });
 
   app.put('/api/inventory/gear/:gearId/lock', async (req, reply) => {
@@ -490,7 +540,7 @@ export async function registerInventoryRoutes(app: FastifyInstance) {
     const entry = saved[slot];
     if (!entry) throw new AppError('LOADOUT_NOT_FOUND', '该配装尚未保存。');
     const ids = entry.gearIds ?? [];
-    await db.transaction(async (tx) => {
+    await withPlayerLock(player.id, async (tx: typeof db) => {
       await tx.update(schema.gearItems).set({ isEquipped: false, equippedSlot: null, updatedAt: new Date() }).where(eq(schema.gearItems.ownerId, player.id));
       for (const id of ids) {
         const item = (await tx.select().from(schema.gearItems).where(and(eq(schema.gearItems.id, id), eq(schema.gearItems.ownerId, player.id))))[0];
@@ -508,7 +558,7 @@ export async function registerInventoryRoutes(app: FastifyInstance) {
     const gearId = String((req.params as any).gearId);
     const gear = (await db.select().from(schema.gearItems).where(and(eq(schema.gearItems.id, gearId), eq(schema.gearItems.ownerId, player.id))))[0];
     if (!gear) throw new AppError('GEAR_NOT_FOUND', '装备不存在。');
-    await db.update(schema.gearItems).set({ isEquipped: false, equippedSlot: null, updatedAt: new Date() }).where(eq(schema.gearItems.id, gear.id));
+    await db.update(schema.gearItems).set({ isEquipped: false, equippedSlot: null, updatedAt: new Date() }).where(and(eq(schema.gearItems.id, gear.id), eq(schema.gearItems.ownerId, player.id)));
     return { gear: gearPublic({ ...gear, isEquipped: false, equippedSlot: null }), player: await fullPlayer(player.id), serverTime: new Date().toISOString() };
   });
   app.patch('/api/gear/:gearId/lock', async (req, reply) => {
@@ -520,27 +570,17 @@ export async function registerInventoryRoutes(app: FastifyInstance) {
   });
   app.post('/api/gear/:gearId/upgrade', async (req, reply) => {
     const player = await requireAuth(req, reply);
-    const gearId = String((req.params as any).gearId);
-    const gear = (await db.select().from(schema.gearItems).where(and(eq(schema.gearItems.id, gearId), eq(schema.gearItems.ownerId, player.id))))[0];
-    if (!gear) throw new AppError('GEAR_NOT_FOUND', '装备不存在。');
-    if (gear.upgradeLevel >= 10) throw new AppError('GEAR_MAX_UPGRADE', '该装备已达到最高强化等级。');
-    const cost = upgradeCost(gear);
-    if (player.gold < cost.gold) throw new AppError('INSUFFICIENT_GOLD', '金币不足。');
-    await db.transaction(async (tx) => {
-      await tx.update(schema.players).set({
-        gold: sql`${schema.players.gold} - ${cost.gold}`,
-        totalGearUpgrades: sql`${schema.players.totalGearUpgrades} + 1`,
-      }).where(eq(schema.players.id, player.id));
-      await tx.update(schema.gearItems).set({ upgradeLevel: gear.upgradeLevel + 1, updatedAt: new Date() }).where(eq(schema.gearItems.id, gear.id));
-    });
-    const updated = (await db.select().from(schema.gearItems).where(eq(schema.gearItems.id, gear.id)))[0];
+    const updated = await upgradeOwnedGear(player.id, String((req.params as any).gearId));
     return { gear: gearPublic(updated), success: true, player: await fullPlayer(player.id), serverTime: new Date().toISOString() };
   });
   app.post('/api/gear/:gearId/reforge', async (req, reply) => {
     const player = await requireAuth(req, reply);
     const gearId = String((req.params as any).gearId);
     const body = z.object({ kind: z.enum(['quality', 'affixes', 'slot']) }).parse(req.body ?? {});
-    const gear = (await db.select().from(schema.gearItems).where(and(eq(schema.gearItems.id, gearId), eq(schema.gearItems.ownerId, player.id))))[0];
+    const { gear, updatedGear, before } = await withPlayerLock(player.id, async (tx: typeof db) => {
+      const currentPlayer = (await tx.select().from(schema.players).where(eq(schema.players.id, player.id)).for('update'))[0];
+      if (!currentPlayer) throw new AppError('PLAYER_NOT_FOUND', '玩家不存在。', 404);
+    const gear = (await tx.select().from(schema.gearItems).where(and(eq(schema.gearItems.id, gearId), eq(schema.gearItems.ownerId, player.id))).for('update'))[0];
     if (!gear) throw new AppError('GEAR_NOT_FOUND', '装备不存在。');
     if (gear.isMarketListed) throw new AppError('GEAR_MARKET_LISTED', '上架中的装备无法重铸。');
     if (body.kind === 'slot' && (gear.slot === 'magic_stone' || rerollSlotCost(gear) === null)) throw new AppError('SLOT_REROLL_UNAVAILABLE', '该装备不支持重随部位。');
@@ -548,15 +588,14 @@ export async function registerInventoryRoutes(app: FastifyInstance) {
     const before = gearPublic(gear);
     let updatedGear = gear;
     if (body.kind === 'slot') {
-      const templates = (await db.select().from(schema.gearTemplates)).filter((template) => template.slot !== gear.slot && template.slot !== 'magic_stone');
+      const templates = (await tx.select().from(schema.gearTemplates)).filter((template) => template.slot !== gear.slot && template.slot !== 'magic_stone');
       const template = templates[Math.floor(Math.random() * templates.length)];
       if (!template) throw new AppError('GEAR_TEMPLATE_MISSING', '没有可用的装备部位。');
       const quality = Math.floor(Math.random() * 101);
       const baseStats = rollGearStats(template.id, quality, gear.rarity);
       const cost = rerollSlotCost(gear) ?? 0;
-      const counts = await loadItemCounts(player.id);
-      if ((counts.arcane_fragment ?? player.fragments) < cost && player.fragments < cost) throw new AppError('INSUFFICIENT_FRAGMENTS', '奥秘碎片不足。');
-      await db.transaction(async (tx) => {
+      if (currentPlayer.fragments < cost) throw new AppError('INSUFFICIENT_FRAGMENTS', '奥秘碎片不足。');
+      await tx.transaction(async (tx) => {
         await tx.update(schema.players).set({ fragments: sql`${schema.players.fragments} - ${cost}` }).where(eq(schema.players.id, player.id));
         updatedGear = (await tx.update(schema.gearItems).set({
           templateId: template.id, name: template.name, slot: template.slot, quality,
@@ -565,39 +604,50 @@ export async function registerInventoryRoutes(app: FastifyInstance) {
       });
     } else {
       const cost = rerollCost(gear);
-      if (player.relics < cost) throw new AppError('INSUFFICIENT_RELICS', '遗物不足。');
+      if (currentPlayer.relics < cost) throw new AppError('INSUFFICIENT_RELICS', '遗物不足。');
       const quality = body.kind === 'quality' ? Math.floor(Math.random() * 101) : gear.quality;
-      const template = (await db.select().from(schema.gearTemplates).where(eq(schema.gearTemplates.id, gear.templateId)))[0];
-      const baseStats = template ? rollGearStats(template.id, quality, gear.rarity) : gear.baseStats;
-      await db.transaction(async (tx) => {
+      const template = (await tx.select().from(schema.gearTemplates).where(eq(schema.gearTemplates.id, gear.templateId)))[0];
+      // 品质重铸固定属性词条；模板重铸保持原有的完全随机行为
+      const baseStats = body.kind === 'quality' ? rerollQualityStats(gear, quality) : (template ? rollGearStats(template.id, quality, gear.rarity) : gear.baseStats);
+      await tx.transaction(async (tx) => {
         await tx.update(schema.players).set({ relics: sql`${schema.players.relics} - ${cost}` }).where(eq(schema.players.id, player.id));
         updatedGear = (await tx.update(schema.gearItems).set({
           baseStats, quality, qualityStars: qualityStarsFor(quality), updatedAt: new Date(),
         }).where(eq(schema.gearItems.id, gear.id)).returning())[0];
       });
     }
+      return { gear, updatedGear, before };
+    });
     return { gear: gearPublic(updatedGear), before, player: await fullPlayer(player.id), affectedLoadoutSlots: gear.isEquipped ? [gear.equippedSlot ?? gear.slot] : [], serverTime: new Date().toISOString() };
   });
 
   app.post('/api/gear/:gearId/limit-break', async (req, reply) => {
     const player = await requireAuth(req, reply);
     const gearId = String((req.params as any).gearId);
-    const gear = (await db.select().from(schema.gearItems).where(and(eq(schema.gearItems.id, gearId), eq(schema.gearItems.ownerId, player.id))))[0];
+    const { gear, updated } = await withPlayerLock(player.id, async (tx: typeof db) => {
+      const currentPlayer = (await tx.select().from(schema.players).where(eq(schema.players.id, player.id)).for('update'))[0];
+      if (!currentPlayer) throw new AppError('PLAYER_NOT_FOUND', '玩家不存在。', 404);
+    const gear = (await tx.select().from(schema.gearItems).where(and(eq(schema.gearItems.id, gearId), eq(schema.gearItems.ownerId, player.id))).for('update'))[0];
     if (!gear) throw new AppError('GEAR_NOT_FOUND', '装备不存在。');
+    if (gear.isMarketListed) throw new AppError('GEAR_MARKET_LISTED', '上架中的装备无法破限。');
     const canLimitBreak = ['exotic', 'arcane'].includes(gear.rarity) || (gear.slot === 'magic_stone' && gear.rarity === 'mythic');
     if (!canLimitBreak) throw new AppError('LIMIT_BREAK_UNAVAILABLE', '该稀有度尚不能破限。');
+    // 对齐官服 0.21.0：破限需要装备强化至 +3 及以上
+    if (gear.upgradeLevel < 3) throw new AppError('GEAR_LIMIT_BREAK_UPGRADE_REQUIRED', '破限需要先将装备强化至 +3 及以上。');
     if (gear.limitBreakPercent >= 20) throw new AppError('GEAR_LIMIT_BREAK_MAX', '破限已达到 20% 上限。');
     const cost = { gold: 5_000_000, legendary: 2, mythic: 1, exotic: 0 };
-    const counts = await loadItemCounts(player.id);
-    if (player.gold < cost.gold) throw new AppError('INSUFFICIENT_GOLD', '金币不足。');
-    if ((counts.legendary_gear_crystal ?? 0) < cost.legendary || (counts.mythic_gear_crystal ?? 0) < cost.mythic) throw new AppError('INSUFFICIENT_CRYSTALS', '结晶不足。');
-    counts.legendary_gear_crystal -= cost.legendary;
-    counts.mythic_gear_crystal -= cost.mythic;
-    const updated = (await db.transaction(async (tx) => {
+    if (currentPlayer.gold < cost.gold) throw new AppError('INSUFFICIENT_GOLD', '金币不足。');
+    const updated = (await tx.transaction(async (tx) => {
+      const counts = await loadItemCounts(player.id, tx);
+      if ((counts.legendary_gear_crystal ?? 0) < cost.legendary || (counts.mythic_gear_crystal ?? 0) < cost.mythic) throw new AppError('INSUFFICIENT_CRYSTALS', '结晶不足。');
+      counts.legendary_gear_crystal -= cost.legendary;
+      counts.mythic_gear_crystal -= cost.mythic;
       await tx.update(schema.players).set({ gold: sql`${schema.players.gold} - ${cost.gold}` }).where(eq(schema.players.id, player.id));
       await saveItemCounts(player.id, counts, tx);
       return tx.update(schema.gearItems).set({ limitBreakPercent: gear.limitBreakPercent + 1, updatedAt: new Date() }).where(eq(schema.gearItems.id, gear.id)).returning();
     }))[0];
+      return { gear, updated };
+    });
     return { gear: gearPublic(updated), player: await fullPlayer(player.id), affectedLoadoutSlots: gear.isEquipped ? [gear.equippedSlot ?? gear.slot] : [], serverTime: new Date().toISOString() };
   });
 
@@ -610,7 +660,10 @@ export async function registerInventoryRoutes(app: FastifyInstance) {
       z.object({ action: z.literal('reroll'), position: z.number().int().min(0).max(2), revision: z.number().int().nonnegative() }),
     ]).parse(req.body ?? {});
 
-    const gear = (await db.select().from(schema.gearItems).where(and(eq(schema.gearItems.id, gearId), eq(schema.gearItems.ownerId, player.id))))[0];
+    const { gear, updatedGear, before } = await withPlayerLock(player.id, async (tx: typeof db) => {
+      const currentPlayer = (await tx.select().from(schema.players).where(eq(schema.players.id, player.id)).for('update'))[0];
+      if (!currentPlayer) throw new AppError('PLAYER_NOT_FOUND', '玩家不存在。', 404);
+    const gear = (await tx.select().from(schema.gearItems).where(and(eq(schema.gearItems.id, gearId), eq(schema.gearItems.ownerId, player.id))).for('update'))[0];
     if (!gear) throw new AppError('GEAR_NOT_FOUND', '装备不存在。');
     if (gear.slot !== 'magic_stone') throw new AppError('MAGIC_STONE_CULTIVATION_UNAVAILABLE', '只有魔法石可以进行培养操作。');
     if (gear.isLocked) throw new AppError('GEAR_LOCKED', '该装备已锁定，请先解锁。');
@@ -625,7 +678,6 @@ export async function registerInventoryRoutes(app: FastifyInstance) {
       ? [...((gear as any).specialAffixes as MagicStoneAffix[])]
       : [];
     const maxAffixes = MAGIC_STONE_MAX_AFFIXES[gear.rarity] ?? 0;
-    const counts = await loadItemCounts(player.id);
     let updatedGear = gear;
 
     if (body.action === 'open_slot') {
@@ -633,12 +685,13 @@ export async function registerInventoryRoutes(app: FastifyInstance) {
         throw new AppError('MAGIC_STONE_CULTIVATION_UNAVAILABLE', '当前稀有度已解锁全部词条槽。');
       }
       const exoticCost = MAGIC_STONE_OPEN_SLOT_COSTS[existingAffixes.length];
-      if ((counts.exotic_gear_crystal ?? 0) < exoticCost) {
-        throw new AppError('INSUFFICIENT_CRYSTALS', '奇异结晶不足。');
-      }
-      counts.exotic_gear_crystal = Number(counts.exotic_gear_crystal ?? 0) - exoticCost;
       const nextAffixes = [...existingAffixes, rollMagicStoneAffix()];
-      updatedGear = (await db.transaction(async (tx) => {
+      updatedGear = (await tx.transaction(async (tx) => {
+        const counts = await loadItemCounts(player.id, tx);
+        if ((counts.exotic_gear_crystal ?? 0) < exoticCost) {
+          throw new AppError('INSUFFICIENT_CRYSTALS', '奇异结晶不足。');
+        }
+        counts.exotic_gear_crystal = Number(counts.exotic_gear_crystal ?? 0) - exoticCost;
         await saveItemCounts(player.id, counts, tx);
         return tx.update(schema.gearItems).set({
           specialAffixes: nextAffixes,
@@ -651,20 +704,21 @@ export async function registerInventoryRoutes(app: FastifyInstance) {
         throw new AppError('MAGIC_STONE_CULTIVATION_UNAVAILABLE', '该词条槽尚未解锁。');
       }
       const carbonCost = MAGIC_STONE_REROLL_CARBON_COSTS[body.position];
-      if ((counts.furnace_carbon ?? 0) < carbonCost) {
-        throw new AppError('INSUFFICIENT_ITEMS', '炉岩碳不足。');
-      }
-      if ((counts.mythic_gear_crystal ?? 0) < 1) {
-        throw new AppError('INSUFFICIENT_CRYSTALS', '神话结晶不足。');
-      }
-      if (player.gold < MAGIC_STONE_REROLL_GOLD) {
+      if (currentPlayer.gold < MAGIC_STONE_REROLL_GOLD) {
         throw new AppError('INSUFFICIENT_GOLD', '金币不足。');
       }
-      counts.furnace_carbon = Number(counts.furnace_carbon ?? 0) - carbonCost;
-      counts.mythic_gear_crystal = Number(counts.mythic_gear_crystal ?? 0) - 1;
       const nextAffixes = [...existingAffixes];
       nextAffixes[body.position] = rollMagicStoneAffix();
-      updatedGear = (await db.transaction(async (tx) => {
+      updatedGear = (await tx.transaction(async (tx) => {
+        const counts = await loadItemCounts(player.id, tx);
+        if ((counts.furnace_carbon ?? 0) < carbonCost) {
+          throw new AppError('INSUFFICIENT_ITEMS', '炉岩碳不足。');
+        }
+        if ((counts.mythic_gear_crystal ?? 0) < 1) {
+          throw new AppError('INSUFFICIENT_CRYSTALS', '神话结晶不足。');
+        }
+        counts.furnace_carbon = Number(counts.furnace_carbon ?? 0) - carbonCost;
+        counts.mythic_gear_crystal = Number(counts.mythic_gear_crystal ?? 0) - 1;
         await tx.update(schema.players).set({ gold: sql`${schema.players.gold} - ${MAGIC_STONE_REROLL_GOLD}` }).where(eq(schema.players.id, player.id));
         await saveItemCounts(player.id, counts, tx);
         return tx.update(schema.gearItems).set({
@@ -679,12 +733,13 @@ export async function registerInventoryRoutes(app: FastifyInstance) {
       if (gear.upgradeLevel < 10 || (gear.limitBreakPercent ?? 0) < MAGIC_STONE_ASCEND_MIN_LB) {
         throw new AppError('MAGIC_STONE_CULTIVATION_UNAVAILABLE', `升阶需要强化 +10 且破限至少 ${MAGIC_STONE_ASCEND_MIN_LB}%。`);
       }
-      if ((counts.furnace_carbon ?? 0) < rule.carbon) {
-        throw new AppError('INSUFFICIENT_ITEMS', '炉岩碳不足。');
-      }
-      counts.furnace_carbon = Number(counts.furnace_carbon ?? 0) - rule.carbon;
       const baseStats = rollGearStats(gear.templateId, gear.quality, rule.rarity);
-      updatedGear = (await db.transaction(async (tx) => {
+      updatedGear = (await tx.transaction(async (tx) => {
+        const counts = await loadItemCounts(player.id, tx);
+        if ((counts.furnace_carbon ?? 0) < rule.carbon) {
+          throw new AppError('INSUFFICIENT_ITEMS', '炉岩碳不足。');
+        }
+        counts.furnace_carbon = Number(counts.furnace_carbon ?? 0) - rule.carbon;
         await saveItemCounts(player.id, counts, tx);
         return tx.update(schema.gearItems).set({
           rarity: rule.rarity,
@@ -697,15 +752,18 @@ export async function registerInventoryRoutes(app: FastifyInstance) {
       }))[0];
     }
 
+      return { gear, updatedGear, before };
+    });
+    const freshCounts = await loadItemCounts(player.id);
     return {
       gear: gearPublic(updatedGear),
       before,
       player: await fullPlayer(player.id),
-      furnaceCarbon: Number(counts.furnace_carbon ?? 0),
+      furnaceCarbon: Number(freshCounts.furnace_carbon ?? 0),
       crystals: {
-        legendary: Number(counts.legendary_gear_crystal ?? 0),
-        mythic: Number(counts.mythic_gear_crystal ?? 0),
-        exotic: Number(counts.exotic_gear_crystal ?? 0),
+        legendary: Number(freshCounts.legendary_gear_crystal ?? 0),
+        mythic: Number(freshCounts.mythic_gear_crystal ?? 0),
+        exotic: Number(freshCounts.exotic_gear_crystal ?? 0),
       },
       affectedLoadoutSlots: ['magic_stone'],
       serverTime: new Date().toISOString(),
@@ -716,21 +774,28 @@ export async function registerInventoryRoutes(app: FastifyInstance) {
     const player = await requireAuth(req, reply);
     const body = z.object({ gearIds: z.array(z.string().uuid()).min(1).max(500) }).parse(req.body as any);
     const uniqueIds = [...new Set(body.gearIds)];
-    let relicsGained = 0;
+    const relicsGained = 0;
     const dismantledGearIds: string[] = [];
     const crystalsGained = { legendary: 0, mythic: 0, exotic: 0 };
-    await db.transaction(async (tx) => {
+    await withPlayerLock(player.id, async (tx: typeof db) => {
       for (const id of uniqueIds) {
-        const gear = (await tx.select().from(schema.gearItems).where(and(eq(schema.gearItems.id, id), eq(schema.gearItems.ownerId, player.id))))[0];
+        const gear = (await tx.select().from(schema.gearItems).where(and(eq(schema.gearItems.id, id), eq(schema.gearItems.ownerId, player.id))).for('update'))[0];
         if (!gear || gear.slot === 'magic_stone' || gear.isEquipped || gear.isLocked || gear.isMarketListed) continue;
-        relicsGained += salvageRelics(gear);
-        if (gear.rarity === 'legendary') crystalsGained.legendary += 1;
-        else if (gear.rarity === 'mythic') crystalsGained.mythic += 1;
-        else if (gear.rarity === 'exotic') crystalsGained.exotic += 1;
+        // 对齐官服：只有传说、神话或奇异装备可以分解，且仅产出对应结晶、不产出遗物
+        if (!isDismantlableGearRarity(gear.rarity)) {
+          throw new AppError('GEAR_DISMANTLE_RARITY_UNAVAILABLE', '只能分解传说、神话或奇异装备。');
+        }
+        const [removed] = await tx.delete(schema.gearItems).where(and(
+          eq(schema.gearItems.id, gear.id), eq(schema.gearItems.ownerId, player.id),
+          eq(schema.gearItems.isMarketListed, false), eq(schema.gearItems.isEquipped, false), eq(schema.gearItems.isLocked, false),
+        )).returning({ id: schema.gearItems.id });
+        if (!removed) throw new AppError('GEAR_UNAVAILABLE', '装备状态已变化，请刷新后重试。');
+        const reward = dismantleGearReward(gear.rarity);
+        if (reward.crystalItemId === 'legendary_gear_crystal') crystalsGained.legendary += 1;
+        else if (reward.crystalItemId === 'mythic_gear_crystal') crystalsGained.mythic += 1;
+        else if (reward.crystalItemId === 'exotic_gear_crystal') crystalsGained.exotic += 1;
         dismantledGearIds.push(gear.id);
-        await tx.delete(schema.gearItems).where(eq(schema.gearItems.id, gear.id));
       }
-      if (relicsGained) await tx.update(schema.players).set({ relics: sql`${schema.players.relics} + ${relicsGained}` }).where(eq(schema.players.id, player.id));
       if (crystalsGained.legendary > 0 || crystalsGained.mythic > 0 || crystalsGained.exotic > 0) {
         const itemKey = `player-items:${player.id}`;
         const row = (await tx.select().from(schema.globalSettings).where(eq(schema.globalSettings.key, itemKey)))[0];
@@ -812,6 +877,26 @@ export function upgradeCost(g: typeof schema.gearItems.$inferSelect): { gold: nu
   return { gold: gearUpgradeCost(g.rarity, g.upgradeLevel), relics: 0 };
 }
 
+// 品质重铸：保留装备原有属性词条及其相对比例，仅按新品质的总预算重新分配数值。
+function rerollQualityStats(gear: typeof schema.gearItems.$inferSelect, newQuality: number): Record<string, number> {
+  const current = (gear.baseStats ?? {}) as Record<string, number>;
+  const keys = (['strength', 'intelligence', 'luck', 'endurance'] as const).filter((stat) => Number(current[stat] ?? 0) > 0);
+  const stats: Record<string, number> = { strength: 0, intelligence: 0, luck: 0, endurance: 0 };
+  if (!keys.length) return rollGearStats(gear.templateId, newQuality, gear.rarity);
+  const total = gearStatBudget(RARITY_ORDER.indexOf(gear.rarity as any), newQuality);
+  const currentSum = keys.reduce((sum, stat) => sum + Number(current[stat]), 0) || 1;
+  const remaining = Math.max(0, total - keys.length);
+  const exact = keys.map((stat) => 1 + remaining * Number(current[stat]) / currentSum);
+  const allocated = exact.map(Math.floor);
+  let remainder = total - allocated.reduce((sum, value) => sum + value, 0);
+  const order = exact
+    .map((value, index) => ({ index, fraction: value - allocated[index] }))
+    .sort((left, right) => right.fraction - left.fraction);
+  for (let index = 0; index < remainder; index += 1) allocated[order[index % order.length].index] += 1;
+  keys.forEach((stat, index) => { stats[stat] = allocated[index]; });
+  return stats;
+}
+
 export function rerollCost(g: typeof schema.gearItems.$inferSelect): number {
   const index = Math.max(0, RARITY_ORDER.indexOf(g.rarity as any));
   return 50 + Math.floor(index / 3) * 25;
@@ -836,8 +921,8 @@ const INVENTORY_ITEMS = [
   { itemId: 'relic_fragment_gift_box', name: '遗物碎片礼盒', description: '开启后固定获得 800 遗物和 80 奥秘碎片。', definitionVersion: 'v2', imagePath: '/items/relic-fragment-gift-box.webp', category: 'consumable', marketSellerFeeBasisPoints: 1800, openReward: { relics: 800, fragments: 80 } },
 ];
 
-async function loadItemCounts(playerId: string): Promise<Record<string, number>> {
-  const row = (await db.select().from(schema.globalSettings).where(eq(schema.globalSettings.key, `player-items:${playerId}`)))[0];
+async function loadItemCounts(playerId: string, conn: any = db): Promise<Record<string, number>> {
+  const row = (await conn.select().from(schema.globalSettings).where(eq(schema.globalSettings.key, `player-items:${playerId}`)))[0];
   return row?.value && typeof row.value === 'object' ? row.value as Record<string, number> : {};
 }
 
@@ -914,8 +999,26 @@ async function buildLoadouts(playerId: string) {
   };
 }
 
+async function upgradeOwnedGear(playerId: string, gearId: string) {
+  return withPlayerLock(playerId, async (tx: typeof db) => {
+    const gear = (await tx.select().from(schema.gearItems).where(and(eq(schema.gearItems.id, gearId), eq(schema.gearItems.ownerId, playerId))).for('update'))[0];
+    if (!gear) throw new AppError('GEAR_NOT_FOUND', '装备不存在。');
+    if (gear.isMarketListed) throw new AppError('GEAR_MARKET_LISTED', '上架中的装备无法强化。');
+    if (gear.upgradeLevel >= 10) throw new AppError('GEAR_MAX_UPGRADE', '该装备已达到最高强化等级。');
+    const cost = upgradeCost(gear);
+    const [paid] = await tx.update(schema.players).set({
+      gold: sql`${schema.players.gold} - ${cost.gold}`,
+      totalGearUpgrades: sql`${schema.players.totalGearUpgrades} + 1`,
+    }).where(and(eq(schema.players.id, playerId), sql`${schema.players.gold} >= ${cost.gold}`)).returning({ id: schema.players.id });
+    if (!paid) throw new AppError('INSUFFICIENT_GOLD', '金币不足。');
+    return (await tx.update(schema.gearItems).set({ upgradeLevel: gear.upgradeLevel + 1, updatedAt: new Date() })
+      .where(and(eq(schema.gearItems.id, gear.id), eq(schema.gearItems.ownerId, playerId), eq(schema.gearItems.isMarketListed, false))).returning())[0];
+  });
+}
+
 async function equipGear(playerId: string, gearId: string, requestedSlot?: string) {
-  const gear = (await db.select().from(schema.gearItems).where(and(eq(schema.gearItems.id, gearId), eq(schema.gearItems.ownerId, playerId))))[0];
+  await withPlayerLock(playerId, async (tx: typeof db) => {
+  const gear = (await tx.select().from(schema.gearItems).where(and(eq(schema.gearItems.id, gearId), eq(schema.gearItems.ownerId, playerId))).for('update'))[0];
   if (!gear) throw new AppError('GEAR_NOT_FOUND', '装备不存在。');
   if (gear.isMarketListed || gear.isLocked) throw new AppError('GEAR_UNAVAILABLE', '该装备当前无法穿戴。');
 
@@ -925,19 +1028,18 @@ async function equipGear(playerId: string, gearId: string, requestedSlot?: strin
     if (requestedSlot) {
       targetSlot = requestedSlot;
     } else {
-      const rings = (await db.select().from(schema.gearItems).where(and(
+      const rings = (await tx.select().from(schema.gearItems).where(and(
         eq(schema.gearItems.ownerId, playerId), eq(schema.gearItems.slot, 'ring'), eq(schema.gearItems.isEquipped, true),
       ))).filter((item) => item.id !== gear.id);
       targetSlot = rings.some((item) => item.equippedSlot === 'ring_1') ? (rings.some((item) => item.equippedSlot === 'ring_2') ? 'ring_1' : 'ring_2') : 'ring_1';
     }
   }
 
-  await db.transaction(async (tx) => {
     await tx.update(schema.gearItems).set({ isEquipped: false, equippedSlot: null })
       .where(and(eq(schema.gearItems.ownerId, playerId), eq(schema.gearItems.isEquipped, true), eq(schema.gearItems.equippedSlot, targetSlot)));
     await tx.update(schema.gearItems).set({ isEquipped: true, equippedSlot: targetSlot, updatedAt: new Date() }).where(eq(schema.gearItems.id, gear.id));
   });
-  const updated = (await db.select().from(schema.gearItems).where(eq(schema.gearItems.id, gear.id)))[0];
+  const updated = (await db.select().from(schema.gearItems).where(and(eq(schema.gearItems.id, gearId), eq(schema.gearItems.ownerId, playerId))))[0];
   const equipped = await db.select().from(schema.gearItems).where(and(eq(schema.gearItems.ownerId, playerId), eq(schema.gearItems.isEquipped, true)));
   return { gear: gearPublic(updated), player: await fullPlayer(playerId), affectedLoadoutSlots: [...new Set(equipped.map((item) => item.equippedSlot ?? item.slot))], serverTime: new Date().toISOString() };
 }
@@ -945,22 +1047,24 @@ async function equipGear(playerId: string, gearId: string, requestedSlot?: strin
 async function openChestAlias(player: any, chestId: string, req: any) {
   const body = z.object({ quantity: z.number().int().min(1).max(100).default(1) }).parse(req.body ?? {});
   const quantity = body.quantity;
+  const opened: any[] = [];
+  await withPlayerLock(player.id, async (tx: typeof db) => {
   const [def, pc] = await Promise.all([
-    db.select().from(schema.chests).where(eq(schema.chests.id, chestId)),
-    db.select().from(schema.playerChests).where(and(eq(schema.playerChests.playerId, player.id), eq(schema.playerChests.chestId, chestId))),
+    tx.select().from(schema.chests).where(eq(schema.chests.id, chestId)),
+    tx.select().from(schema.playerChests).where(and(eq(schema.playerChests.playerId, player.id), eq(schema.playerChests.chestId, chestId))),
   ]);
   if (!def[0]) throw new AppError('CHEST_NOT_FOUND', '宝箱不存在。');
   if ((pc[0]?.quantity ?? 0) < quantity) throw new AppError('INSUFFICIENT_CHESTS', '宝箱数量不足。');
 
-  const opened: any[] = [];
   let nextArcaneDry = pc[0]?.arcaneChestsSinceArcaneGear ?? 0;
-  await db.transaction(async (tx) => {
-    await tx.update(schema.playerChests)
+    const [consumed] = await tx.update(schema.playerChests)
       .set({
         quantity: sql`${schema.playerChests.quantity} - ${quantity}`,
         openedCount: sql`${schema.playerChests.openedCount} + ${quantity}`,
       })
-      .where(and(eq(schema.playerChests.playerId, player.id), eq(schema.playerChests.chestId, chestId)));
+      .where(and(eq(schema.playerChests.playerId, player.id), eq(schema.playerChests.chestId, chestId), sql`${schema.playerChests.quantity} >= ${quantity}`))
+      .returning({ chestId: schema.playerChests.chestId });
+    if (!consumed) throw new AppError('INSUFFICIENT_CHESTS', '宝箱数量不足。');
 
     for (let index = 0; index < quantity; index += 1) {
       const forceArcane = chestId === 'arcane_gear_chest' && nextArcaneDry + 1 >= ARCANE_CHEST_HARD_PITY;
@@ -998,19 +1102,19 @@ async function purchaseChestAlias(player: any, chestId: string, req: any) {
   }).parse(req.body ?? {});
   const quantity = body.quantity;
   const currency = body.paymentCurrency;
-  const def = (await db.select().from(schema.chests).where(eq(schema.chests.id, chestId)))[0];
+  await withPlayerLock(player.id, async (tx: typeof db) => {
+  const def = (await tx.select().from(schema.chests).where(eq(schema.chests.id, chestId)))[0];
   if (!def) throw new AppError('CHEST_NOT_FOUND', '宝箱不存在。');
   const option = def.paymentOptions?.find((entry: any) => entry.currency === currency);
   if (!option) throw new AppError('INVALID_CURRENCY', '该宝箱不支持此货币。');
   const cost = Number(option.unitPrice) * quantity;
   const today = chinaDate();
-  const pc = (await db.select().from(schema.playerChests).where(and(eq(schema.playerChests.playerId, player.id), eq(schema.playerChests.chestId, chestId))))[0];
+  const pc = (await tx.select().from(schema.playerChests).where(and(eq(schema.playerChests.playerId, player.id), eq(schema.playerChests.chestId, chestId))))[0];
   if (option.dailyLimit) {
     const todayCount = pc?.lastPurchaseDate === today ? pc.purchasedToday ?? 0 : 0;
     if (todayCount + quantity > option.dailyLimit) throw new AppError('DAILY_LIMIT', '今日购买次数已达上限。');
   }
 
-  await db.transaction(async (tx) => {
     const current = (await tx.select().from(schema.players).where(eq(schema.players.id, player.id)))[0];
     if (currency === 'gold' && current.gold < cost) throw new AppError('INSUFFICIENT_GOLD', '金币不足。');
     if (currency === 'relic' && current.relics < cost) throw new AppError('INSUFFICIENT_RELICS', '遗物不足。');
@@ -1018,9 +1122,10 @@ async function purchaseChestAlias(player: any, chestId: string, req: any) {
     if (!['gold', 'relic', 'fragment'].includes(currency)) throw new AppError('INVALID_CURRENCY', '不支持的支付货币。');
 
     const column = currency === 'gold' ? schema.players.gold : currency === 'relic' ? schema.players.relics : schema.players.fragments;
-    await tx.update(schema.players)
+    const [debited] = await tx.update(schema.players)
       .set(currency === 'gold' ? { gold: sql`${column} - ${cost}` } : currency === 'relic' ? { relics: sql`${column} - ${cost}` } : { fragments: sql`${column} - ${cost}` })
-      .where(eq(schema.players.id, player.id));
+      .where(and(eq(schema.players.id, player.id), sql`${column} >= ${cost}`)).returning({ id: schema.players.id });
+    if (!debited) throw new AppError('INSUFFICIENT_BALANCE', '余额不足。');
     await tx.insert(schema.playerChests).values({
       playerId: player.id,
       chestId,
@@ -1091,8 +1196,8 @@ interface FishInventorySettings {
   masteryUnlockedFishIds: string[];
 }
 
-async function loadFishInventorySettings(playerId: string): Promise<FishInventorySettings> {
-  const row = (await db.select().from(schema.globalSettings).where(eq(schema.globalSettings.key, `fish-inventory-settings:${playerId}`)))[0];
+async function loadFishInventorySettings(playerId: string, conn: typeof db = db): Promise<FishInventorySettings> {
+  const row = (await conn.select().from(schema.globalSettings).where(eq(schema.globalSettings.key, `fish-inventory-settings:${playerId}`)))[0];
   const raw = row?.value && typeof row.value === 'object' ? (row.value as Record<string, unknown>) : null;
   return {
     autoLockMasteryFish: raw?.autoLockMasteryFish === true,
@@ -1108,23 +1213,29 @@ async function saveFishInventorySettings(playerId: string, settings: FishInvento
     .onConflictDoUpdate({ target: schema.globalSettings.key, set: { value: settings, updatedAt: new Date() } });
 }
 
-async function loadFishMasteryProtection(playerId: string) {
-  const [settings, targets, progressRows] = await Promise.all([
-    loadFishInventorySettings(playerId),
-    db.select().from(schema.masteryTargets).orderBy(asc(schema.masteryTargets.biomeId), asc(schema.masteryTargets.levelIndex)),
-    db.select().from(schema.playerMasteryProgress).where(eq(schema.playerMasteryProgress.playerId, playerId)),
+async function loadFishMasteryProtection(playerId: string, conn: typeof db = db) {
+  const [settings, targets, progressRows, biomes, playerBiomes] = await Promise.all([
+    loadFishInventorySettings(playerId, conn),
+    conn.select().from(schema.masteryTargets).orderBy(asc(schema.masteryTargets.biomeId), asc(schema.masteryTargets.levelIndex)),
+    conn.select().from(schema.playerMasteryProgress).where(eq(schema.playerMasteryProgress.playerId, playerId)),
+    conn.select({ id: schema.biomes.id }).from(schema.biomes),
+    conn.select().from(schema.playerBiomes).where(eq(schema.playerBiomes.playerId, playerId)),
   ]);
-  const progressMap = new Map(progressRows.map((row) => [row.targetId, row]));
-  const activeMasteryFishIds = new Set<string>();
-  const seenGroup = new Set<string>();
-  for (const target of targets) {
-    const groupKey = `${target.biomeId}:${target.rarity}`;
-    if (seenGroup.has(groupKey)) continue;
-    const prog = progressMap.get(target.id);
-    if ((prog?.completedLevel ?? 0) >= 1) continue;
-    seenGroup.add(groupKey);
-    activeMasteryFishIds.add(target.fishId);
+  const unlockedBiomeIds = new Set<string>();
+  const pbMap = new Map(playerBiomes.map((row) => [row.biomeId, row]));
+  for (const b of biomes) {
+    if (b.id === 'b_001' || pbMap.get(b.id)?.isUnlocked) {
+      unlockedBiomeIds.add(b.id);
+    }
   }
+  const completedTargetIds = new Set(
+    progressRows.filter((row) => Number(row.completedLevel ?? 0) >= 1).map((row) => row.targetId),
+  );
+  const activeMasteryFishIds = computeCurrentStageMasteryFishIds({
+    unlockedBiomeIds,
+    targets,
+    completedTargetIds,
+  });
   const unlockedSet = new Set(settings.masteryUnlockedFishIds);
   return {
     settings,
@@ -1134,17 +1245,26 @@ async function loadFishMasteryProtection(playerId: string) {
 }
 
 async function fishInventory(playerId: string) {
-  const [rows, fishDefs, masteryProtection] = await Promise.all([
+  const [rows, titanRows, fishDefs, masteryProtection] = await Promise.all([
     db.select().from(schema.playerInventoryFish).where(eq(schema.playerInventoryFish.playerId, playerId)),
+    db.select().from(schema.playerInventoryFishTitanValues).where(eq(schema.playerInventoryFishTitanValues.playerId, playerId)),
     db.select().from(schema.fish),
     loadFishMasteryProtection(playerId),
   ]);
+  const titanRowsByFish = new Map<string, Array<{ titanMultiplierUnits: number; quantity: number }>>();
+  for (const row of titanRows) {
+    const list = titanRowsByFish.get(row.fishId) ?? [];
+    list.push({ titanMultiplierUnits: Number(row.titanMultiplierUnits), quantity: Number(row.quantity ?? 0) });
+    titanRowsByFish.set(row.fishId, list);
+  }
   const defMap = new Map(fishDefs.map((fish) => [fish.id, fish]));
   const fish = rows
     .filter((row) => row.quantity > 0)
     .map((row) => {
       const def = defMap.get(row.fishId);
       const sellPrice = def?.sellPrice ?? 0;
+      const rarity = def?.rarity ?? 'common';
+      const reconciled = reconcileTitanTiers(rarity, row.quantity, titanRowsByFish.get(row.fishId) ?? [], sellPrice);
       const isManuallyLocked = Boolean(row.isLocked);
       const isMasteryLocked = masteryProtection.isMasteryLocked(row.fishId);
       return {
@@ -1152,13 +1272,13 @@ async function fishInventory(playerId: string) {
         biomeId: def?.biomeId ?? null,
         name: def?.name ?? row.fishId,
         description: def?.description ?? '',
-        rarity: def?.rarity ?? 'common',
+        rarity,
         imagePath: def?.imagePath ?? '',
         quantity: row.quantity,
         totalCaught: row.totalCaught,
         sellPrice,
-        totalSellValue: sellPrice * row.quantity,
-        titanValueSummary: null,
+        totalSellValue: reconciled.totalSellValue,
+        titanValueSummary: reconciled.titanValueSummary,
         isLocked: isManuallyLocked || isMasteryLocked,
         isManuallyLocked,
         isMasteryLocked,

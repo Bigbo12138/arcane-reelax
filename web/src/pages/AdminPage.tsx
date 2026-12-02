@@ -1,7 +1,8 @@
-import { useState, useEffect } from 'react';
-import { api, apiGet, apiPost } from '../lib/api';
+import { useState, useEffect, useRef } from 'react';
+import { api, apiGet, apiPost, apiPut } from '../lib/api';
 import { fmt } from '../lib/ui';
-import { AdminContentTab, AdminAnnouncementsTab, AdminSettingsTab, AdminMarketTab, AdminSocialTab, AdminAuditTab, AdminBotsTab } from './AdminExtended';
+import AdminPlayerInspector from './AdminPlayerInspector';
+import { AdminContentTab, AdminAnnouncementsTab, AdminSettingsTab, AdminMarketTab, AdminRmtTab, AdminSocialTab, AdminAuditTab, AdminBotsTab } from './AdminExtended';
 
 const WEATHER_LABELS: Record<string, string> = {
   clear: '晴朗 (clear)',
@@ -40,15 +41,33 @@ const ITEM_OPTIONS = [
   { id: 'relic_fragment_gift_box', label: '遗物碎片礼盒' },
 ];
 
+function fmtCnDateTime(iso?: string | null) {
+  if (!iso) return '—';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return String(iso).slice(0, 16).replace('T', ' ');
+  const parts = new Intl.DateTimeFormat('zh-CN', {
+    timeZone: 'Asia/Shanghai',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  }).formatToParts(d);
+  const get = (t: string) => parts.find((x) => x.type === t)?.value ?? '';
+  return `${get('year')}-${get('month')}-${get('day')} ${get('hour')}:${get('minute')}`;
+}
+
 export default function AdminPage() {
   const [loggedIn, setLoggedIn] = useState<boolean | null>(null);
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [error, setError] = useState('');
-  const [tab, setTab] = useState<'overview' | 'players' | 'bots' | 'cdk' | 'events' | 'content' | 'announcements' | 'settings' | 'market' | 'social' | 'logs' | 'audit'>('overview');
+  const [tab, setTab] = useState<'overview' | 'players' | 'bots' | 'cdk' | 'events' | 'content' | 'announcements' | 'settings' | 'probability' | 'market' | 'rmt' | 'social' | 'logs' | 'audit'>('overview');
   const [overview, setOverview] = useState<any>(null);
   const [players, setPlayers] = useState<any[]>([]);
   const [playerQuery, setPlayerQuery] = useState('');
+  const [playerSort, setPlayerSort] = useState('level_desc');
   const [cdks, setCdks] = useState<any[]>([]);
   const [logs, setLogs] = useState<any>(null);
   const [notice, setNotice] = useState('');
@@ -68,12 +87,12 @@ export default function AdminPage() {
     if (!loggedIn) return;
     refresh();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [loggedIn, tab]);
+  }, [loggedIn, tab, playerSort]);
 
   const refresh = async () => {
     if (tab === 'overview') setOverview(await apiGet('/api/admin/overview').catch(() => null));
     if (tab === 'players') {
-      const r = await apiGet<any>(`/api/admin/players?q=${encodeURIComponent(playerQuery)}`).catch(() => null);
+      const r = await apiGet<any>(`/api/admin/players?q=${encodeURIComponent(playerQuery)}&sort=${encodeURIComponent(playerSort)}&limit=100`).catch(() => null);
       setPlayers(r?.players ?? []);
     }
     if (tab === 'cdk') setCdks((await apiGet<any>('/api/admin/cdks').catch(() => null))?.items ?? []);
@@ -125,7 +144,9 @@ export default function AdminPage() {
         <button type="button" aria-pressed={tab === 'content'} onClick={() => setTab('content')}>内容管理</button>
         <button type="button" aria-pressed={tab === 'announcements'} onClick={() => setTab('announcements')}>公告</button>
         <button type="button" aria-pressed={tab === 'settings'} onClick={() => setTab('settings')}>参数</button>
+        <button type="button" aria-pressed={tab === 'probability'} onClick={() => setTab('probability')}>爆率</button>
         <button type="button" aria-pressed={tab === 'market'} onClick={() => setTab('market')}>市场</button>
+        <button type="button" aria-pressed={tab === 'rmt'} onClick={() => setTab('rmt')}>倒金审查</button>
         <button type="button" aria-pressed={tab === 'social'} onClick={() => setTab('social')}>社交</button>
         <button type="button" aria-pressed={tab === 'logs'} onClick={() => setTab('logs')}>日志</button>
         <button type="button" aria-pressed={tab === 'audit'} onClick={() => setTab('audit')}>审计</button>
@@ -148,8 +169,8 @@ export default function AdminPage() {
 
       {tab === 'players' && (
         <>
-          <section className="admin-panel" style={{ marginBottom: 14 }}>
-            <h3>全服补偿发放</h3>
+          <details className="admin-panel admin-compensation">
+            <summary>全服补偿发放</summary>
             <div className="admin-toolbar">
               <input placeholder="全服金币" value={allGold} onChange={(e) => setAllGold(e.target.value)} />
               <input placeholder="全服遗物" value={allRelics} onChange={(e) => setAllRelics(e.target.value)} />
@@ -167,18 +188,29 @@ export default function AdminPage() {
                 } catch (e: any) { toast(`发放失败：${e.message}`); }
               }}>全服发放</button>
             </div>
-          </section>
+          </details>
 
-          <div className="admin-toolbar">
-            <input placeholder="搜索玩家昵称 / ID / QQ邮箱" value={playerQuery} onChange={(e) => setPlayerQuery(e.target.value)} onKeyDown={(e) => { if (e.key === 'Enter') refresh(); }} />
+          <div className="admin-toolbar admin-player-search">
+            <input aria-label="搜索玩家" placeholder="搜索玩家昵称 / ID / QQ邮箱 / IP" value={playerQuery} onChange={(e) => setPlayerQuery(e.target.value)} onKeyDown={(e) => { if (e.key === 'Enter') refresh(); }} />
+            <select value={playerSort} onChange={(e) => setPlayerSort(e.target.value)} style={{ minWidth: 160 }}>
+              <option value="level_desc">按等级降序</option>
+              <option value="created_desc">按注册时间最新</option>
+              <option value="created_asc">按注册时间最早</option>
+              <option value="gold_desc">按金币降序</option>
+              <option value="relics_desc">按遗物降序</option>
+              <option value="fragments_desc">按碎片降序</option>
+              <option value="public_id_asc">按 ID 升序</option>
+              <option value="public_id_desc">按 ID 降序</option>
+            </select>
             <button className="secondary-button" type="button" onClick={refresh}>搜索</button>
           </div>
-          <div className="admin-table-wrap">
-            <table className="admin-table">
-              <thead><tr><th>ID</th><th>昵称 / 邮箱</th><th>等级</th><th>资产（金/遗/碎）</th><th>状态</th><th>管理操作</th></tr></thead>
+          <div className="admin-table-wrap admin-player-table-wrap">
+            <table className="admin-table admin-player-table">
+              <thead><tr><th>序号</th><th>ID</th><th>昵称 / 邮箱</th><th>IP / 注册时间</th><th>等级</th><th>资产（金/遗/碎）</th><th>状态</th><th>管理操作</th></tr></thead>
               <tbody>
-                {players.map((p) => (
-                  <AdminPlayerRow key={p.id} p={p} toast={toast} onChanged={refresh} />
+                {players.length === 0 && <tr><td colSpan={8} className="muted" style={{ textAlign: 'center', padding: 28 }}>暂无匹配的玩家，请调整搜索条件。</td></tr>}
+                {players.map((p, idx) => (
+                  <AdminPlayerRow key={p.id} index={idx + 1} p={p} toast={toast} onChanged={refresh} />
                 ))}
               </tbody>
             </table>
@@ -193,7 +225,9 @@ export default function AdminPage() {
 
       {tab === 'announcements' && <AdminAnnouncementsTab toast={toast} />}
       {tab === 'settings' && <AdminSettingsTab toast={toast} />}
+      {tab === 'probability' && <AdminProbabilityTab toast={toast} />}
       {tab === 'market' && <AdminMarketTab toast={toast} />}
+      {tab === 'rmt' && <AdminRmtTab toast={toast} />}
       {tab === 'social' && <AdminSocialTab />}
 
       {tab === 'audit' && <AdminAuditTab />}
@@ -243,7 +277,105 @@ export default function AdminPage() {
   );
 }
 
-function AdminPlayerRow({ p, toast, onChanged }: { p: any; toast: (s: string) => void; onChanged: () => void }) {
+type GrantFishOption = { id: string; name: string; rarity: string };
+
+function newFishGrantRequestId() {
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
+function AdminFishGrant({ p, toast, onChanged }: { p: any; toast: (s: string) => void; onChanged: () => void }) {
+  const [open, setOpen] = useState(false);
+  const [fish, setFish] = useState<GrantFishOption[] | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [loadError, setLoadError] = useState('');
+  const [query, setQuery] = useState('');
+  const [fishId, setFishId] = useState('');
+  const [quantity, setQuantity] = useState('1');
+  const [reason, setReason] = useState('');
+  const [submitting, setSubmitting] = useState(false);
+  const [grantError, setGrantError] = useState('');
+  const inFlight = useRef(false);
+  const request = useRef<{ payload: string; requestId: string } | null>(null);
+
+  const loadFish = async () => {
+    setLoading(true); setLoadError('');
+    try {
+      const data = await apiGet<{ fish: GrantFishOption[] }>('/api/admin/content/overview');
+      setFish(data.fish);
+    } catch (e: any) { setLoadError(`鱼种加载失败：${e.message}`); }
+    finally { setLoading(false); }
+  };
+  const selected = fish?.find((f) => f.id === fishId);
+  const needle = query.trim().toLocaleLowerCase();
+  const filtered = (fish ?? []).filter((f) => f.id === fishId || !needle || `${f.name} ${f.id}`.toLocaleLowerCase().includes(needle));
+  const amount = Number(quantity);
+  const validAmount = Number.isInteger(amount) && amount >= 1 && amount <= 100000;
+  const changed = () => { request.current = null; setGrantError(''); };
+
+  const grant = async () => {
+    if (inFlight.current || !selected || !validAmount) return;
+    if (!confirm(`确认向 ${p.nickname}（玩家 ID：${p.publicId}）发放 ${selected.name}（${selected.id}）× ${fmt(amount)} 条？`)) return;
+    inFlight.current = true; setSubmitting(true); setGrantError('');
+    try {
+      const body = { fishId, quantity: amount, reason: reason.trim() };
+      const payload = JSON.stringify(body);
+      if (!request.current || request.current.payload !== payload) {
+        request.current = { payload, requestId: newFishGrantRequestId() };
+      }
+      const result = await apiPost<{ inventoryQuantity: number }>(`/api/admin/players/${p.id}/grant-fish`, {
+        ...body, requestId: request.current.requestId,
+      });
+      request.current = null;
+      setFishId(''); setQuantity('1'); setReason('');
+      toast(`已向 ${p.nickname} 发放 ${selected.name} × ${fmt(amount)}，现持有 ${fmt(result.inventoryQuantity)} 条`);
+      onChanged();
+    } catch (e: any) {
+      const message = `发鱼失败：${e.message}`;
+      setGrantError(message); toast(message);
+    } finally { inFlight.current = false; setSubmitting(false); }
+  };
+
+  return (
+    <>
+      <button className="secondary-button" type="button" aria-expanded={open} disabled={submitting} onClick={() => {
+        setOpen(!open);
+        if (!open && fish === null && !loading) void loadFish();
+      }}>{open ? '收起发鱼' : '发鱼'}</button>
+      {open && (
+        <div style={{ flexBasis: '100%', maxWidth: 560, padding: 12, border: '1px solid var(--border)', borderRadius: 6, display: 'grid', gap: 8 }}>
+          <b>向 {p.nickname}（ID：{p.publicId}）发放鱼</b>
+          {loading && <span className="muted" role="status">正在加载鱼种…</span>}
+          {loadError && <div role="alert">{loadError} <button className="secondary-button" type="button" disabled={loading} onClick={() => void loadFish()}>重试</button></div>}
+          <label>搜索鱼种名称 / ID
+            <input style={{ width: '100%' }} placeholder="输入名称或鱼种 ID" value={query} disabled={submitting} onChange={(e) => setQuery(e.target.value)} />
+          </label>
+          <label>发放鱼种
+            <select style={{ width: '100%' }} value={fishId} disabled={loading || submitting || fish === null} onChange={(e) => { changed(); setFishId(e.target.value); }}>
+              <option value="">请选择鱼种</option>
+              {filtered.map((f) => <option key={f.id} value={f.id}>{f.name} · {f.id} · {f.rarity}</option>)}
+            </select>
+          </label>
+          {!loading && fish !== null && filtered.length === 0 && <span className="muted">没有匹配的鱼种</span>}
+          <label>数量（1–100000 条）
+            <input type="number" min={1} max={100000} step={1} style={{ width: '100%' }} value={quantity} disabled={submitting} onChange={(e) => { changed(); setQuantity(e.target.value); }} />
+          </label>
+          <label>发放原因（选填）
+            <input style={{ width: '100%' }} maxLength={120} placeholder="例如：活动奖励、补偿" value={reason} disabled={submitting} onChange={(e) => { changed(); setReason(e.target.value); }} />
+          </label>
+          <span className="muted" style={{ fontSize: 12 }}>直接加入鱼背包，不计入钓获次数与钓鱼排行榜。</span>
+          {grantError && <span role="alert" style={{ color: 'var(--crimson)' }}>{grantError} 如需重试，请保持发放内容不变。</span>}
+          <button className="primary-button" type="button" disabled={loading || submitting || !selected || !validAmount} onClick={() => void grant()}>{submitting ? '发放中…' : '确认发鱼'}</button>
+        </div>
+      )}
+    </>
+  );
+}
+
+function AdminPlayerRow({ index, p, toast, onChanged }: { index: number; p: any; toast: (s: string) => void; onChanged: () => void }) {
   const [gold, setGold] = useState('');
   const [relics, setRelics] = useState('');
   const [fragments, setFragments] = useState('');
@@ -252,16 +384,22 @@ function AdminPlayerRow({ p, toast, onChanged }: { p: any; toast: (s: string) =>
   const [chestQty, setChestQty] = useState('1');
   const [itemId, setItemId] = useState('');
   const [itemQty, setItemQty] = useState('10');
+  const [inspectorOpen, setInspectorOpen] = useState(false);
 
   const isBanned = p.marketAccessStatus === 'banned';
   const marketDisabled = p.marketAccessStatus === 'disabled';
 
   return (
     <tr>
+      <td className="mono muted">{index}</td>
       <td className="mono">{p.publicId}</td>
       <td>
         <div><b>{p.nickname}</b></div>
         <div className="muted mono" style={{ fontSize: 12 }}>{p.email || '—'}</div>
+      </td>
+      <td className="mono" style={{ fontSize: 12, whiteSpace: 'nowrap' }}>
+        <div title={p.lastLoginAt ? `最近活跃：${fmtCnDateTime(p.lastLoginAt)}` : undefined}>IP: {p.lastIp || '—'}</div>
+        <div className="muted" title={p.createdAt || undefined}>注册: {fmtCnDateTime(p.createdAt)}</div>
       </td>
       <td className="mono">Lv.{fmt(p.level)}{p.reincarnationRound > 0 ? ` (${p.reincarnationRound}转)` : ''}</td>
       <td className="mono" style={{ fontSize: 12 }}>
@@ -271,8 +409,12 @@ function AdminPlayerRow({ p, toast, onChanged }: { p: any; toast: (s: string) =>
       <td>
         {isBanned ? <span style={{ color: 'var(--crimson)' }}>已封禁</span> : marketDisabled ? <span style={{ color: 'var(--brass)' }}>禁交易</span> : <span style={{ color: 'var(--reed)' }}>正常</span>}
       </td>
-      <td>
-        <div className="admin-actions" style={{ flexWrap: 'wrap', gap: 6 }}>
+      <td className="admin-player-controls">
+        <button className="primary-button admin-inspector-launch" type="button" onClick={() => setInspectorOpen(true)}>装备 / 属性</button>
+        {inspectorOpen && <AdminPlayerInspector p={p} toast={toast} onChanged={onChanged} onClose={() => setInspectorOpen(false)} />}
+        <details className="admin-player-more">
+          <summary>更多管理</summary>
+          <div className="admin-actions" style={{ flexWrap: 'wrap', gap: 6 }}>
           <input style={{ width: 84 }} placeholder="金币" value={gold} onChange={(e) => setGold(e.target.value)} />
           <input style={{ width: 68 }} placeholder="遗物" value={relics} onChange={(e) => setRelics(e.target.value)} />
           <input style={{ width: 68 }} placeholder="碎片" value={fragments} onChange={(e) => setFragments(e.target.value)} />
@@ -303,6 +445,8 @@ function AdminPlayerRow({ p, toast, onChanged }: { p: any; toast: (s: string) =>
             }}>发道具</button>
           )}
 
+          <AdminFishGrant p={p} toast={toast} onChanged={onChanged} />
+
           <input style={{ width: 64 }} placeholder="等级" value={level} onChange={(e) => setLevel(e.target.value)} />
           <button className="secondary-button" type="button" onClick={async () => {
             if (!level) return;
@@ -332,6 +476,14 @@ function AdminPlayerRow({ p, toast, onChanged }: { p: any; toast: (s: string) =>
           }}>{marketDisabled ? '启用交易' : '禁交易'}</button>
 
           <button className="secondary-button" type="button" onClick={async () => {
+            const next = !p.leaderboardExcluded;
+            try {
+              await apiPost(`/api/admin/players/${p.id}/leaderboard-exclude`, { excluded: next });
+              toast(`${p.nickname} 已${next ? '排除出' : '恢复进入'}排行榜`); onChanged();
+            } catch (e: any) { toast(`操作失败：${e.message}`); }
+          }}>{p.leaderboardExcluded ? '恢复排行榜' : '排除排行榜'}</button>
+
+          <button className="secondary-button" type="button" onClick={async () => {
             if (!confirm(`重置 ${p.nickname} 的密码并使全部会话失效？`)) return;
             const result = await apiPost<any>(`/api/admin/players/${p.id}/reset-password`, {});
             toast(`临时密码：${result.temporaryPassword}`);
@@ -349,7 +501,8 @@ function AdminPlayerRow({ p, toast, onChanged }: { p: any; toast: (s: string) =>
               toast(`已封禁：${p.nickname}`); onChanged();
             }}>封禁</button>
           )}
-        </div>
+          </div>
+        </details>
       </td>
     </tr>
   );
@@ -369,7 +522,58 @@ function AdminCdkTab({ cdks, toast, onChanged }: { cdks: any[]; toast: (s: strin
   const [itemId, setItemId] = useState('');
   const [itemQuantity, setItemQuantity] = useState('0');
   const [dualRodEarlyAccess, setDualRodEarlyAccess] = useState(false);
+  const [allowedPlayersInput, setAllowedPlayersInput] = useState('');
+  const [playerSearchQuery, setPlayerSearchQuery] = useState('');
+  const [playerSearchResults, setPlayerSearchResults] = useState<any[]>([]);
+  const [playerSearchLoading, setPlayerSearchLoading] = useState(false);
+  const [selectedPlayers, setSelectedPlayers] = useState<Array<{ publicId: number; nickname?: string }>>([]);
   const [generated, setGenerated] = useState('');
+
+  const runPlayerSearch = async (q: string) => {
+    const trimmed = q.trim();
+    if (!trimmed) {
+      setPlayerSearchResults([]);
+      return;
+    }
+    setPlayerSearchLoading(true);
+    try {
+      const r = await apiGet<any>(`/api/admin/players?q=${encodeURIComponent(trimmed)}&limit=10`);
+      setPlayerSearchResults(r?.players ?? []);
+    } catch {
+      setPlayerSearchResults([]);
+    } finally {
+      setPlayerSearchLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    const trimmed = playerSearchQuery.trim();
+    if (!trimmed) {
+      setPlayerSearchResults([]);
+      return;
+    }
+    const t = setTimeout(() => { runPlayerSearch(trimmed); }, 250);
+    return () => clearTimeout(t);
+  }, [playerSearchQuery]);
+
+  const addSelectedPlayer = (p: any) => {
+    const publicId = Number(p.publicId);
+    if (!Number.isFinite(publicId) || publicId <= 0) return;
+    setSelectedPlayers((prev) => {
+      if (prev.some((x) => x.publicId === publicId)) return prev;
+      const next = [...prev, { publicId, nickname: p.nickname }];
+      setAllowedPlayersInput(next.map((x) => String(x.publicId)).join(', '));
+      return next;
+    });
+  };
+
+  const removeSelectedPlayer = (publicId: number) => {
+    setSelectedPlayers((prev) => {
+      const next = prev.filter((x) => x.publicId !== publicId);
+      setAllowedPlayersInput(next.map((x) => String(x.publicId)).join(', '));
+      return next;
+    });
+  };
 
   return (
     <>
@@ -396,6 +600,71 @@ function AdminCdkTab({ cdks, toast, onChanged }: { cdks: any[]; toast: (s: strin
             </select>
           </label>
           <label>材料数量<input value={itemQuantity} onChange={(e) => setItemQuantity(e.target.value)} disabled={!itemId} /></label>
+          <div style={{ gridColumn: '1 / -1', border: '1px solid var(--border)', borderRadius: 4, padding: 10, background: 'rgba(255,255,255,0.02)' }}>
+            <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+              <input
+                style={{ flex: '1 1 240px' }}
+                placeholder="输入玩家名字或游戏 ID 搜索并点击添加..."
+                value={playerSearchQuery}
+                onChange={(e) => setPlayerSearchQuery(e.target.value)}
+                onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); runPlayerSearch(playerSearchQuery); } }}
+              />
+              <button className="secondary-button" type="button" onClick={() => runPlayerSearch(playerSearchQuery)} disabled={playerSearchLoading}>
+                {playerSearchLoading ? '搜索中...' : '搜玩家'}
+              </button>
+              {selectedPlayers.length > 0 && (
+                <button className="secondary-button" type="button" onClick={() => { setSelectedPlayers([]); setAllowedPlayersInput(''); }}>清空已选</button>
+              )}
+            </div>
+            {playerSearchResults.length > 0 && (
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginTop: 8 }}>
+                {playerSearchResults.map((sp) => {
+                  const chosen = selectedPlayers.some((x) => x.publicId === Number(sp.publicId));
+                  return (
+                    <button
+                      key={sp.id}
+                      type="button"
+                      className={chosen ? 'primary-button' : 'secondary-button'}
+                      style={{ fontSize: 12, padding: '4px 10px' }}
+                      onClick={() => (chosen ? removeSelectedPlayer(Number(sp.publicId)) : addSelectedPlayer(sp))}
+                    >
+                      #{sp.publicId} {sp.nickname} (Lv.{fmt(sp.level)}) {chosen ? '✓ 已选' : '+ 添加'}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+            {selectedPlayers.length > 0 && (
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginTop: 8, alignItems: 'center' }}>
+                <span className="muted" style={{ fontSize: 12 }}>已指定玩家：</span>
+                {selectedPlayers.map((sp) => (
+                  <button
+                    key={sp.publicId}
+                    type="button"
+                    className="secondary-button mono"
+                    style={{ fontSize: 12, padding: '2px 8px' }}
+                    onClick={() => removeSelectedPlayer(sp.publicId)}
+                    title="点击移除"
+                  >
+                    #{sp.publicId}{sp.nickname ? ` ${sp.nickname}` : ''} ×
+                  </button>
+                ))}
+              </div>
+            )}
+            <label style={{ display: 'block', marginTop: 8 }}>
+              指定兑换玩家 ID（留空不限，多个用逗号/空格分隔）
+              <input
+                placeholder="例如：10427, 10430（留空则全服玩家可兑换）"
+                value={allowedPlayersInput}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setAllowedPlayersInput(val);
+                  const tokens = new Set(val.trim().split(/[\s,，;；]+/).filter((t) => /^\d+$/.test(t)).map(Number));
+                  setSelectedPlayers((prev) => prev.filter((x) => tokens.has(x.publicId)));
+                }}
+              />
+            </label>
+          </div>
           <label style={{ display: 'flex', alignItems: 'center', gap: 6, gridColumn: 'span 2' }}>
             <input type="checkbox" checked={dualRodEarlyAccess} onChange={(e) => setDualRodEarlyAccess(e.target.checked)} style={{ width: 'auto' }} />
             <span>发放双属性鱼竿购买资格</span>
@@ -403,6 +672,17 @@ function AdminCdkTab({ cdks, toast, onChanged }: { cdks: any[]; toast: (s: strin
         </div>
         <div className="admin-toolbar" style={{ marginTop: 12 }}>
           <button className="primary-button" type="button" onClick={async () => {
+            const rawAllowed = allowedPlayersInput.trim();
+            const mergedIds = new Set<number>();
+            if (rawAllowed) {
+              const tokens = rawAllowed.split(/[\s,，;；]+/).filter(Boolean);
+              if (tokens.some((tok) => !/^\d+$/.test(tok) || Number(tok) <= 0)) {
+                toast('指定玩家 ID 格式有误，请填写正整数 ID');
+                return;
+              }
+              for (const tok of tokens) mergedIds.add(Number(tok));
+            }
+            const allowedPlayerPublicIds = [...mergedIds];
             try {
               const r = await apiPost<any>('/api/admin/cdks', {
                 count: Number(count || 1),
@@ -418,6 +698,7 @@ function AdminCdkTab({ cdks, toast, onChanged }: { cdks: any[]; toast: (s: strin
                 itemId: itemId || null,
                 itemQuantity: itemId ? Number(itemQuantity || 0) : 0,
                 dualRodEarlyAccess,
+                allowedPlayerPublicIds,
               });
               setGenerated(r.codes.join('\n'));
               toast(`已生成 ${r.codes.length} 个礼包码`); onChanged();
@@ -441,9 +722,18 @@ function AdminCdkTab({ cdks, toast, onChanged }: { cdks: any[]; toast: (s: strin
         <h3>已生成礼包码（{cdks.length}）</h3>
         <div className="admin-table-wrap">
           <table className="admin-table">
-            <thead><tr><th>兑换码</th><th>奖励</th><th>已用 / 上限</th><th>过期</th><th>操作</th></tr></thead>
+            <thead><tr><th>兑换码</th><th>奖励</th><th>指定玩家</th><th>已用 / 上限</th><th>过期</th><th>操作</th></tr></thead>
             <tbody>
-              {cdks.map((c) => (
+              {cdks.map((c) => {
+                const allowedList: Array<{ publicId: number; nickname?: string }> = Array.isArray(c.payload?.allowedPlayers) && c.payload.allowedPlayers.length > 0
+                  ? c.payload.allowedPlayers
+                  : Array.isArray(c.payload?.allowedPlayerPublicIds)
+                    ? c.payload.allowedPlayerPublicIds.map((id: number) => ({ publicId: id }))
+                    : [];
+                const allowedSummary = allowedList
+                  .map((p) => p.nickname ? `#${p.publicId} ${p.nickname}` : `#${p.publicId}`)
+                  .join('、');
+                return (
                 <tr key={c.code}>
                   <td className="mono">{c.code}</td>
                   <td>
@@ -453,6 +743,16 @@ function AdminCdkTab({ cdks, toast, onChanged }: { cdks: any[]; toast: (s: strin
                     {c.payload?.chestId ? `宝箱 ${c.payload.chestId}×${c.payload.chestQuantity ?? c.payload.quantity ?? 1} ` : ''}
                     {c.payload?.itemId && c.payload?.itemQuantity ? `材料 ${c.payload.itemId}×${c.payload.itemQuantity} ` : ''}
                     {c.payload?.dualRodEarlyAccess ? '双属性鱼竿购买资格' : ''}
+                  </td>
+                  <td title={allowedSummary || undefined}>
+                    {allowedList.length > 0 ? (
+                      <>
+                        {allowedList.slice(0, 3).map((p) => p.nickname ? `#${p.publicId} ${p.nickname}` : `#${p.publicId}`).join('、')}
+                        {allowedList.length > 3 ? ` 等 ${allowedList.length} 人` : ''}
+                      </>
+                    ) : (
+                      <span className="muted">不限</span>
+                    )}
                   </td>
                   <td className="mono">{c.redemptions} / {c.maxRedemptions}</td>
                   <td>{c.expiresAt ? c.expiresAt.slice(0, 10) : '永不过期'}</td>
@@ -464,7 +764,8 @@ function AdminCdkTab({ cdks, toast, onChanged }: { cdks: any[]; toast: (s: strin
                     } catch (e: any) { toast(`撤销失败：${e.message}`); }
                   }}>撤销</button></td>
                 </tr>
-              ))}
+                );
+              })}
             </tbody>
           </table>
         </div>
@@ -605,6 +906,143 @@ function AdminEventsTab({ toast, onChanged }: { toast: (s: string) => void; onCh
           }}>重新生成今日排行榜</button>
         </div>
       </section>
+    </div>
+  );
+}
+
+const RARITY_LABELS: [string, string][] = [
+  ['common', '普通'], ['uncommon', '罕见'], ['fine', '精良'], ['rare', '稀有'],
+  ['epic', '史诗'], ['legendary', '传说'], ['mythic', '神话'], ['exotic', '奇异'], ['arcane', '奥秘'],
+];
+
+function AdminProbabilityTab({ toast }: { toast: (s: string) => void }) {
+  const [query, setQuery] = useState('');
+  const [results, setResults] = useState<any[]>([]);
+  const [selected, setSelected] = useState<any>(null);
+  const [rarityValues, setRarityValues] = useState<Record<string, string>>({});
+  const [relicValue, setRelicValue] = useState('1');
+  const [gearValue, setGearValue] = useState('1');
+  const [chestValue, setChestValue] = useState('1');
+  const [updatedAt, setUpdatedAt] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+
+  const search = async () => {
+    try {
+      const r = await apiGet<any>(`/api/admin/players?q=${encodeURIComponent(query)}`);
+      setResults(r.players ?? []);
+    } catch (e: any) { toast(`搜索玩家失败：${e.message}`); }
+  };
+
+  const load = async (player: any) => {
+    try {
+      const r = await apiGet<any>(`/api/admin/players/${player.id}/probability`);
+      setSelected({ ...player, nickname: r.nickname });
+      const next: Record<string, string> = {};
+      for (const [rarity] of RARITY_LABELS) next[rarity] = String(r.rarityMultipliers?.[rarity] ?? 1);
+      setRarityValues(next);
+      setRelicValue(String(r.categoryMultipliers?.relic ?? 1));
+      setGearValue(String(r.categoryMultipliers?.gear ?? 1));
+      setChestValue(String(r.categoryMultipliers?.chest ?? 1));
+      setUpdatedAt(r.updatedAt ?? null);
+    } catch (e: any) { toast(`读取爆率配置失败：${e.message}`); }
+  };
+
+  const save = async () => {
+    if (!selected) return;
+    const rarityMultipliers: Record<string, number> = {};
+    for (const [rarity] of RARITY_LABELS) rarityMultipliers[rarity] = Math.max(0, Number(rarityValues[rarity] || 1));
+    const categoryMultipliers = {
+      relic: Math.max(0, Number(relicValue || 1)),
+      gear: Math.max(0, Number(gearValue || 1)),
+      chest: Math.max(0, Number(chestValue || 1)),
+    };
+    if (!confirm(`确认保存 ${selected.nickname} 的个人爆率？保存后即时生效，只影响该玩家自己的抛竿。`)) return;
+    setSaving(true);
+    try {
+      await apiPut(`/api/admin/players/${selected.id}/probability`, { rarityMultipliers, categoryMultipliers });
+      toast(`已保存 ${selected.nickname} 的个人爆率`);
+      await load(selected);
+    } catch (e: any) { toast(`保存失败：${e.message}`); }
+    setSaving(false);
+  };
+
+  return (
+    <div className="admin-panels">
+      <section className="admin-panel">
+        <h3>选择玩家</h3>
+        <p className="muted" style={{ margin: '0 0 10px' }}>个人爆率只影响被调整玩家自己的抛竿，不影响全服其他玩家。</p>
+        <div className="admin-toolbar">
+          <input
+            placeholder="搜索玩家昵称 / ID / QQ邮箱"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            onKeyDown={(e) => { if (e.key === 'Enter') search(); }}
+          />
+          <button className="secondary-button" type="button" onClick={search}>搜索</button>
+        </div>
+        {results.length > 0 && (
+          <div className="admin-table-wrap" style={{ marginTop: 10 }}>
+            <table className="admin-table">
+              <thead><tr><th>ID</th><th>昵称 / 邮箱</th><th>等级</th><th>操作</th></tr></thead>
+              <tbody>
+                {results.map((p: any) => (
+                  <tr key={p.id}>
+                    <td className="mono">{p.publicId}</td>
+                    <td><b>{p.nickname}</b> <span className="muted mono" style={{ fontSize: 12 }}>{p.email || '—'}</span></td>
+                    <td className="mono">Lv.{p.level}</td>
+                    <td>
+                      <button className="primary-button" type="button" onClick={() => load(p)}>
+                        {selected?.id === p.id ? '重新载入' : '调整爆率'}
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
+
+      {selected && (
+        <>
+          <section className="admin-panel">
+            <h3>{selected.nickname} 的稀有度爆率倍率</h3>
+            <p className="muted" style={{ margin: '0 0 10px' }}>倍率 1 为默认爆率；数值越大该稀有度越容易钓到，0 为绝迹。与鱼饵、天气倍率叠加生效。</p>
+            <div className="admin-form-card" style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(150px, 1fr))', gap: 10 }}>
+              {RARITY_LABELS.map(([rarity, label]) => (
+                <label key={rarity}>{label}
+                  <input
+                    inputMode="decimal"
+                    value={rarityValues[rarity] ?? '1'}
+                    onChange={(e) => setRarityValues((prev) => ({ ...prev, [rarity]: e.target.value }))}
+                  />
+                </label>
+              ))}
+            </div>
+          </section>
+
+          <section className="admin-panel">
+            <h3>渔获品类倍率</h3>
+            <p className="muted" style={{ margin: '0 0 10px' }}>控制遗物 / 装备 / 金币宝箱在单杆结果中的出现权重，1 为默认。</p>
+            <div className="admin-form-card" style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(150px, 1fr))', gap: 10 }}>
+              <label>遗物<input inputMode="decimal" value={relicValue} onChange={(e) => setRelicValue(e.target.value)} /></label>
+              <label>装备<input inputMode="decimal" value={gearValue} onChange={(e) => setGearValue(e.target.value)} /></label>
+              <label>金币宝箱<input inputMode="decimal" value={chestValue} onChange={(e) => setChestValue(e.target.value)} /></label>
+            </div>
+            <div className="admin-toolbar" style={{ marginTop: 12 }}>
+              <button className="primary-button" type="button" disabled={saving} onClick={save}>
+                {saving ? '保存中…' : `保存 ${selected.nickname} 的爆率`}
+              </button>
+              <button className="secondary-button" type="button" onClick={() => {
+                const next: Record<string, string> = {};
+                for (const [rarity] of RARITY_LABELS) next[rarity] = '1';
+                setRarityValues(next); setRelicValue('1'); setGearValue('1'); setChestValue('1');
+              }}>全部重置为 1</button>
+              {updatedAt ? <span className="muted">上次修改：{String(updatedAt).slice(0, 19).replace('T', ' ')}</span> : <span className="muted">尚未设置个人爆率</span>}
+            </div>
+          </section>
+        </>
+      )}
     </div>
   );
 }

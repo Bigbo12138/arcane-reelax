@@ -60,6 +60,15 @@ export function reincarnationTalentCost(input: Record<string, unknown>): number 
   return total;
 }
 
+const DECREASING_STEP_KEYS = new Set([
+  'mythic_strength_step',
+  'strange_strength_step',
+  'mystery_extra_strength_step',
+  'best_roll_luck_step',
+  'contest_intelligence_step',
+]);
+const MIN_DECREASING_STEP = 1000;
+
 export function reincarnationTalentEffects(input: Record<string, unknown>, equipmentRanks: Record<string, number> = {}) {
   const ranks = normalizeReincarnationRanks(input);
   const effects: Record<string, number> = {};
@@ -76,9 +85,14 @@ export function reincarnationTalentEffects(input: Record<string, unknown>, equip
       const prevVal = typeof (prev?.effects as Record<string, unknown> | undefined)?.[key] === 'number'
         ? Number((prev.effects as Record<string, number>)[key])
         : value;
-      const scaled = value + Math.max(0, totalRank - node.maxLevel) * (value - prevVal);
+      const rawScaled = value + Math.max(0, totalRank - node.maxLevel) * (value - prevVal);
+      if (DECREASING_STEP_KEYS.has(key)) {
+        const scaled = Math.max(MIN_DECREASING_STEP, rawScaled);
+        effects[key] = effects[key] ? Math.min(effects[key], scaled) : scaled;
+        continue;
+      }
       const combine = (REINCARNATION_TALENTS.effects as Record<string, { combine?: string }>)[key]?.combine;
-      effects[key] = combine === 'max' ? Math.max(effects[key] ?? 0, scaled) : (effects[key] ?? 0) + scaled;
+      effects[key] = combine === 'max' ? Math.max(effects[key] ?? 0, rawScaled) : (effects[key] ?? 0) + rawScaled;
     }
   }
   return effects;

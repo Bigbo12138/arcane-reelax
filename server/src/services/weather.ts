@@ -1,6 +1,6 @@
 import { db } from '../db/client.js';
 import * as schema from '../db/schema.js';
-import { eq } from 'drizzle-orm';
+import { desc, eq, gt } from 'drizzle-orm';
 
 export const WEATHER_CYCLE_MS = 2 * 60 * 60 * 1000;
 
@@ -65,6 +65,41 @@ function firstPrngRoll(seedStr: string): number {
   return mix32(seed ^ Math.imul(1, 2654435761)) / UINT32_RANGE;
 }
 
+
+let surgeCache: { checkedAt: number; startedAt: Date; endsAt: Date } | { checkedAt: number; endsAt: null } | null = null;
+
+export function invalidateArcaneSurgeWeatherCache() {
+  surgeCache = null;
+}
+
+async function getActiveArcaneSurge(): Promise<{ startedAt: Date; endsAt: Date } | null> {
+  const nowMs = Date.now();
+  if (surgeCache && nowMs - surgeCache.checkedAt < 5_000) {
+    if (surgeCache.endsAt && surgeCache.endsAt.getTime() > nowMs) {
+      return { startedAt: surgeCache.startedAt, endsAt: surgeCache.endsAt };
+    }
+    return null;
+  }
+  const now = new Date(nowMs);
+  const rows = await db
+    .select({
+      completedAt: schema.arcaneSacrificeRounds.completedAt,
+      effectEndsAt: schema.arcaneSacrificeRounds.effectEndsAt,
+    })
+    .from(schema.arcaneSacrificeRounds)
+    .where(gt(schema.arcaneSacrificeRounds.effectEndsAt, now))
+    .orderBy(desc(schema.arcaneSacrificeRounds.effectEndsAt))
+    .limit(1);
+  const active = rows[0];
+  if (active?.effectEndsAt && active.effectEndsAt.getTime() > nowMs) {
+    const startedAt = active.completedAt ?? cycleStartTime();
+    surgeCache = { checkedAt: nowMs, startedAt, endsAt: active.effectEndsAt };
+    return { startedAt, endsAt: active.effectEndsAt };
+  }
+  surgeCache = { checkedAt: nowMs, endsAt: null };
+  return null;
+}
+
 export async function getWeatherForBiome(biomeId: string): Promise<{ weather: WeatherDef; startedAt: Date; endsAt: Date }> {
   const defs = await loadWeather();
   const cycle = cycleStartTime();
@@ -75,6 +110,12 @@ export async function getWeatherForBiome(biomeId: string): Promise<{ weather: We
   const override = (await loadOverride(biomeId)) ?? (await loadOverride(null));
   if (override && defs.has(override)) {
     return { weather: defs.get(override)!, startedAt: cycle, endsAt };
+  }
+
+  // active Arcane Surge overrides all biome weather globally until effectEndsAt
+  const activeSurge = await getActiveArcaneSurge();
+  if (activeSurge && defs.has('arcane_surge')) {
+    return { weather: defs.get('arcane_surge')!, startedAt: activeSurge.startedAt, endsAt: activeSurge.endsAt };
   }
 
   // Must match frontend Wg() / C9 / iM deterministic weather roll

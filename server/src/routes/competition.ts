@@ -1,66 +1,230 @@
+import { weeklyRewardForRank, WEEKLY_REWARD_TIERS, WEEKLY_MEDAL_STAT_CAP } from '../services/weeklyTournamentRewards.js';
+import { isLeaderboardExcluded } from '../services/leaderboardExclusion.js';
 import { FastifyInstance } from 'fastify';
 import crypto from 'node:crypto';
 import { z } from 'zod';
 import { db } from '../db/client.js';
 import * as schema from '../db/schema.js';
-import { eq, and, sql, desc, asc } from 'drizzle-orm';
+import { eq, and, sql, desc, asc, inArray } from 'drizzle-orm';
 import { requireAuth } from '../services/auth.js';
 import { AppError } from '../util/errors.js';
 import { parseOffsetCursor, paginateSlice, finalizePage } from '../util/pagination.js';
 import { chinaDate } from './auth.js';
 import { withPlayerLock } from '../services/playerLock.js';
-import { assignWeeklyTournamentGroupTx, currentWeeklyCycleSequence, weeklyCycleWindow } from '../services/tournamentScoring.js';
+import { ensureNextMasteryTarget, recomputePlayerBiomeMastery } from '../services/mastery.js';
+import { invalidateArcaneSurgeWeatherCache } from '../services/weather.js';
+import { ARCANE_SACRIFICE_FISH_POINTS, contributionCapacity } from '../services/routeAssistantSacrifice.js';
+import {
+  assignWeeklyTournamentGroupTx,
+  computePersonalTournamentReward,
+  currentWeeklyCycleSequence,
+  GUILD_TROPHY_BONUS,
+  PERSONAL_MEDAL_BONUS,
+  PERSONAL_MEDAL_STAT_CAP,
+  PERSONAL_GROUP_IDS,
+  PERSONAL_GROUP_NAMES,
+  PERSONAL_UPPER_GROUP_IDS,
+  personalGroupForPlayer,
+  personalMedalForRank,
+  resolveGroupConfigs,
+  weeklyCycleWindow,
+} from '../services/tournamentScoring.js';
+
+async function buildPersonalHistoryItems(playerId: string, regs: any[]): Promise<any[]> {
+  if (!regs.length) return [];
+  const tournamentIds = [...new Set(regs.map((r) => r.tournamentId))];
+  const [tournaments, allBiomes, allFish, catchStats] = await Promise.all([
+    db.select().from(schema.tournaments).where(inArray(schema.tournaments.id, tournamentIds)),
+    db.select().from(schema.biomes),
+    db.select().from(schema.fish),
+    db.select({
+      tournamentId: schema.tournamentCatchEvents.tournamentId,
+      fishId: schema.tournamentCatchEvents.fishId,
+      quantity: sql<number>`sum(${schema.tournamentCatchEvents.quantity})::int`,
+      points: sql<number>`sum(${schema.tournamentCatchEvents.points})::int`,
+    }).from(schema.tournamentCatchEvents).where(and(
+      eq(schema.tournamentCatchEvents.playerId, playerId),
+      inArray(schema.tournamentCatchEvents.tournamentId, tournamentIds),
+    )).groupBy(schema.tournamentCatchEvents.tournamentId, schema.tournamentCatchEvents.fishId),
+  ]);
+  const tMap = new Map(tournaments.map((t) => [t.id, t]));
+  const biomeMap = new Map(allBiomes.map((b) => [b.id, b]));
+  const fishMap = new Map(allFish.map((f) => [f.id, f]));
+  const statsByTournament = new Map<string, Map<string, { quantity: number; points: number }>>();
+  for (const s of catchStats) {
+    const inner = statsByTournament.get(s.tournamentId) ?? new Map<string, { quantity: number; points: number }>();
+    inner.set(s.fishId, { quantity: Number(s.quantity), points: Number(s.points) });
+    statsByTournament.set(s.tournamentId, inner);
+  }
+  const groupNames: Record<string, string> = PERSONAL_GROUP_NAMES;
+  return regs.map((r) => {
+    const t = tMap.get(r.tournamentId);
+    const groupId = r.groupId ?? 'rookie';
+    const configs = t ? resolveGroupConfigs(t as any) : null;
+    const cfg = configs?.[groupId] ?? (configs ? Object.values(configs)[0] : undefined);
+    const biomeId = cfg?.biomeId ?? t?.biomeId ?? 'b_001';
+    const rawTargets = cfg?.targets ?? ((t?.targets as Array<{ fishId: string; rarity: string; pointsPerFish: number }>) ?? []);
+    const stats = statsByTournament.get(r.tournamentId) ?? new Map<string, { quantity: number; points: number }>();
+    const targets = rawTargets.map((tg) => {
+      const s = stats.get(tg.fishId);
+      return {
+        fishId: tg.fishId,
+        rarity: tg.rarity,
+        pointsPerFish: tg.pointsPerFish,
+        caughtQuantity: Number(s?.quantity ?? 0),
+        score: Number(s?.points ?? 0),
+        name: fishMap.get(tg.fishId)?.name ?? '',
+      };
+    });
+    const score = Number(r.score ?? 0);
+    const rank = r.rank ?? null;
+    const settled = t?.status === 'completed';
+    const canceled = t?.status === 'canceled';
+    const fallback = settled && rank ? computePersonalTournamentReward(rank, score) : null;
+    const hasStored = Number(r.goldReward ?? 0) > 0 || Number(r.relicReward ?? 0) > 0;
+    const bonusScore = settled && score >= 10
+      ? (Number(r.bonusScore ?? 0) > 0 ? Number(r.bonusScore) : (fallback?.bonusScore ?? 0))
+      : 0;
+    const goldReward = settled && score >= 10
+      ? (hasStored ? Number(r.goldReward ?? 0) : (fallback?.goldReward ?? 0))
+      : 0;
+    const relicReward = settled && score >= 10
+      ? (hasStored ? Number(r.relicReward ?? 0) : (fallback?.relicReward ?? 0))
+      : 0;
+    const medalType = settled && rank && score >= 10
+      ? (r.trophyType ?? fallback?.medalType ?? personalMedalForRank(rank))
+      : null;
+    const outcome = canceled ? 'canceled' : settled ? (score >= 10 ? 'awarded' : 'not_qualified') : 'finalizing';
+    return {
+      id: r.id,
+      tournamentId: r.tournamentId,
+      type: t?.type ?? 'personal',
+      sequence: t?.sequence ?? 0,
+      biomeId,
+      biomeName: biomeMap.get(biomeId)?.name ?? '',
+      groupId,
+      groupName: groupNames[groupId] ?? groupId,
+      startAt: (t?.startAt ?? r.registeredAt).toISOString(),
+      endAt: (t?.endAt ?? r.registeredAt).toISOString(),
+      score,
+      bonusScore,
+      goldReward,
+      relicReward,
+      medalType,
+      medalBonus: medalType ? PERSONAL_MEDAL_BONUS[medalType] ?? 0 : 0,
+      outcome,
+      rank,
+      targets,
+      registeredAt: r.registeredAt.toISOString(),
+    };
+  });
+}
+
+async function loadGuildTagByPlayer(): Promise<Map<string, string | null>> {
+  const [guildRows, guildMemberRows] = await Promise.all([
+    db.select({ id: schema.guilds.id, tag: schema.guilds.tag }).from(schema.guilds),
+    db.select({ playerId: schema.guildMembers.playerId, guildId: schema.guildMembers.guildId }).from(schema.guildMembers),
+  ]);
+  const tagByGuild = new Map(guildRows.map((g) => [g.id, g.tag]));
+  return new Map(guildMemberRows.map((gm) => [gm.playerId, tagByGuild.get(gm.guildId) ?? null]));
+}
+
+async function assignPersonalGroupForTournament(
+  tournament: { id: string; type?: string; biomeId: string; targets: any; groupConfigs?: any },
+  level: number,
+  reincarnationRound: number,
+): Promise<string> {
+  if (reincarnationRound === 0 && level < 2000) return 'rookie';
+  const configs = resolveGroupConfigs(tournament as any);
+  const upperGroups = PERSONAL_UPPER_GROUP_IDS.filter((id) => Boolean(configs[id]));
+  const pool = upperGroups.length > 0 ? upperGroups : ['wave', 'tide'];
+  const groupCounts = await db.select({
+    groupId: schema.tournamentRegistrations.groupId,
+    cnt: sql<number>`count(*)::int`,
+  }).from(schema.tournamentRegistrations)
+    .where(eq(schema.tournamentRegistrations.tournamentId, tournament.id))
+    .groupBy(schema.tournamentRegistrations.groupId);
+  const counts: Record<string, number> = {};
+  for (const g of pool) {
+    counts[g] = Number(groupCounts.find((row) => row.groupId === g)?.cnt ?? 0);
+  }
+  return personalGroupForPlayer(level, reincarnationRound, counts, pool);
+}
+
+type WeeklyAggRow = {
+  playerId: string;
+  score: number;
+  fishHitCount: number;
+  legendaryHitCount: number;
+  mythicHitCount: number;
+  exoticHitCount: number;
+  arcaneHitCount: number;
+  reachedScoreAt: string;
+};
+const weeklyOverviewAggCache = new Map<string, { expiresAt: number; rows: WeeklyAggRow[] }>();
 
 export async function registerCompetitionRoutes(app: FastifyInstance) {
   app.get('/api/tournaments/overview', async (req, reply) => {
     const player = await requireAuth(req, reply);
     const now = new Date();
-    const [current, upcoming, registrations, biomes, fish, playerBiomes] = await Promise.all([
+    const [current, upcoming, registrations, biomes, fish, playerBiomes, reincRows] = await Promise.all([
       db.select().from(schema.tournaments).where(sql`${schema.tournaments.type} = 'personal' AND ${schema.tournaments.status} = 'active'`).orderBy(desc(schema.tournaments.startAt)).limit(1),
       db.select().from(schema.tournaments).where(sql`${schema.tournaments.type} = 'personal' AND ${schema.tournaments.status} = 'scheduled' AND ${schema.tournaments.startAt} > now()`).orderBy(asc(schema.tournaments.startAt)).limit(8),
       db.select().from(schema.tournamentRegistrations).where(eq(schema.tournamentRegistrations.playerId, player.id)),
       db.select().from(schema.biomes),
       db.select().from(schema.fish),
       db.select().from(schema.playerBiomes).where(eq(schema.playerBiomes.playerId, player.id)),
+      db.select().from(schema.playerReincarnations).where(eq(schema.playerReincarnations.playerId, player.id)),
     ]);
+    const reincRound = Number(reincRows[0]?.round ?? 0);
     const unlockedBiomes = new Set(['b_001', ...playerBiomes.filter((item) => item.isUnlocked).map((item) => item.biomeId)]);
     const biomeMap = new Map(biomes.map((b) => [b.id, b]));
     const fishMap = new Map(fish.map((f) => [f.id, f]));
+    const isEligibleFor = (t: typeof schema.tournaments.$inferSelect, myRegs: any[]) => {
+      const myReg = myRegs.find((r) => r.tournamentId === t.id);
+      const groupId = myReg?.groupId ?? (reincRound === 0 && player.level < 2000 ? 'rookie' : 'wave');
+      const cfg = resolveGroupConfigs(t as any)[groupId];
+      return unlockedBiomes.has(cfg?.biomeId ?? t.biomeId);
+    };
 
     const currentOut = current[0]
-      ? await tournamentPublic(current[0], registrations.filter((r) => r.tournamentId === current[0].id), biomeMap, fishMap, unlockedBiomes.has(current[0].biomeId), player.level)
+      ? await tournamentPublic(current[0], registrations.filter((r) => r.tournamentId === current[0].id), biomeMap, fishMap, isEligibleFor(current[0], registrations), player.level, reincRound)
       : null;
     const upcomingOut = [];
     for (const t of upcoming) {
-      upcomingOut.push(await tournamentPublic(t, registrations.filter((r) => r.tournamentId === t.id), biomeMap, fishMap, unlockedBiomes.has(t.biomeId), player.level));
+      upcomingOut.push(await tournamentPublic(t, registrations.filter((r) => r.tournamentId === t.id), biomeMap, fishMap, isEligibleFor(t, registrations), player.level, reincRound));
     }
     return { current: currentOut, upcoming: upcomingOut, recentResult: null, serverTime: now.toISOString() };
   });
 
   app.post('/api/tournaments/register-all', async (req, reply) => {
     const player = await requireAuth(req, reply);
-    const [candidates, biomes, allBiomes, allFish] = await Promise.all([
+    if (await isLeaderboardExcluded(player.id)) throw new AppError('COMPETITION_EXCLUDED', '你已被取消比赛资格。');
+    const [candidates, biomes, allBiomes, allFish, reincRows] = await Promise.all([
       db.select().from(schema.tournaments).where(sql`${schema.tournaments.type} = 'personal' AND (${schema.tournaments.status} = 'active' OR (${schema.tournaments.status} = 'scheduled' AND ${schema.tournaments.startAt} > now()))`).orderBy(asc(schema.tournaments.startAt)).limit(10),
       db.select().from(schema.playerBiomes).where(eq(schema.playerBiomes.playerId, player.id)),
       db.select().from(schema.biomes),
       db.select().from(schema.fish),
+      db.select().from(schema.playerReincarnations).where(eq(schema.playerReincarnations.playerId, player.id)),
     ]);
+    const reincRound = Number(reincRows[0]?.round ?? 0);
     const unlocked = new Set(['b_001', ...biomes.filter((b) => b.isUnlocked).map((b) => b.biomeId)]);
     const biomeMap = new Map(allBiomes.map((b) => [b.id, b]));
     const fishMap = new Map(allFish.map((f) => [f.id, f]));
     const items: Array<{ tournament: any }> = [];
     for (const t of candidates) {
-      if (!unlocked.has(t.biomeId)) continue;
       let reg = (await db.select().from(schema.tournamentRegistrations).where(and(
         eq(schema.tournamentRegistrations.tournamentId, t.id), eq(schema.tournamentRegistrations.playerId, player.id),
       )))[0];
       if (!reg) {
-        const groupId = groupForLevel(player.level);
+        const groupId = await assignPersonalGroupForTournament(t, player.level, reincRound);
+        const targetBiomeId = resolveGroupConfigs(t as any)[groupId]?.biomeId ?? t.biomeId;
+        if (!unlocked.has(targetBiomeId)) continue;
         const [inserted] = await db.insert(schema.tournamentRegistrations).values({
           tournamentId: t.id, playerId: player.id, groupId, score: 0,
         }).returning();
         reg = inserted;
-        const pub = await tournamentPublic(t, reg ? [reg] : [], biomeMap, fishMap, true, player.level);
+        const pub = await tournamentPublic(t, reg ? [reg] : [], biomeMap, fishMap, true, player.level, reincRound);
         items.push({ tournament: pub });
       }
     }
@@ -90,31 +254,39 @@ export async function registerCompetitionRoutes(app: FastifyInstance) {
 
   app.post('/api/tournaments/:tournamentId/register', async (req, reply) => {
     const player = await requireAuth(req, reply);
+    if (await isLeaderboardExcluded(player.id)) throw new AppError('COMPETITION_EXCLUDED', '你已被取消比赛资格。');
     const tournamentId = String((req.params as any).tournamentId);
-    const t = (await db.select().from(schema.tournaments).where(eq(schema.tournaments.id, tournamentId)))[0];
+    const [tRow, reincRows] = await Promise.all([
+      db.select().from(schema.tournaments).where(eq(schema.tournaments.id, tournamentId)),
+      db.select().from(schema.playerReincarnations).where(eq(schema.playerReincarnations.playerId, player.id)),
+    ]);
+    const t = tRow[0];
     if (!t) throw new AppError('TOURNAMENT_NOT_FOUND', '赛事不存在。');
     if (t.status !== 'scheduled' && t.status !== 'active') {
       throw new AppError('TOURNAMENT_CLOSED', '该赛事已结束报名。');
     }
-    if (t.biomeId !== 'b_001') {
-      const pb = (await db.select().from(schema.playerBiomes).where(and(
-        eq(schema.playerBiomes.playerId, player.id), eq(schema.playerBiomes.biomeId, t.biomeId),
-      )))[0];
-      if (!pb?.isUnlocked) throw new AppError('BIOME_LOCKED', '比赛地图未解锁。');
-    }
+    const reincRound = Number(reincRows[0]?.round ?? 0);
     let reg = (await db.select().from(schema.tournamentRegistrations).where(and(
       eq(schema.tournamentRegistrations.tournamentId, tournamentId), eq(schema.tournamentRegistrations.playerId, player.id),
     )))[0];
     if (!reg) {
+      const groupId = await assignPersonalGroupForTournament(t, player.level, reincRound);
+      const targetBiomeId = resolveGroupConfigs(t as any)[groupId]?.biomeId ?? t.biomeId;
+      if (targetBiomeId !== 'b_001') {
+        const pb = (await db.select().from(schema.playerBiomes).where(and(
+          eq(schema.playerBiomes.playerId, player.id), eq(schema.playerBiomes.biomeId, targetBiomeId),
+        )))[0];
+        if (!pb?.isUnlocked) throw new AppError('BIOME_LOCKED', '比赛地图未解锁。');
+      }
       const [inserted] = await db.insert(schema.tournamentRegistrations).values({
-        tournamentId, playerId: player.id, groupId: groupForLevel(player.level), score: 0,
+        tournamentId, playerId: player.id, groupId, score: 0,
       }).returning();
       reg = inserted;
     }
     const [allBiomes, allFish] = await Promise.all([db.select().from(schema.biomes), db.select().from(schema.fish)]);
     const biomeMap = new Map(allBiomes.map((b) => [b.id, b]));
     const fishMap = new Map(allFish.map((f) => [f.id, f]));
-    const tournament = await tournamentPublic(t, reg ? [reg] : [], biomeMap, fishMap, true, player.level);
+    const tournament = await tournamentPublic(t, reg ? [reg] : [], biomeMap, fishMap, true, player.level, reincRound);
     return { success: true, tournament, serverTime: new Date().toISOString() };
   });
 
@@ -133,28 +305,40 @@ export async function registerCompetitionRoutes(app: FastifyInstance) {
     const requestedGroup = typeof (req.query as any)?.group === 'string' ? String((req.query as any).group) : null;
     const t = (await db.select().from(schema.tournaments).where(eq(schema.tournaments.id, tournamentId)))[0];
     if (!t) throw new AppError('TOURNAMENT_NOT_FOUND', '赛事不存在。');
-    const [regs, players, allFish] = await Promise.all([
+    const [regs, players, allFish, catchStats, reincRows, guildTagByPlayer] = await Promise.all([
       db.select().from(schema.tournamentRegistrations).where(eq(schema.tournamentRegistrations.tournamentId, tournamentId)),
       db.select().from(schema.players),
       db.select().from(schema.fish),
+      db.select({
+        playerId: schema.tournamentCatchEvents.playerId,
+        fishId: schema.tournamentCatchEvents.fishId,
+        quantity: sql<number>`sum(${schema.tournamentCatchEvents.quantity})::int`,
+        points: sql<number>`sum(${schema.tournamentCatchEvents.points})::int`,
+      }).from(schema.tournamentCatchEvents).where(eq(schema.tournamentCatchEvents.tournamentId, tournamentId))
+        .groupBy(schema.tournamentCatchEvents.playerId, schema.tournamentCatchEvents.fishId),
+      db.select().from(schema.playerReincarnations).where(eq(schema.playerReincarnations.playerId, player.id)),
+      loadGuildTagByPlayer(),
     ]);
+    const reincRound = Number(reincRows[0]?.round ?? 0);
+    const myReg = regs.find((r) => r.playerId === player.id);
     const pMap = new Map(players.map((p) => [p.id, p]));
     const fishMap = new Map(allFish.map((f) => [f.id, f]));
-    const groupId = requestedGroup || groupForLevel(player.level);
-    const groupRegs = requestedGroup ? regs.filter((r) => r.groupId === requestedGroup) : regs;
+    const statsByPlayer = new Map<string, Map<string, { quantity: number; points: number }>>();
+    for (const s of catchStats) {
+      const inner = statsByPlayer.get(s.playerId) ?? new Map<string, { quantity: number; points: number }>();
+      inner.set(s.fishId, { quantity: Number(s.quantity), points: Number(s.points) });
+      statsByPlayer.set(s.playerId, inner);
+    }
+    const groupId = requestedGroup || myReg?.groupId || (reincRound === 0 && player.level < 2000 ? 'rookie' : 'wave');
+    const configs = resolveGroupConfigs(t as any);
+    const groupTargets = configs[groupId]?.targets ?? ((t.targets as Array<{ fishId: string; rarity: string; pointsPerFish: number }>) ?? []);
+    const groupRegs = regs.filter((r) => (r.groupId || 'rookie') === groupId);
     const sorted = [...groupRegs].sort((a, b) => Number(b.score) - Number(a.score));
-    const baseTargets = ((t.targets as Array<{ fishId: string; rarity: string; pointsPerFish: number }>) ?? []).map((tg) => ({
-      fishId: tg.fishId,
-      rarity: tg.rarity,
-      pointsPerFish: tg.pointsPerFish,
-      caughtQuantity: 0,
-      score: 0,
-      name: fishMap.get(tg.fishId)?.name ?? '',
-    }));
     const q = (req.query ?? {}) as any;
     const limit = Math.min(100, Math.max(1, Number(q.limit ?? 50)));
     const allRows = sorted.map((r, i) => {
       const p = pMap.get(r.playerId);
+      const st = statsByPlayer.get(r.playerId) ?? new Map<string, { quantity: number; points: number }>();
       return {
         rank: i + 1,
         isMe: r.playerId === player.id,
@@ -162,14 +346,25 @@ export async function registerCompetitionRoutes(app: FastifyInstance) {
         playerId: r.playerId,
         publicId: p?.publicId ?? 0,
         nickname: p?.nickname ?? '未知',
-        guildTag: null,
+        guildTag: guildTagByPlayer.get(r.playerId) ?? null,
+        avatar: { id: p?.avatarId ?? 'moonfall-scout', name: p?.avatarId ?? 'moonfall-scout', imagePath: `/api/avatars/${p?.avatarId ?? 'moonfall-scout'}/image`, isActive: true },
         equippedTitle: null,
         level: p?.level ?? 0,
         reincarnationRound: 0,
         nameStyle: { mode: p?.nameStyleMode ?? 'default', colors: p?.nameStyleColors ?? [], angle: p?.nameStyleAngle ?? undefined },
         groupId: r.groupId,
         score: Number(r.score ?? 0),
-        targets: baseTargets,
+        targets: groupTargets.map((tg) => {
+          const s = st.get(tg.fishId);
+          return {
+            fishId: tg.fishId,
+            rarity: tg.rarity,
+            pointsPerFish: tg.pointsPerFish,
+            caughtQuantity: Number(s?.quantity ?? 0),
+            score: Number(s?.points ?? 0),
+            name: fishMap.get(tg.fishId)?.name ?? '',
+          };
+        }),
       };
     });
     const me = allRows.find((r) => r.isMe) ?? null;
@@ -193,75 +388,40 @@ export async function registerCompetitionRoutes(app: FastifyInstance) {
     const q = (req.query ?? {}) as any;
     const limit = Math.min(50, Math.max(1, Number(q.limit ?? 20)));
     const offset = parseOffsetCursor(q.cursor);
-    const [rawRows, tournaments, allBiomes, allFish] = await Promise.all([
-      db.select().from(schema.tournamentRegistrations).where(eq(schema.tournamentRegistrations.playerId, player.id)).orderBy(desc(schema.tournamentRegistrations.registeredAt), asc(schema.tournamentRegistrations.id)).limit(limit + 1).offset(offset),
-      db.select().from(schema.tournaments),
-      db.select().from(schema.biomes),
-      db.select().from(schema.fish),
-    ]);
-    const { items: rows, nextCursor } = finalizePage(rawRows, offset, limit);
-    const tMap = new Map(tournaments.map((t) => [t.id, t]));
-    const biomeMap = new Map(allBiomes.map((b) => [b.id, b]));
-    const fishMap = new Map(allFish.map((f) => [f.id, f]));
-    const groupNames: Record<string, string> = { rookie: '新星组', wave: '逐浪组', tide: '听潮组' };
+    // 参与记录只展示已结算（completed/canceled）的场次；未开赛的报名在“当前与日程”里展示。
+    const rawRows = await db.select({ reg: schema.tournamentRegistrations })
+      .from(schema.tournamentRegistrations)
+      .innerJoin(schema.tournaments, eq(schema.tournaments.id, schema.tournamentRegistrations.tournamentId))
+      .where(and(
+        eq(schema.tournamentRegistrations.playerId, player.id),
+        inArray(schema.tournaments.status, ['completed', 'canceled']),
+      ))
+      .orderBy(desc(schema.tournaments.endAt), desc(schema.tournamentRegistrations.registeredAt))
+      .limit(limit + 1).offset(offset);
+    const rows = rawRows.map((row: any) => row.reg);
+    const { items: pageRows, nextCursor } = finalizePage(rows, offset, limit);
+    const items = await buildPersonalHistoryItems(player.id, pageRows);
     const nowIso = new Date().toISOString();
-    return {
-      items: rows.map((r) => {
-        const t = tMap.get(r.tournamentId);
-        const targets = ((t?.targets as Array<{ fishId: string; rarity: string; pointsPerFish: number }>) ?? []).map((tg) => ({
-          fishId: tg.fishId,
-          rarity: tg.rarity,
-          pointsPerFish: tg.pointsPerFish,
-          caughtQuantity: 0,
-          score: 0,
-          name: fishMap.get(tg.fishId)?.name ?? '',
-        }));
-        const outcome = t?.status === 'completed' ? (Number(r.score ?? 0) >= 10 ? 'awarded' : 'not_qualified') : t?.status === 'canceled' ? 'canceled' : 'finalizing';
-        return {
-          id: r.id,
-          tournamentId: r.tournamentId,
-          type: t?.type ?? 'personal',
-          sequence: t?.sequence ?? 0,
-          biomeId: t?.biomeId ?? 'b_001',
-          biomeName: t ? biomeMap.get(t.biomeId)?.name ?? '' : '',
-          groupId: r.groupId ?? 'rookie',
-          groupName: groupNames[r.groupId ?? 'rookie'] ?? r.groupId ?? '新星组',
-          startAt: (t?.startAt ?? r.registeredAt).toISOString(),
-          endAt: (t?.endAt ?? r.registeredAt).toISOString(),
-          score: Number(r.score ?? 0),
-          bonusScore: 0,
-          goldReward: 0,
-          relicReward: 0,
-          medalType: null,
-          medalBonus: 0,
-          outcome,
-          rank: r.rank ?? null,
-          targets,
-          registeredAt: r.registeredAt.toISOString(),
-        };
-      }),
-      nextCursor,
-      viewedAt: nowIso,
-      serverTime: nowIso,
-    };
+    return { items, nextCursor, viewedAt: nowIso, serverTime: nowIso };
   });
 
   app.get('/api/tournaments/archive', async (req, reply) => {
     const q = (req.query ?? {}) as any;
     const limit = Math.min(30, Math.max(1, Number(q.limit ?? 20)));
     const offset = q.cursor ? parseOffsetCursor(q.cursor) : (Math.max(1, Number(q.page ?? 1)) - 1) * limit;
-    const [rawRows, allBiomes, allRegs, allPlayers, allFish] = await Promise.all([
+    const [rawRows, allBiomes, allRegs, allPlayers, allFish, guildTagByPlayer] = await Promise.all([
       db.select().from(schema.tournaments).where(and(eq(schema.tournaments.type, 'personal'), eq(schema.tournaments.status, 'completed'))).orderBy(desc(schema.tournaments.startAt), asc(schema.tournaments.id)).limit(limit + 1).offset(offset),
       db.select().from(schema.biomes),
       db.select().from(schema.tournamentRegistrations),
       db.select().from(schema.players),
       db.select().from(schema.fish),
+      loadGuildTagByPlayer(),
     ]);
     const { items: rows, nextCursor } = finalizePage(rawRows, offset, limit);
     const biomeMap = new Map(allBiomes.map((b) => [b.id, b]));
     const pMap = new Map(allPlayers.map((p) => [p.id, p]));
     const fishMap = new Map(allFish.map((f) => [f.id, f]));
-    const groupDefs = [
+    const fallbackGroupDefs = [
       { id: 'rookie', name: '新星组' },
       { id: 'wave', name: '逐浪组' },
       { id: 'tide', name: '听潮组' },
@@ -285,7 +445,8 @@ export async function registerCompetitionRoutes(app: FastifyInstance) {
             playerId: r.playerId,
             publicId: p?.publicId ?? 0,
             nickname: p?.nickname ?? '未知',
-            guildTag: null,
+            guildTag: guildTagByPlayer.get(r.playerId) ?? null,
+            avatar: { id: p?.avatarId ?? 'moonfall-scout', name: p?.avatarId ?? 'moonfall-scout', imagePath: `/api/avatars/${p?.avatarId ?? 'moonfall-scout'}/image`, isActive: true },
             equippedTitle: null,
             level: p?.level ?? 0,
             reincarnationRound: 0,
@@ -294,12 +455,17 @@ export async function registerCompetitionRoutes(app: FastifyInstance) {
             targets: baseTargets,
           };
         };
-        const groups = groupDefs.map((gd) => {
+        const configs = resolveGroupConfigs(t as any);
+        const dynamicDefs = PERSONAL_GROUP_IDS
+          .filter((id) => Boolean(configs[id]))
+          .map((id) => ({ id, name: configs[id]?.name ?? PERSONAL_GROUP_NAMES[id] ?? id }));
+        const groups = (dynamicDefs.length > 0 ? dynamicDefs : fallbackGroupDefs).map((gd) => {
           const gRegs = tRegs.filter((r) => r.groupId === gd.id).sort((a, b) => Number(b.score) - Number(a.score));
+          const cfg = configs[gd.id];
           return {
             id: gd.id,
             name: gd.name,
-            biomeId: t.biomeId,
+            biomeId: cfg?.biomeId ?? t.biomeId,
             participantCount: gRegs.length,
             topThree: gRegs.slice(0, 3).map(toRow),
           };
@@ -325,20 +491,37 @@ export async function registerCompetitionRoutes(app: FastifyInstance) {
   });
 
   app.get('/api/tournaments/medals', async (req, reply) => {
-    await requireAuth(req, reply);
+    const player = await requireAuth(req, reply);
+    const medalRows = await db.select().from(schema.playerTournamentMedals)
+      .where(eq(schema.playerTournamentMedals.playerId, player.id))
+      .orderBy(desc(schema.playerTournamentMedals.awardedAt));
     const definitions = [
-      { type: 'diamond', bonusPerMedal: 10 },
-      { type: 'platinum', bonusPerMedal: 8 },
-      { type: 'gold', bonusPerMedal: 6 },
-      { type: 'silver', bonusPerMedal: 4 },
-      { type: 'bronze', bonusPerMedal: 2 },
-      { type: 'participation', bonusPerMedal: 1 },
+      { type: 'diamond', bonusPerMedal: PERSONAL_MEDAL_BONUS.diamond },
+      { type: 'platinum', bonusPerMedal: PERSONAL_MEDAL_BONUS.platinum },
+      { type: 'gold', bonusPerMedal: PERSONAL_MEDAL_BONUS.gold },
+      { type: 'silver', bonusPerMedal: PERSONAL_MEDAL_BONUS.silver },
+      { type: 'bronze', bonusPerMedal: PERSONAL_MEDAL_BONUS.bronze },
+      { type: 'participation', bonusPerMedal: PERSONAL_MEDAL_BONUS.participation },
     ];
+    const counts: Record<string, number> = Object.fromEntries(definitions.map((d) => [d.type, 0]));
+    for (const m of medalRows) counts[m.medalType] = (counts[m.medalType] ?? 0) + 1;
+    const rawStatBonus = definitions.reduce((sum, d) => sum + (counts[d.type] ?? 0) * d.bonusPerMedal, 0);
+    const recentTournamentIds = [...new Set(medalRows.slice(0, 5).map((m) => m.tournamentId))];
+    const recentRegs = recentTournamentIds.length
+      ? await db.select().from(schema.tournamentRegistrations).where(and(
+          eq(schema.tournamentRegistrations.playerId, player.id),
+          inArray(schema.tournamentRegistrations.tournamentId, recentTournamentIds),
+        ))
+      : [];
+    const recent = (await buildPersonalHistoryItems(player.id, recentRegs))
+      .sort((a, b) => Date.parse(b.endAt) - Date.parse(a.endAt));
     return {
-      totalStatBonus: 0,
-      medals: definitions.map((d) => ({ ...d, count: 0 })),
-      counts: Object.fromEntries(definitions.map((d) => [d.type, 0])),
-      recent: [],
+      medals: definitions.map((d) => ({ ...d, count: counts[d.type] ?? 0 })),
+      counts,
+      rawStatBonus,
+      statBonusCap: PERSONAL_MEDAL_STAT_CAP,
+      totalStatBonus: Math.min(rawStatBonus, PERSONAL_MEDAL_STAT_CAP),
+      recent,
       serverTime: new Date().toISOString(),
     };
   });
@@ -349,38 +532,71 @@ export async function registerCompetitionRoutes(app: FastifyInstance) {
     const cycleSequence = currentWeeklyCycleSequence(now);
     const { startAt: weekStart, endAt: weekEnd } = weeklyCycleWindow(cycleSequence);
     const group = await assignWeeklyTournamentGroupTx(db, cycleSequence, player.id);
-    const [events, allPlayers, fishRows, guildMemberRows, guildRows, titleRows] = await Promise.all([
-      db.select().from(schema.weeklyTournamentCatchEvents).where(and(
-        eq(schema.weeklyTournamentCatchEvents.cycleSequence, cycleSequence),
-        eq(schema.weeklyTournamentCatchEvents.groupPublicId, group.groupPublicId),
-      )),
+    const cacheKey = `${cycleSequence}:${group.groupPublicId}`;
+    const loadAggRows = async (): Promise<WeeklyAggRow[]> => {
+      const nowMs = Date.now();
+      const cached = weeklyOverviewAggCache.get(cacheKey);
+      if (cached && cached.expiresAt > nowMs) return cached.rows;
+      const aggRes = await db.execute(sql`
+        SELECT
+          e.player_id,
+          COALESCE(SUM(e.points), 0)::bigint AS score,
+          COUNT(*)::int AS fish_hit_count,
+          COUNT(*) FILTER (WHERE f.rarity = 'legendary')::int AS legendary_hit_count,
+          COUNT(*) FILTER (WHERE f.rarity = 'mythic')::int AS mythic_hit_count,
+          COUNT(*) FILTER (WHERE f.rarity = 'exotic')::int AS exotic_hit_count,
+          COUNT(*) FILTER (WHERE f.rarity = 'arcane')::int AS arcane_hit_count,
+          MAX(e.caught_at) AS reached_score_at
+        FROM weekly_tournament_catch_events e
+        LEFT JOIN fish f ON f.id = e.fish_id
+        WHERE e.cycle_sequence = ${cycleSequence} AND e.group_public_id = ${group.groupPublicId}
+        GROUP BY e.player_id
+      `);
+      const rawRows = ((aggRes as any).rows ?? (Array.isArray(aggRes) ? aggRes : [])) as any[];
+      const parsed: WeeklyAggRow[] = rawRows.map((r) => {
+        const rawDate = r.reached_score_at;
+        const iso = rawDate instanceof Date ? rawDate.toISOString() : (rawDate ? new Date(rawDate).toISOString() : weekStart.toISOString());
+        return {
+          playerId: String(r.player_id),
+          score: Number(r.score ?? 0),
+          fishHitCount: Number(r.fish_hit_count ?? 0),
+          legendaryHitCount: Number(r.legendary_hit_count ?? 0),
+          mythicHitCount: Number(r.mythic_hit_count ?? 0),
+          exoticHitCount: Number(r.exotic_hit_count ?? 0),
+          arcaneHitCount: Number(r.arcane_hit_count ?? 0),
+          reachedScoreAt: iso,
+        };
+      });
+      if (weeklyOverviewAggCache.size >= 200) {
+        const oldestKey = weeklyOverviewAggCache.keys().next().value;
+        if (oldestKey) weeklyOverviewAggCache.delete(oldestKey);
+      }
+      weeklyOverviewAggCache.set(cacheKey, { expiresAt: nowMs + 5_000, rows: parsed });
+      return parsed;
+    };
+    const [aggRows, allPlayers, guildMemberRows, guildRows, titleRows] = await Promise.all([
+      loadAggRows(),
       db.select().from(schema.players),
-      db.select().from(schema.fish),
       db.select().from(schema.guildMembers),
       db.select().from(schema.guilds),
       db.select().from(schema.titles),
     ]);
-    const fishRarityMap = new Map(fishRows.map((f) => [f.id, f.rarity]));
     const guildTagById = new Map(guildRows.map((g) => [g.id, g.tag]));
     const guildTagByPlayer = new Map(guildMemberRows.map((gm) => [gm.playerId, guildTagById.get(gm.guildId) ?? null]));
     const titleMap = new Map(titleRows.map((t) => [t.id, t]));
 
     type WeeklyAgg = { score: number; fishHitCount: number; legendaryHitCount: number; mythicHitCount: number; exoticHitCount: number; arcaneHitCount: number; reachedScoreAt: string };
     const aggByPlayer = new Map<string, WeeklyAgg>();
-    for (const ev of events) {
-      const prev = aggByPlayer.get(ev.playerId) ?? {
-        score: 0, fishHitCount: 0, legendaryHitCount: 0, mythicHitCount: 0, exoticHitCount: 0, arcaneHitCount: 0,
-        reachedScoreAt: ev.caughtAt.toISOString(),
-      };
-      prev.score += Number(ev.points ?? 0);
-      prev.fishHitCount += 1;
-      const rarity = fishRarityMap.get(ev.fishId);
-      if (rarity === 'legendary') prev.legendaryHitCount += 1;
-      else if (rarity === 'mythic') prev.mythicHitCount += 1;
-      else if (rarity === 'exotic') prev.exoticHitCount += 1;
-      else if (rarity === 'arcane') prev.arcaneHitCount += 1;
-      if (ev.caughtAt.toISOString() > prev.reachedScoreAt) prev.reachedScoreAt = ev.caughtAt.toISOString();
-      aggByPlayer.set(ev.playerId, prev);
+    for (const row of aggRows) {
+      aggByPlayer.set(row.playerId, {
+        score: row.score,
+        fishHitCount: row.fishHitCount,
+        legendaryHitCount: row.legendaryHitCount,
+        mythicHitCount: row.mythicHitCount,
+        exoticHitCount: row.exoticHitCount,
+        arcaneHitCount: row.arcaneHitCount,
+        reachedScoreAt: row.reachedScoreAt,
+      });
     }
     if (!aggByPlayer.has(player.id)) {
       aggByPlayer.set(player.id, {
@@ -399,6 +615,7 @@ export async function registerCompetitionRoutes(app: FastifyInstance) {
         publicId: p?.publicId ?? 0,
         nickname: p?.nickname ?? '匿名钓手',
         guildTag: guildTagByPlayer.get(pid) ?? null,
+        avatar: { id: p?.avatarId ?? 'moonfall-scout', name: p?.avatarId ?? 'moonfall-scout', imagePath: `/api/avatars/${p?.avatarId ?? 'moonfall-scout'}/image`, isActive: true },
         equippedTitle: title ? {
           id: title.id,
           name: title.name,
@@ -422,13 +639,7 @@ export async function registerCompetitionRoutes(app: FastifyInstance) {
     const myIdx = sorted.findIndex(([pid]) => pid === player.id);
     const myAgg = aggByPlayer.get(player.id)!;
     const myRank = myIdx >= 0 ? myIdx + 1 : ranking.length + 1;
-    const projectedReward = (() => {
-      if (myAgg.score <= 0 || myRank > 10) return null;
-      const medalType = myRank === 1 ? 'champion' : myRank === 2 ? 'runner_up' : myRank === 3 ? 'third' : myRank === 4 ? 'fourth' : myRank === 5 ? 'fifth' : 'participation';
-      const bonusMap: Record<string, number> = { champion: 20, runner_up: 18, third: 16, fourth: 14, fifth: 12, participation: 10 };
-      const [arcaneChestQuantity, mythicChestQuantity, fragments] = myRank === 1 ? [5, 0, 75] : myRank === 2 ? [3, 2, 60] : myRank === 3 ? [2, 1, 50] : myRank === 4 ? [0, 3, 40] : myRank === 5 ? [0, 2, 30] : [0, 1, 20];
-      return { arcaneChestQuantity, mythicChestQuantity, fragments, medalType, medalStatBonus: bonusMap[medalType] };
-    })();
+    const projectedReward = weeklyRewardForRank(myRank, myAgg.score);
     return {
       state: 'active',
       launchAt: weekStart.toISOString(),
@@ -450,24 +661,18 @@ export async function registerCompetitionRoutes(app: FastifyInstance) {
   app.get('/api/weekly-tournaments/medals', async (req, reply) => {
     const player = await requireAuth(req, reply);
     const medals = await db.select().from(schema.playerWeeklyMedals).where(eq(schema.playerWeeklyMedals.playerId, player.id));
-    const definitions = [
-      { type: 'champion', bonusPerMedal: 15 },
-      { type: 'runner_up', bonusPerMedal: 10 },
-      { type: 'third', bonusPerMedal: 6 },
-      { type: 'top_five', bonusPerMedal: 3 },
-      { type: 'participation', bonusPerMedal: 1 },
-    ];
+    const definitions = WEEKLY_REWARD_TIERS.map((tier) => ({ type: tier.medalType, bonusPerMedal: tier.medalStatBonus }));
     const counts = new Map<string, number>();
     for (const m of medals) {
-      const t = m.rank === 1 ? 'champion' : m.rank === 2 ? 'runner_up' : m.rank === 3 ? 'third' : m.rank <= 5 ? 'top_five' : 'participation';
-      counts.set(t, (counts.get(t) ?? 0) + 1);
+      const reward = weeklyRewardForRank(m.rank);
+      if (reward) counts.set(reward.medalType, (counts.get(reward.medalType) ?? 0) + 1);
     }
     const medalRows = definitions.map((d) => {
       const count = counts.get(d.type) ?? 0;
       return { type: d.type, count, bonusPerMedal: d.bonusPerMedal, rawBonus: count * d.bonusPerMedal };
     });
     const rawStatBonus = medalRows.reduce((s, r) => s + r.rawBonus, 0);
-    const statBonusCap = 1000;
+    const statBonusCap = WEEKLY_MEDAL_STAT_CAP;
     return {
       medals: medalRows,
       rawStatBonus,
@@ -520,10 +725,14 @@ export async function registerCompetitionRoutes(app: FastifyInstance) {
       await db.update(schema.players).set({ fragments: sql`${schema.players.fragments} + ${rewardQuantity}` }).where(eq(schema.players.id, player.id));
     } else if (product.productType === 'mastery') {
       const biomeId = body.biomeId ?? player.currentBiomeId;
-      const targets = await db.select().from(schema.masteryTargets).where(and(eq(schema.masteryTargets.biomeId, biomeId), eq(schema.masteryTargets.rarity, String(product.rarity ?? 'common')))).orderBy(asc(schema.masteryTargets.levelIndex));
+      const rarity = String(product.rarity ?? 'common');
+      const targets = await db.select().from(schema.masteryTargets).where(and(eq(schema.masteryTargets.biomeId, biomeId), eq(schema.masteryTargets.rarity, rarity))).orderBy(asc(schema.masteryTargets.levelIndex));
       const progressRows = await db.select().from(schema.playerMasteryProgress).where(eq(schema.playerMasteryProgress.playerId, player.id));
       const progressMap = new Map(progressRows.map((row) => [row.targetId, row]));
-      const target = targets.find((item) => (progressMap.get(item.id)?.completedLevel ?? 0) < 1);
+      let target = targets.find((item) => (progressMap.get(item.id)?.completedLevel ?? 0) < 1) ?? null;
+      if (!target) {
+        target = await ensureNextMasteryTarget(db, biomeId, rarity, targets.length);
+      }
       if (!target) throw new AppError('MASTERY_COMPLETE', '该地图此稀有度专精已经全部完成。');
       const current = progressMap.get(target.id);
       const required = Number(target.requiredQuantity);
@@ -532,6 +741,10 @@ export async function registerCompetitionRoutes(app: FastifyInstance) {
       const completedLevel = newContributed >= required ? 1 : 0;
       await db.insert(schema.playerMasteryProgress).values({ playerId: player.id, targetId: target.id, completedLevel, contributedQuantity: newContributed })
         .onConflictDoUpdate({ target: [schema.playerMasteryProgress.playerId, schema.playerMasteryProgress.targetId], set: { completedLevel, contributedQuantity: newContributed } });
+      if (completedLevel >= 1) {
+        await ensureNextMasteryTarget(db, biomeId, target.rarity, target.levelIndex + 1);
+        await recomputePlayerBiomeMastery(db, player.id, biomeId);
+      }
       masteryResult = { biomeId, rarity: target.rarity, targetId: target.id, progressQuantity: gain, contributedQuantity: newContributed, requiredQuantity: required, completedLevel };
     }
 
@@ -548,30 +761,142 @@ export async function registerCompetitionRoutes(app: FastifyInstance) {
   });
 
   app.get('/api/guild-tournaments/history', async (req, reply) => {
-    await requireAuth(req, reply);
-    return { items: [], nextCursor: null, serverTime: new Date().toISOString() };
+    const player = await requireAuth(req, reply);
+    const q = (req.query ?? {}) as any;
+    const limit = Math.min(30, Math.max(1, Number(q.limit ?? 20)));
+    const offset = parseOffsetCursor(q.cursor);
+    const myMembership = (await db.select().from(schema.guildMembers).where(eq(schema.guildMembers.playerId, player.id)))[0];
+    if (!myMembership) return { items: [], nextCursor: null, serverTime: new Date().toISOString() };
+
+    const [myGuildRows, rawRows] = await Promise.all([
+      db.select().from(schema.guilds).where(eq(schema.guilds.id, myMembership.guildId)),
+      db.select({
+        reg: schema.tournamentRegistrations,
+        t: schema.tournaments,
+      }).from(schema.tournamentRegistrations)
+        .innerJoin(schema.tournaments, eq(schema.tournaments.id, schema.tournamentRegistrations.tournamentId))
+        .where(and(
+          eq(schema.tournamentRegistrations.guildId, myMembership.guildId),
+          eq(schema.tournaments.type, 'guild'),
+          inArray(schema.tournaments.status, ['completed', 'canceled']),
+        ))
+        .orderBy(desc(schema.tournaments.endAt), asc(schema.tournamentRegistrations.groupId))
+        .limit(limit + 1).offset(offset),
+    ]);
+    const guildRow = myGuildRows[0];
+    const { items: pageRows, nextCursor } = finalizePage(rawRows, offset, limit);
+    if (!pageRows.length) return { items: [], nextCursor: null, serverTime: new Date().toISOString() };
+
+    const tournamentIds = [...new Set(pageRows.map((row) => row.t.id))];
+    const [trophyRows, catchRows, allPlayers] = await Promise.all([
+      db.select().from(schema.guildTrophies).where(and(
+        eq(schema.guildTrophies.guildId, myMembership.guildId),
+        inArray(schema.guildTrophies.tournamentId, tournamentIds),
+      )),
+      db.select({
+        tournamentId: schema.tournamentCatchEvents.tournamentId,
+        groupId: schema.tournamentCatchEvents.groupId,
+        playerId: schema.tournamentCatchEvents.playerId,
+        points: sql<number>`sum(${schema.tournamentCatchEvents.points})::int`,
+      }).from(schema.tournamentCatchEvents).where(and(
+        eq(schema.tournamentCatchEvents.guildId, myMembership.guildId),
+        inArray(schema.tournamentCatchEvents.tournamentId, tournamentIds),
+      )).groupBy(schema.tournamentCatchEvents.tournamentId, schema.tournamentCatchEvents.groupId, schema.tournamentCatchEvents.playerId),
+      db.select().from(schema.players),
+    ]);
+    const pMap = new Map(allPlayers.map((p) => [p.id, p]));
+
+    const items = pageRows.map(({ reg, t }) => {
+      const groupId = reg.groupId ?? 'map-1-a';
+      const configs = resolveGroupConfigs(t as any);
+      const cfg = configs[groupId] ?? configs['map-1-a'] ?? Object.values(configs)[0];
+      const biomeId = cfg?.biomeId ?? t.biomeId;
+      const guildScore = Number(reg.score ?? 0);
+      const settled = t.status === 'completed';
+      const canceled = t.status === 'canceled';
+      const matchedTrophy = trophyRows.find((tr) => tr.tournamentId === t.id && (!tr.groupId || tr.groupId === groupId));
+      const trophyType = settled && guildScore >= 10 ? (reg.trophyType ?? matchedTrophy?.trophyId ?? null) : null;
+      const trophyBonus = trophyType ? (GUILD_TROPHY_BONUS[trophyType] ?? 0) : 0;
+
+      let membersRaw: Array<{ playerId: string; contributionScore: number; goldReward: number }> =
+        Array.isArray((reg.rewardDetails as any)?.members) ? (reg.rewardDetails as any).members : [];
+      if (!membersRaw.length) {
+        const eventsHere = catchRows.filter((ev) => ev.tournamentId === t.id && (!ev.groupId || ev.groupId === groupId));
+        membersRaw = eventsHere
+          .map((ev) => ({ playerId: ev.playerId, contributionScore: Number(ev.points ?? 0), goldReward: 0 }))
+          .filter((m) => m.contributionScore > 0)
+          .sort((a, b) => b.contributionScore - a.contributionScore);
+      }
+
+      const members = membersRaw.map((m, idx) => {
+        const p = pMap.get(m.playerId);
+        return {
+          rank: idx + 1,
+          publicId: p?.publicId ?? 0,
+          nickname: p?.nickname ?? '未知玩家',
+          level: p?.level ?? 0,
+          avatar: { id: p?.avatarId ?? 'moonfall-scout', name: p?.avatarId ?? 'moonfall-scout', imagePath: `/api/avatars/${p?.avatarId ?? 'moonfall-scout'}/image`, isActive: true },
+          equippedTitle: null,
+          reincarnationRound: 0,
+          nameStyle: { mode: p?.nameStyleMode ?? 'default', colors: p?.nameStyleColors ?? [], angle: p?.nameStyleAngle ?? undefined },
+          isMe: m.playerId === player.id,
+          contributionScore: Number(m.contributionScore ?? 0),
+          goldReward: Number(m.goldReward ?? 0),
+        };
+      });
+      const myMember = membersRaw.find((m) => m.playerId === player.id);
+
+      return {
+        tournamentId: t.id,
+        groupId,
+        groupName: null,
+        sequence: t.sequence,
+        biomeId,
+        rank: reg.rank ?? null,
+        outcome: canceled ? 'canceled' : settled ? (guildScore >= 10 ? 'awarded' : 'not_qualified') : 'finalizing',
+        guildTag: guildRow?.tag ?? '??',
+        guildScore,
+        treasuryGoldReward: Number(reg.treasuryGoldReward ?? 0),
+        memberContribution: Number(myMember?.contributionScore ?? 0),
+        memberGoldReward: Number(myMember?.goldReward ?? 0),
+        trophyType,
+        trophyBonus,
+        members,
+      };
+    });
+
+    return { items, nextCursor, serverTime: new Date().toISOString() };
   });
 
   app.get('/api/guild-tournaments/trophies', async (req, reply) => {
-    await requireAuth(req, reply);
+    const player = await requireAuth(req, reply);
+    const membership = (await db.select().from(schema.guildMembers).where(eq(schema.guildMembers.playerId, player.id)))[0];
     const definitions = [
-      { type: 'diamond', bonusPerTrophy: 20 },
-      { type: 'platinum', bonusPerTrophy: 16 },
-      { type: 'gold', bonusPerTrophy: 12 },
-      { type: 'silver', bonusPerTrophy: 8 },
-      { type: 'bronze', bonusPerTrophy: 4 },
+      { type: 'diamond', bonusPerTrophy: GUILD_TROPHY_BONUS.diamond },
+      { type: 'platinum', bonusPerTrophy: GUILD_TROPHY_BONUS.platinum },
+      { type: 'gold', bonusPerTrophy: GUILD_TROPHY_BONUS.gold },
+      { type: 'silver', bonusPerTrophy: GUILD_TROPHY_BONUS.silver },
+      { type: 'bronze', bonusPerTrophy: GUILD_TROPHY_BONUS.bronze },
+      { type: 'participation', bonusPerTrophy: GUILD_TROPHY_BONUS.participation },
     ];
+    const rows = membership
+      ? await db.select().from(schema.guildTrophies).where(eq(schema.guildTrophies.guildId, membership.guildId))
+      : [];
+    const counts = Object.fromEntries(definitions.map((definition) => [definition.type, rows.filter((r) => r.trophyId === definition.type).length]));
+    const trophies = definitions.map((definition) => ({ ...definition, count: counts[definition.type], totalBonus: counts[definition.type] * definition.bonusPerTrophy }));
+    const totalStatBonus = trophies.reduce((sum, t) => sum + t.totalBonus, 0);
     return {
-      trophies: definitions.map((definition) => ({ ...definition, count: 0, totalBonus: 0 })),
+      trophies,
       items: [],
-      counts: Object.fromEntries(definitions.map((definition) => [definition.type, 0])),
-      totalStatBonus: 0,
+      counts,
+      totalStatBonus,
       serverTime: new Date().toISOString(),
     };
   });
 
   app.post('/api/guild-tournaments/:tournamentId/register', async (req, reply) => {
     const player = await requireAuth(req, reply);
+    if (await isLeaderboardExcluded(player.id)) throw new AppError('COMPETITION_EXCLUDED', '你已被取消比赛资格。');
     const tournamentId = String((req.params as any).tournamentId);
     const membership = (await db.select().from(schema.guildMembers).where(eq(schema.guildMembers.playerId, player.id)))[0];
     if (!membership) throw new AppError('NOT_IN_GUILD', '你不在公会中。');
@@ -579,18 +904,32 @@ export async function registerCompetitionRoutes(app: FastifyInstance) {
     const t = (await db.select().from(schema.tournaments).where(and(eq(schema.tournaments.id, tournamentId), eq(schema.tournaments.type, 'guild'))))[0];
     if (!t) throw new AppError('TOURNAMENT_NOT_FOUND', '公会赛不存在。');
     if (t.status !== 'scheduled' && t.status !== 'active') throw new AppError('TOURNAMENT_CLOSED', '该公会赛已结束报名。');
-    const existing = (await db.select().from(schema.tournamentRegistrations).where(and(
+
+    const configs = resolveGroupConfigs(t as any);
+    const existing = await db.select().from(schema.tournamentRegistrations).where(and(
       eq(schema.tournamentRegistrations.tournamentId, t.id),
       eq(schema.tournamentRegistrations.guildId, membership.guildId),
-    )))[0];
-    if (!existing) {
-      await db.insert(schema.tournamentRegistrations).values({
-        tournamentId: t.id,
-        playerId: player.id,
-        guildId: membership.guildId,
-        groupId: 'map-1-a',
-        score: 0,
-      });
+    ));
+    if (!existing.length) {
+      const hasTwoBiomes = Boolean(configs['map-2-a']);
+      let biomeSlot = 1;
+      if (hasTwoBiomes) {
+        const allRegs = await db.select({ groupId: schema.tournamentRegistrations.groupId })
+          .from(schema.tournamentRegistrations)
+          .where(eq(schema.tournamentRegistrations.tournamentId, t.id));
+        const map1Cnt = allRegs.filter((r) => r.groupId === 'map-1-a').length;
+        const map2Cnt = allRegs.filter((r) => r.groupId === 'map-2-a').length;
+        biomeSlot = map1Cnt <= map2Cnt ? 1 : 2;
+      }
+      const groupA = `map-${biomeSlot}-a`;
+      const groupB = `map-${biomeSlot}-b`;
+      const inserts: Array<typeof schema.tournamentRegistrations.$inferInsert> = [
+        { tournamentId: t.id, playerId: player.id, guildId: membership.guildId, groupId: groupA, score: 0 },
+      ];
+      if (configs[groupB]) {
+        inserts.push({ tournamentId: t.id, playerId: player.id, guildId: membership.guildId, groupId: groupB, score: 0 });
+      }
+      await db.insert(schema.tournamentRegistrations).values(inserts);
     }
     const [allBiomes, allFish] = await Promise.all([db.select().from(schema.biomes), db.select().from(schema.fish)]);
     const biomeMap = new Map(allBiomes.map((b) => [b.id, b]));
@@ -602,18 +941,52 @@ export async function registerCompetitionRoutes(app: FastifyInstance) {
   app.get('/api/guild-tournaments/:tournamentId/leaderboard', async (req, reply) => {
     const player = await requireAuth(req, reply);
     const tournamentId = String((req.params as any).tournamentId);
-    const [regs, guilds, myMembership] = await Promise.all([
+    const q = (req.query ?? {}) as any;
+    const requestedGroup = typeof q.group === 'string' ? q.group : null;
+    const [regs, guilds, myMembership, tournament, catchStats, allFish] = await Promise.all([
       db.select().from(schema.tournamentRegistrations).where(eq(schema.tournamentRegistrations.tournamentId, tournamentId)),
       db.select().from(schema.guilds),
       db.select().from(schema.guildMembers).where(eq(schema.guildMembers.playerId, player.id)),
+      db.select().from(schema.tournaments).where(eq(schema.tournaments.id, tournamentId)),
+      db.select({
+        guildId: schema.tournamentCatchEvents.guildId,
+        groupId: schema.tournamentCatchEvents.groupId,
+        fishId: schema.tournamentCatchEvents.fishId,
+        quantity: sql<number>`sum(${schema.tournamentCatchEvents.quantity})::int`,
+        points: sql<number>`sum(${schema.tournamentCatchEvents.points})::int`,
+      }).from(schema.tournamentCatchEvents).where(eq(schema.tournamentCatchEvents.tournamentId, tournamentId))
+        .groupBy(schema.tournamentCatchEvents.guildId, schema.tournamentCatchEvents.groupId, schema.tournamentCatchEvents.fishId),
+      db.select().from(schema.fish),
     ]);
-    const gMap = new Map(guilds.map((g) => [g.id, g]));
+    const tRow = tournament[0];
+    const configs = tRow ? resolveGroupConfigs(tRow as any) : {};
     const myGuildId = myMembership[0]?.guildId ?? null;
-    const sorted = regs.filter((r) => !!r.guildId).sort((a, b) => Number(b.score) - Number(a.score));
-    const q = (req.query ?? {}) as any;
+    const myFirstReg = myGuildId ? regs.find((r) => r.guildId === myGuildId) : undefined;
+    const groupId = (requestedGroup && configs[requestedGroup])
+      ? requestedGroup
+      : (myFirstReg?.groupId && configs[myFirstReg.groupId] ? myFirstReg.groupId : (Object.keys(configs)[0] ?? 'map-1-a'));
+    const rawTargets = configs[groupId]?.targets ?? ((tRow?.targets as Array<{ fishId: string; rarity: string; pointsPerFish: number }>) ?? []);
+
+    const gMap = new Map(guilds.map((g) => [g.id, g]));
+    const fishNameMap = new Map(allFish.map((f) => [f.id, f.name]));
+    const statsByGuild = new Map<string, Map<string, { quantity: number; points: number }>>();
+    for (const s of catchStats) {
+      if (!s.guildId) continue;
+      if (s.groupId && s.groupId !== groupId) continue;
+      const inner = statsByGuild.get(s.guildId) ?? new Map<string, { quantity: number; points: number }>();
+      const prev = inner.get(s.fishId);
+      inner.set(s.fishId, {
+        quantity: (prev?.quantity ?? 0) + Number(s.quantity),
+        points: (prev?.points ?? 0) + Number(s.points),
+      });
+      statsByGuild.set(s.guildId, inner);
+    }
+    const groupRegs = regs.filter((r) => !!r.guildId && ((r.groupId ?? 'map-1-a') === groupId));
+    const sorted = groupRegs.sort((a, b) => Number(b.score) - Number(a.score));
     const limit = Math.min(100, Math.max(1, Number(q.limit ?? 30)));
     const allItems = sorted.map((r, idx) => {
       const g = gMap.get(r.guildId!);
+      const st = statsByGuild.get(r.guildId!) ?? new Map<string, { quantity: number; points: number }>();
       return {
         rank: idx + 1,
         guildId: r.guildId,
@@ -623,23 +996,144 @@ export async function registerCompetitionRoutes(app: FastifyInstance) {
         score: Number(r.score ?? 0),
         isMyGuild: r.guildId === myGuildId,
         nameStyle: { mode: g?.nameStyleMode ?? 'default', colors: g?.nameStyleColors ?? [], angle: g?.nameStyleAngle ?? undefined },
+        targets: rawTargets.map((tg) => {
+          const s = st.get(tg.fishId);
+          return {
+            score: Number(s?.points ?? 0),
+            fishId: tg.fishId,
+            rarity: tg.rarity,
+            pointsPerFish: tg.pointsPerFish,
+            caughtQuantity: Number(s?.quantity ?? 0),
+            name: fishNameMap.get(tg.fishId) ?? '',
+          };
+        }),
       };
     });
     const myGuild = allItems.find((item) => item.isMyGuild) ?? null;
     const paged = paginateSlice(allItems, q.cursor, limit);
-    return { items: paged.items, myGuild, nextCursor: paged.nextCursor, serverTime: new Date().toISOString() };
+    return { status: tRow?.status ?? null, tournamentId, groupId, items: paged.items, topFive: allItems.slice(0, 5), myGuild, nextCursor: paged.nextCursor, serverTime: new Date().toISOString() };
   });
 
   app.get('/api/guild-tournaments/:tournamentId/contributions', async (req, reply) => {
     const player = await requireAuth(req, reply);
+    const tournamentId = String((req.params as any).tournamentId);
+    const q = (req.query ?? {}) as any;
+    const requestedGroup = typeof q.group === 'string' ? q.group : null;
+    const limit = Math.min(100, Math.max(1, Number(q.limit ?? 35)));
     const myMembership = (await db.select().from(schema.guildMembers).where(eq(schema.guildMembers.playerId, player.id)))[0];
-    const g = myMembership ? (await db.select().from(schema.guilds).where(eq(schema.guilds.id, myMembership.guildId)))[0] : null;
-    return { items: [], guildTag: g?.tag ?? null, nextCursor: null, serverTime: new Date().toISOString() };
+    if (!myMembership) return { items: [], guildTag: null, nextCursor: null, serverTime: new Date().toISOString() };
+    const [g, tournament, members, stats, memberPlayers, allFish] = await Promise.all([
+      db.select().from(schema.guilds).where(eq(schema.guilds.id, myMembership.guildId)),
+      db.select().from(schema.tournaments).where(eq(schema.tournaments.id, tournamentId)),
+      db.select().from(schema.guildMembers).where(eq(schema.guildMembers.guildId, myMembership.guildId)),
+      db.select({
+        playerId: schema.tournamentCatchEvents.playerId,
+        groupId: schema.tournamentCatchEvents.groupId,
+        fishId: schema.tournamentCatchEvents.fishId,
+        quantity: sql<number>`sum(${schema.tournamentCatchEvents.quantity})::int`,
+        points: sql<number>`sum(${schema.tournamentCatchEvents.points})::int`,
+      }).from(schema.tournamentCatchEvents).where(and(
+        eq(schema.tournamentCatchEvents.tournamentId, tournamentId),
+        eq(schema.tournamentCatchEvents.guildId, myMembership.guildId),
+      )).groupBy(schema.tournamentCatchEvents.playerId, schema.tournamentCatchEvents.groupId, schema.tournamentCatchEvents.fishId),
+      db.select().from(schema.players),
+      db.select().from(schema.fish),
+    ]);
+    const tRow = tournament[0];
+    const configs = tRow ? resolveGroupConfigs(tRow as any) : {};
+    const activeCfg = requestedGroup && configs[requestedGroup] ? configs[requestedGroup] : Object.values(configs)[0];
+    const rawTargets = activeCfg?.targets ?? ((tRow?.targets as Array<{ fishId: string; rarity: string; pointsPerFish: number }>) ?? []);
+    const fishNameMap = new Map(allFish.map((f) => [f.id, f.name]));
+    const playerMap = new Map(memberPlayers.map((p) => [p.id, p]));
+    const statsByMember = new Map<string, Map<string, { quantity: number; points: number }>>();
+    const totalsByMember = new Map<string, number>();
+    for (const s of stats) {
+      if (requestedGroup && s.groupId && s.groupId !== requestedGroup) continue;
+      const inner = statsByMember.get(s.playerId) ?? new Map<string, { quantity: number; points: number }>();
+      const prev = inner.get(s.fishId);
+      inner.set(s.fishId, {
+        quantity: (prev?.quantity ?? 0) + Number(s.quantity),
+        points: (prev?.points ?? 0) + Number(s.points),
+      });
+      statsByMember.set(s.playerId, inner);
+      totalsByMember.set(s.playerId, (totalsByMember.get(s.playerId) ?? 0) + Number(s.points));
+    }
+    const scored = members
+      .map((m) => ({ member: m, contributionScore: totalsByMember.get(m.playerId) ?? 0 }))
+      .filter((row) => row.contributionScore > 0)
+      .sort((a, b) => b.contributionScore - a.contributionScore);
+    const allItems = scored.map((row, idx) => {
+      const p = playerMap.get(row.member.playerId);
+      const st = statsByMember.get(row.member.playerId) ?? new Map<string, { quantity: number; points: number }>();
+      return {
+        rank: idx + 1,
+        publicId: p?.publicId ?? 0,
+        nickname: p?.nickname ?? '未知玩家',
+        level: p?.level ?? 0,
+        avatar: { id: p?.avatarId ?? 'moonfall-scout', name: p?.avatarId ?? 'moonfall-scout', imagePath: `/api/avatars/${p?.avatarId ?? 'moonfall-scout'}/image`, isActive: true },
+        equippedTitle: null,
+        reincarnationRound: 0,
+        isMe: row.member.playerId === player.id,
+        contributionScore: row.contributionScore,
+        targets: rawTargets.map((tg) => {
+          const s = st.get(tg.fishId);
+          return {
+            score: Number(s?.points ?? 0),
+            fishId: tg.fishId,
+            rarity: tg.rarity,
+            pointsPerFish: tg.pointsPerFish,
+            caughtQuantity: Number(s?.quantity ?? 0),
+            name: fishNameMap.get(tg.fishId) ?? '',
+          };
+        }),
+      };
+    });
+    const page = paginateSlice(allItems, q.cursor, limit);
+    return { items: page.items, guildTag: g[0]?.tag ?? null, nextCursor: page.nextCursor, serverTime: new Date().toISOString() };
   });
 
   app.get('/api/events/arcane-sacrifice/current-leaderboard', async (req, reply) => {
-    await requireAuth(req, reply);
-    return { items: [], nextCursor: null, serverTime: new Date().toISOString() };
+    const player = await requireAuth(req, reply);
+    const q = (req.query ?? {}) as any;
+    const resourceType = String(q.resource ?? q.resourceType ?? 'gold');
+    const limit = Math.min(50, Math.max(1, Number(q.limit ?? 20)));
+    const today = chinaDate();
+    const todayRounds = await db.select().from(schema.arcaneSacrificeRounds)
+      .where(and(
+        eq(schema.arcaneSacrificeRounds.dayDate, today),
+        eq(schema.arcaneSacrificeRounds.resourceType, resourceType),
+      ))
+      .orderBy(desc(schema.arcaneSacrificeRounds.roundNumber));
+    const round = todayRounds.find((r) => r.status === 'open') ?? todayRounds[0];
+    if (!round) {
+      return { resourceType, items: [], currentPlayer: null, nextCursor: null, serverTime: new Date().toISOString() };
+    }
+    const [contribs, players] = await Promise.all([
+      db.select().from(schema.arcaneSacrificeContributions).where(eq(schema.arcaneSacrificeContributions.roundId, round.id)),
+      db.select().from(schema.players),
+    ]);
+    const pMap = new Map(players.map((p) => [p.id, p]));
+    const { sorted } = aggregateArcaneContribs(contribs);
+    const paged = paginateSlice(sorted, q.cursor, limit);
+    const items = paged.items.map(([pid, stats], i) => {
+      const p = pMap.get(pid);
+      return {
+        rank: paged.offset + i + 1,
+        contribution: stats.amount,
+        reachedContributionAt: stats.lastAt.toISOString(),
+        identity: formatSacrificeIdentity(p),
+        isCurrentPlayer: pid === player.id,
+      };
+    });
+    const myIdx = sorted.findIndex(([pid]) => pid === player.id);
+    const currentPlayer = myIdx >= 0 ? {
+      rank: myIdx + 1,
+      contribution: sorted[myIdx]![1].amount,
+      reachedContributionAt: sorted[myIdx]![1].lastAt.toISOString(),
+      identity: formatSacrificeIdentity(pMap.get(player.id)),
+      isCurrentPlayer: true,
+    } : null;
+    return { resourceType, items, currentPlayer, nextCursor: paged.nextCursor, serverTime: new Date().toISOString() };
   });
 
   app.get('/api/events/arcane-sacrifice/rewards/:rewardId/participants', async (req, reply) => {
@@ -647,37 +1141,37 @@ export async function registerCompetitionRoutes(app: FastifyInstance) {
     const roundId = String((req.params as any).rewardId);
     const round = (await db.select().from(schema.arcaneSacrificeRounds).where(eq(schema.arcaneSacrificeRounds.id, roundId)))[0];
     if (!round) return { items: [], nextCursor: null, serverTime: new Date().toISOString() };
-    const [contribs, players] = await Promise.all([
+    const [contribs, players, existingSettlement] = await Promise.all([
       db.select().from(schema.arcaneSacrificeContributions).where(eq(schema.arcaneSacrificeContributions.roundId, roundId)),
       db.select().from(schema.players),
+      loadArcaneRoundSettlement(roundId),
     ]);
+    let settlement = existingSettlement;
+    if (!settlement && round.status === 'completed' && contribs.length > 0) {
+      settlement = await settleArcaneRound(roundId);
+    }
+    const randomSet = new Set(settlement?.randomWinnerIds ?? []);
+    const partSet = new Set(settlement?.participationWinnerIds ?? []);
     const pMap = new Map(players.map((p) => [p.id, p]));
-    const totals = new Map<string, number>();
-    for (const c of contribs) totals.set(c.playerId, (totals.get(c.playerId) ?? 0) + Number(c.amount ?? 0));
-    const sorted = [...totals.entries()].sort((a, b) => b[1] - a[1]);
+    const { sorted } = aggregateArcaneContribs(contribs);
     const q = (req.query ?? {}) as any;
     const limit = Math.min(100, Math.max(1, Number(q.limit ?? 20)));
     const paged = paginateSlice(sorted, q.cursor, limit);
     return {
-      items: paged.items.map(([pid, amount], idx) => {
+      items: paged.items.map(([pid, stats], idx) => {
         const rankIdx = paged.offset + idx;
         const p = pMap.get(pid);
+        const isLeader = settlement ? settlement.leaderWinnerId === pid : rankIdx === 0;
+        const trophy = isLeader ? ARCANE_CHASER : randomSet.has(pid) ? ARCANE_CHASED : null;
+        const participationMedal = partSet.has(pid) ? ARCANE_RESEARCHER : null;
         return {
           rank: rankIdx + 1,
           isCurrentPlayer: pid === player.id,
-          identity: {
-            publicId: p?.publicId ?? 0,
-            nickname: p?.nickname ?? '匿名钓手',
-            guildTag: null,
-            level: p?.level ?? 1,
-            avatar: { id: p?.avatarId ?? 'default', name: p?.avatarId ?? 'default', imagePath: `/api/avatars/${p?.avatarId ?? 'default'}/image`, isActive: true },
-            equippedTitle: null,
-            nameStyle: { mode: p?.nameStyleMode ?? 'default', colors: p?.nameStyleColors ?? [], angle: p?.nameStyleAngle ?? undefined },
-          },
-          contribution: amount,
-          shareBasisPoints: Math.min(10000, Math.round((amount / Math.max(1, Number(round.target))) * 10000)),
-          trophy: rankIdx === 0 ? { type: 'arcane_chaser', name: '奥术追逐者', allStatBonus: 5 } : null,
-          participationMedal: null,
+          identity: formatSacrificeIdentity(p),
+          contribution: stats.amount,
+          shareBasisPoints: Math.min(10000, Math.round((stats.amount / Math.max(1, Number(round.target))) * 10000)),
+          trophy,
+          participationMedal,
         };
       }),
       nextCursor: paged.nextCursor,
@@ -711,12 +1205,12 @@ export async function registerCompetitionRoutes(app: FastifyInstance) {
       rarity: z.string().optional(),
       idempotencyKey: z.string().trim().min(1).max(128).optional(),
       expectedContribution: z.number().int().min(0).optional(),
-      playerLimitPercentage: z.number().optional(),
+      playerLimitPercentage: z.number().min(0).max(100).optional(),
     }).parse(rawBody);
 
     const effectiveInput = parsedEnvelope.input ?? zSacrificeInput.parse(rawBody);
     const resourceType = effectiveInput.resourceType;
-    const inputQuantity = effectiveInput.quantity ?? effectiveInput.amount ?? 1;
+    let inputQuantity = effectiveInput.quantity ?? effectiveInput.amount ?? 1;
     const fishRarity = effectiveInput.rarity ?? effectiveInput.fishRarity ?? 'common';
     const headerIdemp = typeof req.headers['idempotency-key'] === 'string' ? req.headers['idempotency-key'].trim() : '';
     const idempotencyKey = (parsedEnvelope.idempotencyKey || headerIdemp || '').slice(0, 128) || null;
@@ -759,6 +1253,35 @@ export async function registerCompetitionRoutes(app: FastifyInstance) {
         throw new AppError('WRONG_RESOURCE', `本轮需要献祭 ${roundRow.resource_type}。`);
       }
 
+      if (parsedEnvelope.playerLimitPercentage !== undefined) {
+        const existingRows = await tx.select({ amount: schema.arcaneSacrificeContributions.amount })
+          .from(schema.arcaneSacrificeContributions)
+          .where(and(
+            eq(schema.arcaneSacrificeContributions.roundId, roundRow.id),
+            eq(schema.arcaneSacrificeContributions.playerId, authPlayer.id),
+          ));
+        let currentPlayerContribution = 0;
+        for (const row of existingRows) currentPlayerContribution += Number(row.amount ?? 0);
+        if (parsedEnvelope.expectedContribution !== undefined && currentPlayerContribution !== parsedEnvelope.expectedContribution) {
+          throw new AppError('SACRIFICE_STATE_CHANGED', '献祭状态已更新，请刷新后重试。', 409);
+        }
+
+        const allowedContribution = contributionCapacity({
+          roundTarget: Number(roundRow.target),
+          roundProgress: Number(roundRow.progress),
+          currentPlayerContribution,
+          playerLimitPercentage: parsedEnvelope.playerLimitPercentage,
+        });
+        const pointsPerInput = resourceType === 'fish'
+          ? ARCANE_SACRIFICE_FISH_POINTS[fishRarity as keyof typeof ARCANE_SACRIFICE_FISH_POINTS] ?? 1
+          : 1;
+        const maxInputQuantity = Math.floor(allowedContribution / pointsPerInput);
+        if (maxInputQuantity <= 0) {
+          throw new AppError('SACRIFICE_LIMIT_REACHED', '已达到本轮自动献祭上限。', 409);
+        }
+        inputQuantity = Math.min(inputQuantity, maxInputQuantity);
+      }
+
       let contributionValue = inputQuantity;
       if (resourceType === 'fish') {
         const fishDefs = await tx.select().from(schema.fish).where(eq(schema.fish.rarity, fishRarity));
@@ -766,7 +1289,7 @@ export async function registerCompetitionRoutes(app: FastifyInstance) {
         const fishIdSet = new Set(fishDefs.map((f: any) => f.id));
         const invRows = await tx.select().from(schema.playerInventoryFish).where(eq(schema.playerInventoryFish.playerId, authPlayer.id));
         const matching = invRows
-          .filter((i: any) => fishIdSet.has(i.fishId) && Number(i.quantity) > 0)
+          .filter((i: any) => fishIdSet.has(i.fishId) && Number(i.quantity) > 0 && (parsedEnvelope.playerLimitPercentage === undefined || !i.isLocked))
           .sort((a: any, b: any) => Number(Boolean(a.isLocked)) - Number(Boolean(b.isLocked)) || Number(b.quantity) - Number(a.quantity));
         const totalFish = matching.reduce((sum: number, i: any) => sum + Number(i.quantity), 0);
         if (totalFish < inputQuantity) throw new AppError('INSUFFICIENT_FISH', '鱼获数量不足。');
@@ -829,8 +1352,13 @@ export async function registerCompetitionRoutes(app: FastifyInstance) {
         }
       }
 
-      return { resourceType, inputQuantity, contributionValue, roundCompleted };
+      return { roundId: roundRow.id, resourceType, inputQuantity, contributionValue, roundCompleted };
     });
+
+    if (txOutcome.roundCompleted) {
+      invalidateArcaneSurgeWeatherCache();
+      await settleArcaneRound(txOutcome.roundId);
+    }
 
     const overview = await buildSacrificeOverview(authPlayer.id);
     return {
@@ -852,34 +1380,38 @@ export async function registerCompetitionRoutes(app: FastifyInstance) {
 
   app.get('/api/events/arcane-sacrifice/leaderboard', async (req, reply) => {
     const player = await requireAuth(req, reply);
-    const q = req.query as any;
-    const resourceType = String(q.resourceType ?? 'gold');
-    const limit = Math.min(50, Number(q.limit ?? 20));
-    const today = chinaDate();
-    const round = (await db.select().from(schema.arcaneSacrificeRounds).where(and(
-      eq(schema.arcaneSacrificeRounds.dayDate, today), eq(schema.arcaneSacrificeRounds.resourceType, resourceType),
-    )).orderBy(asc(schema.arcaneSacrificeRounds.roundNumber)).limit(1))[0];
-    if (!round) return { resourceType, items: [], currentPlayer: null, nextCursor: null, serverTime: new Date().toISOString() };
-    const contribs = await db.select().from(schema.arcaneSacrificeContributions).where(eq(schema.arcaneSacrificeContributions.roundId, round.id));
-    const totals = new Map<string, number>();
-    for (const c of contribs) totals.set(c.playerId, (totals.get(c.playerId) ?? 0) + c.amount);
-    const players = await db.select().from(schema.players);
+    const q = (req.query ?? {}) as any;
+    const resourceType = String(q.resource ?? q.resourceType ?? 'gold');
+    const limit = Math.min(50, Math.max(1, Number(q.limit ?? 20)));
+    const [contribs, players] = await Promise.all([
+      db.select().from(schema.arcaneSacrificeContributions).where(eq(schema.arcaneSacrificeContributions.resourceType, resourceType)),
+      db.select().from(schema.players),
+    ]);
+    if (contribs.length === 0) {
+      return { resourceType, items: [], currentPlayer: null, nextCursor: null, serverTime: new Date().toISOString() };
+    }
     const pMap = new Map(players.map((p) => [p.id, p]));
-    const sorted = [...totals.entries()].sort((a, b) => b[1] - a[1]);
+    const { sorted } = aggregateArcaneContribs(contribs);
     const paged = paginateSlice(sorted, q.cursor, limit);
+    const items = paged.items.map(([pid, stats], i) => ({
+      rank: paged.offset + i + 1,
+      contribution: stats.amount,
+      reachedContributionAt: stats.lastAt.toISOString(),
+      identity: formatSacrificeIdentity(pMap.get(pid)),
+      isCurrentPlayer: pid === player.id,
+    }));
+    const myIdx = sorted.findIndex(([pid]) => pid === player.id);
+    const currentPlayer = myIdx >= 0 ? {
+      rank: myIdx + 1,
+      contribution: sorted[myIdx]![1].amount,
+      reachedContributionAt: sorted[myIdx]![1].lastAt.toISOString(),
+      identity: formatSacrificeIdentity(pMap.get(player.id)),
+      isCurrentPlayer: true,
+    } : null;
     return {
       resourceType,
-      items: paged.items.map(([pid, amount], i) => {
-        const p = pMap.get(pid);
-        return {
-          rank: paged.offset + i + 1,
-          contribution: amount,
-          reachedContributionAt: null,
-          identity: p ? { publicId: p.publicId, nickname: p.nickname, guildTag: null, level: p.level, avatar: { id: 'moonfall-scout', name: '溪谷巡游者', imagePath: '/fish/b_001_common_01.webp', isActive: true }, equippedTitle: null, nameStyle: { mode: 'default' } } : null,
-          isCurrentPlayer: pid === player.id,
-        };
-      }),
-      currentPlayer: totals.has(player.id) ? { rank: sorted.findIndex(([pid]) => pid === player.id) + 1, contribution: totals.get(player.id) } : null,
+      items,
+      currentPlayer,
       nextCursor: paged.nextCursor,
       serverTime: new Date().toISOString(),
     };
@@ -897,54 +1429,73 @@ export async function registerCompetitionRoutes(app: FastifyInstance) {
     ]);
     const { items: rounds, nextCursor } = finalizePage(rawRounds, offset, limit);
     const pMap = new Map(players.map((p) => [p.id, p]));
-    const contribsByRound = new Map<string, Map<string, number>>();
+    const contribsByRound = new Map<string, typeof contribRows>();
     for (const c of contribRows) {
-      const m = contribsByRound.get(c.roundId) ?? new Map<string, number>();
-      m.set(c.playerId, (m.get(c.playerId) ?? 0) + Number(c.amount ?? 0));
-      contribsByRound.set(c.roundId, m);
+      const list = contribsByRound.get(c.roundId) ?? [];
+      list.push(c);
+      contribsByRound.set(c.roundId, list);
     }
-    return {
-      items: rounds.map((r) => {
-        const roundContribs = contribsByRound.get(r.id) ?? new Map<string, number>();
-        const sorted = [...roundContribs.entries()].sort((a, b) => b[1] - a[1]);
-        const winners: any[] = [];
-        if (sorted[0]) {
-          const [leaderId, amount] = sorted[0];
-          const lp = pMap.get(leaderId);
-          if (lp) {
-            winners.push({
-              rank: 1,
-              isCurrentPlayer: leaderId === player.id,
-              trophy: { type: 'arcane_chaser', name: '奥术追逐者', allStatBonus: 5 },
-              participationMedal: null,
-              identity: {
-                publicId: lp.publicId,
-                nickname: lp.nickname,
-                guildTag: null,
-                level: lp.level,
-                avatar: { id: lp.avatarId, name: lp.avatarId, imagePath: `/api/avatars/${lp.avatarId}/image`, isActive: true },
-                equippedTitle: null,
-                nameStyle: { mode: lp.nameStyleMode, colors: lp.nameStyleColors ?? [], angle: lp.nameStyleAngle ?? undefined },
-              },
-              contribution: amount,
-              shareBasisPoints: Math.min(10000, Math.round((amount / Math.max(1, Number(r.target))) * 10000)),
-            });
-          }
+
+    const items = [];
+    for (const r of rounds) {
+      const roundContribs = contribsByRound.get(r.id) ?? [];
+      const { sorted, totals } = aggregateArcaneContribs(roundContribs);
+      let settlement = await loadArcaneRoundSettlement(r.id);
+      if (!settlement && sorted.length > 0) {
+        settlement = await settleArcaneRound(r.id);
+      }
+      const rankMap = new Map(sorted.map(([pid], idx) => [pid, idx + 1]));
+      const partSet = new Set(settlement?.participationWinnerIds ?? []);
+      const winners: any[] = [];
+      const leaderId = settlement?.leaderWinnerId ?? sorted[0]?.[0] ?? null;
+      if (leaderId && totals.has(leaderId)) {
+        const lp = pMap.get(leaderId);
+        const amount = totals.get(leaderId)!;
+        if (lp) {
+          winners.push({
+            rank: rankMap.get(leaderId) ?? 1,
+            isCurrentPlayer: leaderId === player.id,
+            trophy: ARCANE_CHASER,
+            participationMedal: partSet.has(leaderId) ? ARCANE_RESEARCHER : null,
+            identity: formatSacrificeIdentity(lp),
+            contribution: amount,
+            shareBasisPoints: Math.min(10000, Math.round((amount / Math.max(1, Number(r.target))) * 10000)),
+          });
         }
-        return {
-          roundId: r.id,
-          id: r.id,
-          activityDate: r.dayDate,
-          dayDate: r.dayDate,
-          roundNumber: r.roundNumber,
-          resourceType: r.resourceType,
-          target: Number(r.target),
-          participantCount: sorted.length,
-          completedAt: (r.completedAt ?? r.opensAt).toISOString(),
-          winners,
-          randomWinnerCount: 0,
-        };
-      }),
+      }
+      for (const rid of settlement?.randomWinnerIds ?? []) {
+        const rp = pMap.get(rid);
+        const amount = totals.get(rid) ?? 0;
+        if (rp) {
+          winners.push({
+            rank: rankMap.get(rid) ?? 1,
+            isCurrentPlayer: rid === player.id,
+            trophy: ARCANE_CHASED,
+            participationMedal: partSet.has(rid) ? ARCANE_RESEARCHER : null,
+            identity: formatSacrificeIdentity(rp),
+            contribution: amount,
+            shareBasisPoints: Math.min(10000, Math.round((amount / Math.max(1, Number(r.target))) * 10000)),
+          });
+        }
+      }
+      items.push({
+        roundId: r.id,
+        id: r.id,
+        activityDate: r.dayDate,
+        dayDate: r.dayDate,
+        roundNumber: r.roundNumber,
+        resourceType: r.resourceType,
+        target: Number(r.target),
+        participantCount: sorted.length,
+        completedAt: (r.completedAt ?? r.opensAt).toISOString(),
+        settledAt: settlement?.settledAt ?? (r.completedAt ?? r.opensAt).toISOString(),
+        winners,
+        randomWinnerCount: settlement?.randomWinnerIds.length ?? 0,
+      });
+    }
+
+    return {
+      items,
       nextCursor,
       serverTime: new Date().toISOString(),
     };
@@ -984,7 +1535,7 @@ export async function registerCompetitionRoutes(app: FastifyInstance) {
         return {
           id: n.id, kind: n.kind,
           startsAt: n.startsAt.toISOString(), endsAt: n.endsAt.toISOString(),
-          identity: p ? { publicId: p.publicId, nickname: p.nickname, guildTag: null, level: p.level, avatar: { id: 'moonfall-scout', name: '溪谷巡游者', imagePath: '/fish/b_001_common_01.webp', isActive: true }, equippedTitle: null, nameStyle: { mode: 'default' } } : null,
+          identity: p ? { publicId: p.publicId, nickname: p.nickname, guildTag: null, level: p.level, avatar: { id: p.avatarId || 'moonfall-scout', name: p.avatarId || 'moonfall-scout', imagePath: `/api/avatars/${p.avatarId || 'moonfall-scout'}/image`, isActive: true }, equippedTitle: null, nameStyle: { mode: p.nameStyleMode ?? 'default', colors: p.nameStyleColors ?? [], angle: p.nameStyleAngle ?? undefined } } : null,
           fish: f ? { id: f.id, name: f.name, biomeId: f.biomeId, biomeName: biomeMap.get(f.biomeId)?.name ?? f.biomeId, rarity: f.rarity } : null,
           item: n.kind === 'arcane_surge_gift_box'
             ? { id: 'relic_fragment_gift_box', name: '遗物碎片礼盒', imagePath: '/items/relic-fragment-gift-box.webp' }
@@ -1104,6 +1655,20 @@ export async function registerCompetitionRoutes(app: FastifyInstance) {
         if (cdk.expiresAt && cdk.expiresAt <= now) {
           invalidCount += 1;
           redemptions.push({ code, status: 'expired', success: false, message: '兑换码已过期。', rewards: zeroRewards() });
+          continue;
+        }
+        const rawAllowed = Array.isArray((cdk.payload as any)?.allowedPlayerPublicIds)
+          ? ((cdk.payload as any).allowedPlayerPublicIds as unknown[]).map(Number).filter((n) => Number.isFinite(n) && n > 0)
+          : [];
+        if (rawAllowed.length > 0 && !rawAllowed.includes(Number(authPlayer.publicId))) {
+          invalidCount += 1;
+          redemptions.push({
+            code,
+            status: 'not_eligible',
+            success: false,
+            message: '该礼包码仅限指定玩家兑换。',
+            rewards: zeroRewards(),
+          });
           continue;
         }
 
@@ -1233,12 +1798,6 @@ export async function registerCompetitionRoutes(app: FastifyInstance) {
   });
 }
 
-function groupForLevel(level: number): string {
-  if (level < 50) return 'rookie';
-  if (level < 500) return 'wave';
-  return 'tide';
-}
-
 async function tournamentPublic(
   t: typeof schema.tournaments.$inferSelect,
   myRegs: any[],
@@ -1246,44 +1805,70 @@ async function tournamentPublic(
   fishMap: Map<string, any>,
   eligible = true,
   playerLevel = 1,
+  reincarnationRound = 0,
 ) {
-  const rawTargets = (t.targets as Array<{ fishId: string; rarity: string; pointsPerFish: number }>) ?? [];
+  const configs = resolveGroupConfigs(t as any);
   const allRegs = await db.select().from(schema.tournamentRegistrations).where(eq(schema.tournamentRegistrations.tournamentId, t.id));
   const myReg = myRegs.find((r) => r.tournamentId === t.id);
-  const targets = rawTargets.map((tg) => ({
-    score: 0,
-    fishId: tg.fishId,
-    rarity: tg.rarity,
-    pointsPerFish: tg.pointsPerFish,
-    caughtQuantity: 0,
-    name: fishMap.get(tg.fishId)?.name ?? '',
-  }));
-  const groupDefs = [
+  const myStats = myReg ? await db.select({
+    fishId: schema.tournamentCatchEvents.fishId,
+    quantity: sql<number>`sum(${schema.tournamentCatchEvents.quantity})::int`,
+    points: sql<number>`sum(${schema.tournamentCatchEvents.points})::int`,
+  }).from(schema.tournamentCatchEvents).where(and(
+    eq(schema.tournamentCatchEvents.tournamentId, t.id),
+    eq(schema.tournamentCatchEvents.playerId, myReg.playerId),
+  )).groupBy(schema.tournamentCatchEvents.fishId) : [] as Array<{ fishId: string; quantity: number; points: number }>;
+  const statsByFish = new Map(myStats.map((s) => [s.fishId, s]));
+  const mapTargets = (raw: Array<{ fishId: string; rarity: string; pointsPerFish: number }>, includeStats: boolean) =>
+    raw.map((tg) => {
+      const s = includeStats ? statsByFish.get(tg.fishId) : undefined;
+      return {
+        score: Number(s?.points ?? 0),
+        fishId: tg.fishId,
+        rarity: tg.rarity,
+        pointsPerFish: tg.pointsPerFish,
+        caughtQuantity: Number(s?.quantity ?? 0),
+        name: fishMap.get(tg.fishId)?.name ?? '',
+      };
+    });
+
+  const dynamicGroupDefs = PERSONAL_GROUP_IDS
+    .filter((id) => Boolean(configs[id]))
+    .map((id) => ({ id, name: configs[id]?.name ?? PERSONAL_GROUP_NAMES[id] ?? id }));
+  const groupDefs = dynamicGroupDefs.length > 0 ? dynamicGroupDefs : [
     { id: 'rookie', name: '新星组' },
     { id: 'wave', name: '逐浪组' },
     { id: 'tide', name: '听潮组' },
   ];
-  const groups = groupDefs.map((gd) => ({
-    id: gd.id,
-    name: gd.name,
-    biomeId: t.biomeId,
-    registeredCount: allRegs.filter((r) => r.groupId === gd.id).length,
-    targets,
-  }));
+  const defaultGroupId = myReg?.groupId ?? (reincarnationRound === 0 && playerLevel < 2000 ? 'rookie' : 'wave');
+  const groups = groupDefs.map((gd) => {
+    const cfg = configs[gd.id];
+    const gTargets = cfg?.targets ?? ((t.targets as Array<{ fishId: string; rarity: string; pointsPerFish: number }>) ?? []);
+    return {
+      id: gd.id,
+      name: gd.name,
+      biomeId: cfg?.biomeId ?? t.biomeId,
+      registeredCount: allRegs.filter((r) => r.groupId === gd.id).length,
+      targets: mapTargets(gTargets, !myReg || myReg.groupId === gd.id),
+    };
+  });
+  const defaultBiomeId = configs[defaultGroupId]?.biomeId ?? t.biomeId;
+  const targets = groups.find((g) => g.id === defaultGroupId)?.targets ?? mapTargets((t.targets as any[]) ?? [], true);
   const canOpen = t.status === 'scheduled' || t.status === 'active';
   return {
     id: t.id,
     type: t.type,
     sequence: t.sequence,
     status: t.status,
-    biomeId: t.biomeId,
-    biomeName: biomeMap.get(t.biomeId)?.name ?? '',
+    biomeId: defaultBiomeId,
+    biomeName: biomeMap.get(defaultBiomeId)?.name ?? '',
     startAt: t.startAt.toISOString(),
     endAt: t.endAt.toISOString(),
     registeredCount: allRegs.length,
     registeredGuildCount: allRegs.length,
     myGroupId: myReg?.groupId ?? null,
-    defaultGroupId: myReg?.groupId ?? groupForLevel(playerLevel),
+    defaultGroupId,
+    score: Number(myReg?.score ?? 0),
     isRegistered: !!myReg,
     registered: !!myReg,
     entryStatus: myReg ? 'registered' : null,
@@ -1299,66 +1884,277 @@ async function guildTournamentPublic(
   biomeMap: Map<string, any>,
   fishMap: Map<string, any>,
 ) {
-  const rawTargets = (t.targets as Array<{ fishId: string; rarity: string; pointsPerFish: number }>) ?? [];
+  const configs = resolveGroupConfigs(t as any);
   const allRegs = await db.select().from(schema.tournamentRegistrations).where(eq(schema.tournamentRegistrations.tournamentId, t.id));
-  const myGuildReg = myGuild ? allRegs.find((r) => r.guildId === myGuild.guildId) : undefined;
-  const targets = rawTargets.map((tg) => ({
-    score: 0,
-    fishId: tg.fishId,
-    rarity: tg.rarity,
-    pointsPerFish: tg.pointsPerFish,
-    caughtQuantity: 0,
-    name: fishMap.get(tg.fishId)?.name ?? '',
-  }));
+  const myGuildRegs = myGuild ? allRegs.filter((r) => r.guildId === myGuild.guildId) : [];
+  const myCatchRows = myGuild ? await db.select({
+    groupId: schema.tournamentCatchEvents.groupId,
+    fishId: schema.tournamentCatchEvents.fishId,
+    quantity: sql<number>`sum(${schema.tournamentCatchEvents.quantity})::int`,
+    points: sql<number>`sum(${schema.tournamentCatchEvents.points})::int`,
+  }).from(schema.tournamentCatchEvents).where(and(
+    eq(schema.tournamentCatchEvents.tournamentId, t.id),
+    eq(schema.tournamentCatchEvents.guildId, myGuild.guildId),
+    eq(schema.tournamentCatchEvents.playerId, myGuild.playerId),
+  )).groupBy(schema.tournamentCatchEvents.groupId, schema.tournamentCatchEvents.fishId) : [];
+
+  const sortedCfgs = Object.values(configs).sort((a, b) =>
+    Number(a.biomeSlot ?? 1) - Number(b.biomeSlot ?? 1) || Number(a.groupSlot ?? 1) - Number(b.groupSlot ?? 1),
+  );
+
+  const groups = sortedCfgs.map((cfg) => {
+    const reg = myGuildRegs.find((r) => (r.groupId ?? 'map-1-a') === cfg.id);
+    const statsHere = myCatchRows.filter((s) => !s.groupId || s.groupId === cfg.id);
+    const byFish = new Map(statsHere.map((s) => [s.fishId, s]));
+    const memberContribution = statsHere.reduce((sum, s) => sum + Number(s.points ?? 0), 0);
+    return {
+      id: cfg.id,
+      groupSlot: cfg.groupSlot ?? 1,
+      biomeSlot: cfg.biomeSlot ?? 1,
+      biomeId: cfg.biomeId,
+      guildScore: Number(reg?.score ?? 0),
+      registeredGuildCount: new Set(allRegs.filter((r) => (r.groupId ?? 'map-1-a') === cfg.id).map((r) => r.guildId).filter(Boolean)).size,
+      memberContribution,
+      targets: cfg.targets.map((tg) => {
+        const s = byFish.get(tg.fishId);
+        return {
+          score: Number(s?.points ?? 0),
+          fishId: tg.fishId,
+          rarity: tg.rarity,
+          pointsPerFish: tg.pointsPerFish,
+          caughtQuantity: Number(s?.quantity ?? 0),
+          name: fishMap.get(tg.fishId)?.name ?? '',
+        };
+      }),
+    };
+  });
+
+  const primaryReg = myGuildRegs.find((r) => r.groupId?.endsWith('-a')) ?? myGuildRegs[0];
+  const primaryGroup = groups.find((g) => g.id === (primaryReg?.groupId ?? 'map-1-a')) ?? groups[0];
+  const assignedBiomeId = primaryGroup?.biomeId ?? t.biomeId;
+  const distinctGuilds = new Set(allRegs.map((r) => r.guildId).filter(Boolean));
   const canOpen = t.status === 'scheduled' || t.status === 'active';
-  const guildScore = Number(myGuildReg?.score ?? 0);
-  const group = {
-    id: 'map-1-a',
-    groupSlot: 1,
-    biomeSlot: 1,
-    biomeId: t.biomeId,
-    guildScore,
-    memberContribution: 0,
-    targets,
-  };
+
   return {
     id: t.id,
     type: t.type,
     sequence: t.sequence,
     status: t.status,
-    biomeId: t.biomeId,
-    assignedBiomeId: t.biomeId,
-    biomeName: biomeMap.get(t.biomeId)?.name ?? '',
+    biomeId: primaryGroup?.biomeId ?? t.biomeId,
+    assignedBiomeId: myGuildRegs.length > 0 ? assignedBiomeId : null,
+    biomeName: biomeMap.get(assignedBiomeId)?.name ?? '',
     startAt: t.startAt.toISOString(),
     endAt: t.endAt.toISOString(),
-    registeredCount: allRegs.length,
-    registeredGuildCount: allRegs.filter((r) => !!r.guildId).length,
-    entryStatus: myGuildReg ? 'registered' : null,
-    canRegister: canOpen && !!myGuild && myGuild.role !== 'member' && !myGuildReg,
-    guildScore,
-    guildRank: myGuildReg?.rank ?? null,
-    memberContribution: 0,
-    targets,
-    groups: [group],
+    registeredCount: distinctGuilds.size,
+    registeredGuildCount: distinctGuilds.size,
+    entryStatus: myGuildRegs.length > 0 ? 'registered' : null,
+    canRegister: canOpen && !!myGuild && myGuild.role !== 'member' && myGuildRegs.length === 0,
+    guildScore: primaryGroup?.guildScore ?? 0,
+    guildRank: primaryReg?.rank ?? null,
+    memberContribution: primaryGroup?.memberContribution ?? 0,
+    targets: primaryGroup?.targets ?? [],
+    groups,
   };
+}
+
+const ARCANE_CHASER = { type: 'arcane_chaser', name: '奥术追逐者', allStatBonus: 5 };
+const ARCANE_CHASED = { type: 'arcane_chased', name: '被奥术追逐者', allStatBonus: 5 };
+const ARCANE_RESEARCHER = { type: 'arcane_researcher', name: '奥术研究员', allStatBonus: 2 };
+
+type ArcaneRoundSettlement = {
+  roundId: string;
+  settledAt: string;
+  leaderWinnerId: string | null;
+  randomWinnerIds: string[];
+  participationWinnerIds: string[];
+};
+
+type ArcaneTrophyCounts = {
+  arcane_chaser: number;
+  arcane_chased: number;
+  arcane_researcher: number;
+};
+
+function formatSacrificeIdentity(p: typeof schema.players.$inferSelect | undefined) {
+  return {
+    publicId: p?.publicId ?? 0,
+    nickname: p?.nickname ?? '匿名钓手',
+    guildTag: null,
+    level: p?.level ?? 1,
+    avatar: {
+      id: p?.avatarId ?? 'default',
+      name: p?.avatarId ?? 'default',
+      imagePath: `/api/avatars/${p?.avatarId ?? 'default'}/image`,
+      isActive: true,
+    },
+    equippedTitle: null,
+    nameStyle: {
+      mode: p?.nameStyleMode ?? 'default',
+      colors: p?.nameStyleColors ?? [],
+      angle: p?.nameStyleAngle ?? undefined,
+    },
+  };
+}
+
+function aggregateArcaneContribs(contribs: Array<typeof schema.arcaneSacrificeContributions.$inferSelect>) {
+  const totals = new Map<string, number>();
+  const agg = new Map<string, { amount: number; lastAt: Date }>();
+  for (const c of contribs) {
+    const prev = agg.get(c.playerId);
+    const amt = Number(c.amount ?? 0);
+    const ts = c.createdAt ?? new Date(0);
+    if (!prev) {
+      agg.set(c.playerId, { amount: amt, lastAt: ts });
+    } else {
+      prev.amount += amt;
+      if (ts > prev.lastAt) prev.lastAt = ts;
+    }
+    totals.set(c.playerId, (totals.get(c.playerId) ?? 0) + amt);
+  }
+  const sorted = [...agg.entries()].sort((a, b) => {
+    if (b[1].amount !== a[1].amount) return b[1].amount - a[1].amount;
+    if (a[1].lastAt.getTime() !== b[1].lastAt.getTime()) return a[1].lastAt.getTime() - b[1].lastAt.getTime();
+    return a[0].localeCompare(b[0]);
+  });
+  return { totals, sorted };
+}
+
+async function loadArcaneRoundSettlement(roundId: string): Promise<ArcaneRoundSettlement | null> {
+  const key = `arcane-sacrifice-settlement:${roundId}`;
+  const row = (await db.select().from(schema.globalSettings).where(eq(schema.globalSettings.key, key)))[0];
+  if (row?.value && typeof row.value === 'object') {
+    return row.value as ArcaneRoundSettlement;
+  }
+  return null;
+}
+
+async function getPlayerArcaneTrophyCounts(playerId: string): Promise<ArcaneTrophyCounts> {
+  const key = `arcane-trophies:${playerId}`;
+  const [settingRow, trophyRows] = await Promise.all([
+    db.select().from(schema.globalSettings).where(eq(schema.globalSettings.key, key)),
+    db.select().from(schema.playerTrophies).where(eq(schema.playerTrophies.playerId, playerId)),
+  ]);
+  if (settingRow[0]?.value && typeof settingRow[0].value === 'object') {
+    const v = settingRow[0].value as Record<string, unknown>;
+    return {
+      arcane_chaser: Math.max(0, Number(v.arcane_chaser ?? 0)),
+      arcane_chased: Math.max(0, Number(v.arcane_chased ?? 0)),
+      arcane_researcher: Math.max(0, Number(v.arcane_researcher ?? 0)),
+    };
+  }
+  const counts: ArcaneTrophyCounts = { arcane_chaser: 0, arcane_chased: 0, arcane_researcher: 0 };
+  for (const t of trophyRows) {
+    if (t.trophyId in counts) counts[t.trophyId as keyof ArcaneTrophyCounts] += 1;
+  }
+  return counts;
+}
+
+async function settleArcaneRound(roundId: string): Promise<ArcaneRoundSettlement> {
+  const existing = await loadArcaneRoundSettlement(roundId);
+  if (existing) return existing;
+
+  const [roundRows, contribs] = await Promise.all([
+    db.select().from(schema.arcaneSacrificeRounds).where(eq(schema.arcaneSacrificeRounds.id, roundId)),
+    db.select().from(schema.arcaneSacrificeContributions).where(eq(schema.arcaneSacrificeContributions.roundId, roundId)),
+  ]);
+  const round = roundRows[0];
+  const { sorted } = aggregateArcaneContribs(contribs);
+  const settledAt = (round?.completedAt ?? new Date()).toISOString();
+
+  if (!round || sorted.length === 0) {
+    const empty: ArcaneRoundSettlement = {
+      roundId,
+      settledAt,
+      leaderWinnerId: null,
+      randomWinnerIds: [],
+      participationWinnerIds: [],
+    };
+    await db.insert(schema.globalSettings).values({ key: `arcane-sacrifice-settlement:${roundId}`, value: empty })
+      .onConflictDoUpdate({ target: schema.globalSettings.key, set: { value: empty, updatedAt: new Date() } });
+    return empty;
+  }
+
+  const target = Math.max(1, Number(round.target));
+  const leaderWinnerId = sorted[0]![0];
+  const randomCandidates = sorted
+    .slice(1)
+    .filter(([, stats]) => Math.round((stats.amount / target) * 10000) >= 100)
+    .map(([pid]) => pid);
+
+  const randomCount = randomCandidates.length <= 3
+    ? randomCandidates.length
+    : Math.max(3, Math.ceil(randomCandidates.length / 15));
+  for (let i = randomCandidates.length - 1; i > 0; i -= 1) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [randomCandidates[i], randomCandidates[j]] = [randomCandidates[j]!, randomCandidates[i]!];
+  }
+  const randomWinnerIds = randomCandidates.slice(0, randomCount);
+
+  const participationWinnerIds = sorted
+    .filter(([pid, stats]) => pid === leaderWinnerId || Math.round((stats.amount / target) * 10000) >= 50)
+    .map(([pid]) => pid);
+
+  const settlement: ArcaneRoundSettlement = {
+    roundId,
+    settledAt,
+    leaderWinnerId,
+    randomWinnerIds,
+    participationWinnerIds,
+  };
+
+  await db.insert(schema.globalSettings).values({ key: `arcane-sacrifice-settlement:${roundId}`, value: settlement })
+    .onConflictDoUpdate({ target: schema.globalSettings.key, set: { value: settlement, updatedAt: new Date() } });
+
+  const randomSet = new Set(randomWinnerIds);
+  const partSet = new Set(participationWinnerIds);
+  const recipients = new Set<string>([leaderWinnerId, ...randomWinnerIds, ...participationWinnerIds]);
+
+  for (const pid of recipients) {
+    const counts = await getPlayerArcaneTrophyCounts(pid);
+    const trophyInserts: Array<{ playerId: string; trophyId: string }> = [];
+    if (pid === leaderWinnerId) {
+      counts.arcane_chaser += 1;
+      trophyInserts.push({ playerId: pid, trophyId: 'arcane_chaser' });
+    }
+    if (randomSet.has(pid)) {
+      counts.arcane_chased += 1;
+      trophyInserts.push({ playerId: pid, trophyId: 'arcane_chased' });
+    }
+    if (partSet.has(pid)) {
+      counts.arcane_researcher += 1;
+      trophyInserts.push({ playerId: pid, trophyId: 'arcane_researcher' });
+    }
+    await db.insert(schema.globalSettings).values({ key: `arcane-trophies:${pid}`, value: counts })
+      .onConflictDoUpdate({ target: schema.globalSettings.key, set: { value: counts, updatedAt: new Date() } });
+    if (trophyInserts.length > 0) {
+      await db.insert(schema.playerTrophies).values(trophyInserts).onConflictDoNothing();
+    }
+  }
+
+  return settlement;
 }
 
 async function buildSacrificeOverview(playerId: string) {
   const today = chinaDate();
-  const [rounds, contributions, inv, playerRow, trophies] = await Promise.all([
+  const [rounds, contributions, inv, playerRow, trophyCounts] = await Promise.all([
     db.select().from(schema.arcaneSacrificeRounds).where(eq(schema.arcaneSacrificeRounds.dayDate, today)).orderBy(asc(schema.arcaneSacrificeRounds.roundNumber)),
     db.select().from(schema.arcaneSacrificeContributions).where(eq(schema.arcaneSacrificeContributions.playerId, playerId)),
     db.select().from(schema.playerInventoryFish).where(eq(schema.playerInventoryFish.playerId, playerId)),
     db.select().from(schema.players).where(eq(schema.players.id, playerId)),
-    db.select().from(schema.playerTrophies).where(eq(schema.playerTrophies.playerId, playerId)),
+    getPlayerArcaneTrophyCounts(playerId),
   ]);
-  const trophyCounts = { arcane_chaser: 0, arcane_chased: 0 };
-  for (const t of trophies) if (t.trophyId in trophyCounts) trophyCounts[t.trophyId as keyof typeof trophyCounts] += 1;
 
   const completed = rounds.filter((r) => r.status === 'completed');
+  const settlementByRound = new Map<string, ArcaneRoundSettlement>();
+  for (const r of completed) {
+    let settlement = await loadArcaneRoundSettlement(r.id);
+    if (!settlement && Number(r.progress ?? 0) > 0) {
+      settlement = await settleArcaneRound(r.id);
+    }
+    if (settlement) settlementByRound.set(r.id, settlement);
+  }
   const current = rounds.find((r) => r.status === 'open') ?? null;
   const nextTypes = ['fish', 'gold', 'relic'];
-  const resourceType = current?.resourceType ?? null;
   const surge = completed[completed.length - 1];
 
   const fish = await db.select().from(schema.fish);
@@ -1371,7 +2167,12 @@ async function buildSacrificeOverview(playerId: string) {
     }
   }
 
-  const displayRounds = rounds.length > 0 ? rounds : [1, 2].map((roundNumber) => ({
+  const nextTargetMap: Record<string, number> = {
+    fish: 4862900,
+    gold: 185403000,
+    relic: 12000,
+  };
+  const displayRounds: Array<any> = rounds.length > 0 ? (rounds.length > 2 ? rounds.slice(-2) : [...rounds]) : [1, 2].map((roundNumber) => ({
     id: `virtual_${today}_${roundNumber}`,
     dayDate: today,
     roundNumber,
@@ -1386,6 +2187,29 @@ async function buildSacrificeOverview(playerId: string) {
     settledAt: null,
     effectEndsAt: null,
   }));
+  if (displayRounds.length === 1) {
+    const first = displayRounds[0];
+    const nextOrdinal = Number(first.cycleOrdinal ?? 1) + 1;
+    const nextType = nextTypes[(Math.max(0, nextTypes.indexOf(first.resourceType)) + 1) % nextTypes.length];
+    const cooldownEnd = first.effectEndsAt
+      ? new Date(first.effectEndsAt)
+      : new Date((first.completedAt ? new Date(first.completedAt).getTime() : Date.now()) + 2 * 3600000);
+    displayRounds.push({
+      id: `virtual_${today}_2`,
+      dayDate: today,
+      roundNumber: Number(first.roundNumber ?? 1) + 1,
+      status: first.status === 'completed' ? 'cooldown' : 'scheduled',
+      cycleOrdinal: nextOrdinal,
+      resourceType: nextType,
+      target: nextTargetMap[nextType] ?? 3000000,
+      progress: 0,
+      opensAt: cooldownEnd,
+      completedAt: null,
+      rewardSettlesAt: null,
+      settledAt: null,
+      effectEndsAt: null,
+    });
+  }
 
   const playerContrib = contributions.filter((c) => c.roundId === current?.id);
   const todayRoundIds = new Set(rounds.map((r) => r.id));
@@ -1401,25 +2225,30 @@ async function buildSacrificeOverview(playerId: string) {
     ? nextTypes[(Math.max(0, nextTypes.indexOf(current.resourceType)) + 1) % 3]
     : nextTypes[completed.length % 3];
   const leaderboard = await sacrificeLeaderboard(today, playerId);
+  const totalStatBonus = trophyCounts.arcane_chaser * 5 + trophyCounts.arcane_chased * 5 + trophyCounts.arcane_researcher * 2;
 
   return {
     status: 'ready',
     serverTime: new Date().toISOString(),
     day: { date: today, startsAt: dayStart().toISOString(), endsAt: nextChinaMidnight().toISOString(), completedRounds: completed.length, isCarriedOver: false },
-    rounds: displayRounds.map((r) => ({
-      roundNumber: r.roundNumber,
-      status: r.status,
-      cycleOrdinal: r.cycleOrdinal,
-      resourceType: r.resourceType,
-      target: r.target,
-      progress: r.progress,
-      remaining: Math.max(0, r.target - r.progress),
-      opensAt: r.opensAt.toISOString(),
-      completedAt: r.completedAt?.toISOString() ?? null,
-      rewardSettlesAt: (r as any).rewardSettlesAt?.toISOString?.() ?? null,
-      settledAt: (r as any).settledAt?.toISOString?.() ?? null,
-      effectEndsAt: r.effectEndsAt?.toISOString() ?? null,
-    })),
+    rounds: displayRounds.map((r) => {
+      const settlement = settlementByRound.get(r.id);
+      const fallbackSettledAt = (r as any).settledAt?.toISOString?.() ?? (r.status === 'completed' ? r.completedAt?.toISOString() ?? null : null);
+      return {
+        roundNumber: r.roundNumber,
+        status: r.status,
+        cycleOrdinal: r.cycleOrdinal,
+        resourceType: r.resourceType,
+        target: r.target,
+        progress: r.progress,
+        remaining: Math.max(0, r.target - r.progress),
+        opensAt: r.opensAt.toISOString(),
+        completedAt: r.completedAt?.toISOString() ?? null,
+        rewardSettlesAt: (r as any).rewardSettlesAt?.toISOString?.() ?? null,
+        settledAt: settlement?.settledAt ?? fallbackSettledAt,
+        effectEndsAt: r.effectEndsAt?.toISOString() ?? null,
+      };
+    }),
     currentRound: current ? {
       roundNumber: current.roundNumber,
       status: current.status,
@@ -1450,15 +2279,15 @@ async function buildSacrificeOverview(playerId: string) {
       fish: { common: fishAssets.common ?? 0, uncommon: fishAssets.uncommon ?? 0, fine: fishAssets.fine ?? 0, rare: fishAssets.rare ?? 0, epic: fishAssets.epic ?? 0 },
     },
     rewards: {
-      leaderboardTrophy: { type: 'arcane_chaser', name: '奥术追逐者', allStatBonus: 5 },
-      randomTrophy: { type: 'arcane_chased', name: '被奥术追逐者', allStatBonus: 5 },
-      participationMedal: { type: 'arcane_researcher', name: '奥术研究员', allStatBonus: 2 },
+      leaderboardTrophy: ARCANE_CHASER,
+      randomTrophy: ARCANE_CHASED,
+      participationMedal: ARCANE_RESEARCHER,
       randomWinnerLimit: 3,
       randomGroupSize: 15,
       minimumRandomWinnerCount: 3,
       randomShareThresholdBasisPoints: 100,
       participationShareThresholdBasisPoints: 50,
-      playerTrophies: { counts: { ...trophyCounts, arcane_researcher: 0 }, totalStatBonus: (trophyCounts.arcane_chaser + trophyCounts.arcane_chased) * 5 },
+      playerTrophies: { counts: trophyCounts, totalStatBonus },
     },
     rotationVersion: 'arcane-sacrifice-rotation-v1',
     targetFormulaVersion: 'arcane-sacrifice-target-v2',
@@ -1473,19 +2302,19 @@ async function sacrificeLeaderboard(today: string, currentPlayerId: string) {
     eq(schema.arcaneSacrificeRounds.dayDate, today), eq(schema.arcaneSacrificeRounds.status, 'open'),
   )).orderBy(desc(schema.arcaneSacrificeRounds.roundNumber)).limit(1))[0];
   if (!round) return [];
-  const contribs = await db.select().from(schema.arcaneSacrificeContributions).where(eq(schema.arcaneSacrificeContributions.roundId, round.id));
-  const totals = new Map<string, number>();
-  for (const c of contribs) totals.set(c.playerId, (totals.get(c.playerId) ?? 0) + c.amount);
-  const players = await db.select().from(schema.players);
+  const [contribs, players] = await Promise.all([
+    db.select().from(schema.arcaneSacrificeContributions).where(eq(schema.arcaneSacrificeContributions.roundId, round.id)),
+    db.select().from(schema.players),
+  ]);
   const pMap = new Map(players.map((p) => [p.id, p]));
-  const sorted = [...totals.entries()].sort((a, b) => b[1] - a[1]).slice(0, 20);
-  return sorted.map(([pid, amount], i) => {
+  const { sorted } = aggregateArcaneContribs(contribs);
+  return sorted.slice(0, 20).map(([pid, stats], i) => {
     const p = pMap.get(pid);
     return {
       rank: i + 1,
-      contribution: amount,
-      reachedContributionAt: null,
-      identity: p ? { publicId: p.publicId, nickname: p.nickname, guildTag: null, level: p.level, avatar: { id: 'moonfall-scout', name: '溪谷巡游者', imagePath: '/fish/b_001_common_01.webp', isActive: true }, equippedTitle: null, nameStyle: { mode: 'default' } } : null,
+      contribution: stats.amount,
+      reachedContributionAt: stats.lastAt.toISOString(),
+      identity: formatSacrificeIdentity(p),
       isCurrentPlayer: pid === currentPlayerId,
     };
   });
@@ -1570,8 +2399,10 @@ async function weeklyShopState(playerId: string) {
   const player = (await db.select().from(schema.players).where(eq(schema.players.id, playerId)))[0];
   if (!player) throw new AppError('PLAYER_NOT_FOUND', '玩家不存在。', 404);
   await Promise.all([ensureWeeklyAvatars(), ensureWeeklyTitles()]);
-  const [events, ownedAvatars, purchaseState, ownedTitles, targets, progressRows, fishRows] = await Promise.all([
-    db.select().from(schema.weeklyTournamentCatchEvents).where(eq(schema.weeklyTournamentCatchEvents.playerId, playerId)),
+  const [earnedRows, ownedAvatars, purchaseState, ownedTitles, targets, progressRows, fishRows] = await Promise.all([
+    db.select({ earnedPoints: sql<string>`COALESCE(SUM(${schema.weeklyTournamentCatchEvents.points}), 0)::bigint` })
+      .from(schema.weeklyTournamentCatchEvents)
+      .where(eq(schema.weeklyTournamentCatchEvents.playerId, playerId)),
     db.select().from(schema.playerAvatars).where(eq(schema.playerAvatars.playerId, playerId)),
     loadWeeklyShopPurchaseState(playerId),
     db.select().from(schema.globalSettings).where(eq(schema.globalSettings.key, `player-lighthouse-titles:${playerId}`)),
@@ -1580,7 +2411,7 @@ async function weeklyShopState(playerId: string) {
     db.select().from(schema.fish),
   ]);
   const window = weeklyShopWindow();
-  const earnedPoints = events.reduce((sum, event) => sum + Number(event.points), 0);
+  const earnedPoints = Number(earnedRows[0]?.earnedPoints ?? 0);
   const spentPoints = purchaseState.spentPoints;
   const availablePoints = Math.max(0, earnedPoints - spentPoints);
   const ownedAvatarIds = new Set(ownedAvatars.map((row) => row.avatarId));
@@ -1612,15 +2443,20 @@ async function weeklyShopState(playerId: string) {
       productType: 'title', title: { id: item.titleId, name: item.name, description: item.description, style: item.style }, isOwned,
     });
   }
-  products.push({ id: 'weekly_relic_bundle', name: '遗物补给匣', description: '立即获得 300 遗物。', price: 100000, weeklyLimit: 3, purchasedCount: purchaseState.purchased.weekly_relic_bundle ?? 0, remainingLimit: Math.max(0, 3 - (purchaseState.purchased.weekly_relic_bundle ?? 0)), availability: availablePoints >= 100000 ? 'available' : 'insufficient_points', productType: 'relics', rewardQuantity: 300 });
-  products.push({ id: 'weekly_fragment_bundle', name: '奥秘碎片匣', description: '立即获得 100 奥秘碎片。', price: 150000, weeklyLimit: 2, purchasedCount: purchaseState.purchased.weekly_fragment_bundle ?? 0, remainingLimit: Math.max(0, 2 - (purchaseState.purchased.weekly_fragment_bundle ?? 0)), availability: availablePoints >= 150000 ? 'available' : 'insufficient_points', productType: 'fragments', rewardQuantity: 100 });
+  const relicPurchased = purchaseState.purchased.weekly_relic_bundle ?? 0;
+  const relicRemaining = Math.max(0, 3 - relicPurchased);
+  products.push({ id: 'weekly_relic_bundle', name: '遗物补给匣', description: '立即获得 300 遗物。', price: 100000, weeklyLimit: 3, purchasedCount: relicPurchased, remainingLimit: relicRemaining, availability: relicRemaining <= 0 ? 'limit_reached' : availablePoints >= 100000 ? 'available' : 'insufficient_points', productType: 'relics', rewardQuantity: 300 });
+  const fragmentPurchased = purchaseState.purchased.weekly_fragment_bundle ?? 0;
+  const fragmentRemaining = Math.max(0, 2 - fragmentPurchased);
+  products.push({ id: 'weekly_fragment_bundle', name: '奥秘碎片匣', description: '立即获得 100 奥秘碎片。', price: 150000, weeklyLimit: 2, purchasedCount: fragmentPurchased, remainingLimit: fragmentRemaining, availability: fragmentRemaining <= 0 ? 'limit_reached' : availablePoints >= 150000 ? 'available' : 'insufficient_points', productType: 'fragments', rewardQuantity: 100 });
   for (const [rarity, name, price, limit, progressQuantity] of WEEKLY_MASTERY_PRODUCTS) {
     const id = `weekly_mastery_${rarity}`;
     const purchasedCount = purchaseState.purchased[id] ?? 0;
+    const remainingLimit = Math.max(0, limit - purchasedCount);
     products.push({
       id, name, description: `为所选地图的当前${RARITY_NAMES[rarity]}专精目标增加进度。`, price,
-      weeklyLimit: limit, purchasedCount, remainingLimit: Math.max(0, limit - purchasedCount),
-      availability: availablePoints < price ? 'insufficient_points' : 'available', productType: 'mastery',
+      weeklyLimit: limit, purchasedCount, remainingLimit,
+      availability: remainingLimit <= 0 ? 'limit_reached' : availablePoints < price ? 'insufficient_points' : 'available', productType: 'mastery',
       rarity, rarityName: RARITY_NAMES[rarity], progressQuantity,
     });
   }

@@ -1,8 +1,27 @@
 import { useEffect, useState } from 'react';
 import { api, apiGet, apiPost, apiPut } from '../lib/api';
-import { fmt } from '../lib/ui';
+import { fmt, RARITIES, rarityStyle } from '../lib/ui';
 
 type Toast = (message: string) => void;
+
+function RmtAsset({ item }: { item: any }) {
+  const rarity = RARITIES.find((value) => value.id === item.assetRarity);
+  const isGear = item.assetType === 'gear';
+  const upgrade = Number(item.assetUpgradeLevel);
+  const name = String(item.assetName || '交易物品');
+  const displayName = isGear && Number.isInteger(upgrade) && upgrade > 0 && !/\+\s*\d+\s*$/.test(name) ? `${name} +${upgrade}` : name;
+  const quality = item.assetQuality;
+  const style = rarity ? rarityStyle(rarity.id) : undefined;
+  return (
+    <span className="rmt-asset">
+      <span className="rmt-asset-name rmt-asset-tone" data-gradient={!!rarity && rarity.colors.length > 1} style={style}>{displayName}</span>
+      {(rarity || isGear) && <span className="rmt-asset-rarity rmt-asset-tone" data-gradient={!!rarity && rarity.colors.length > 1} style={style}>{rarity?.name || '稀有度未知'}</span>}
+      {isGear && typeof quality === 'number' && Number.isFinite(quality) && <span className="rmt-asset-detail">品质 {quality.toLocaleString('zh-CN', { maximumFractionDigits: 2 })}%</span>}
+      {isGear && item.assetUnavailable && <span className="rmt-asset-detail">已回收 / 销毁</span>}
+      {isGear && item.assetHistoryEstimated && <span className="rmt-asset-detail">历史资料恢复，待核实</span>}
+    </span>
+  );
+}
 
 function useLoad<T>(path: string) {
   const [data, setData] = useState<T | null>(null);
@@ -556,3 +575,233 @@ export function AdminBotsTab({ toast }: { toast: Toast }) {
     </div>
   );
 }
+
+export function AdminRmtTab({ toast }: { toast: Toast }) {
+  const [minRatio, setMinRatio] = useState('5');
+  const [minGross, setMinGross] = useState('100000');
+  const [assetType, setAssetType] = useState<'all' | 'fish' | 'gear' | 'item'>('all');
+  const [status, setStatus] = useState<'all' | 'pending' | 'handled'>('all');
+  const [data, setData] = useState<any>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+
+  const [selected, setSelected] = useState<any>(null);
+  const [target, setTarget] = useState<'seller' | 'buyer' | 'both'>('seller');
+  const [fineBase, setFineBase] = useState<'gross' | 'excess'>('gross');
+  const [fineMultiplier, setFineMultiplier] = useState('2');
+  const [closeMarket, setCloseMarket] = useState(true);
+  const [banAccount, setBanAccount] = useState(false);
+  const [banReason, setBanReason] = useState('倒金违规');
+  const [note, setNote] = useState('');
+  const [submitting, setSubmitting] = useState(false);
+
+  const load = async () => {
+    setLoading(true);
+    try {
+      const params = new URLSearchParams({
+        minRatio: String(Math.max(1, Number(minRatio) || 5)),
+        minGross: String(Math.max(0, Number(minGross) || 0)),
+        assetType,
+        status,
+        limit: '150',
+      });
+      setData(await apiGet<any>(`/api/admin/rmt/reviews?${params.toString()}`));
+      setError('');
+    } catch (e: any) {
+      setError(e.message);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    void load();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [assetType, status]);
+
+  const previewFine = () => {
+    if (!selected) return 0;
+    const mult = Number(fineMultiplier);
+    if (!Number.isFinite(mult) || mult <= 0) return 0;
+    const base = fineBase === 'excess' ? Number(selected.excessGold ?? 0) : Number(selected.gross ?? 0);
+    return Math.round(base * mult);
+  };
+
+  const submitAction = async (ignoreOnly: boolean, tradeItem?: any) => {
+    const item = tradeItem ?? selected;
+    if (!item) return;
+    if (ignoreOnly && !window.confirm(`确认忽略这笔 ${item.assetName}（溢价 ${item.priceRatio}x）？`)) return;
+    const mult = Number(fineMultiplier);
+    if (!ignoreOnly && (!Number.isFinite(mult) || mult < 0 || mult > 100)) {
+      toast('罚款倍数必须在 0 到 100 之间');
+      return;
+    }
+    setSubmitting(true);
+    try {
+      const res = await apiPost<any>(`/api/admin/rmt/trades/${item.id}/action`, ignoreOnly ? {
+        ignoreOnly: true,
+      } : {
+        target,
+        fineMultiplier: mult,
+        fineBase,
+        closeMarket,
+        banAccount,
+        banReason,
+        note,
+        ignoreOnly: false,
+      });
+      toast(ignoreOnly ? '已标记忽略' : `处置完成，罚款 ${fmt(res.fineAmount ?? 0)} 金币`);
+      setSelected(null);
+      await load();
+    } catch (e: any) {
+      toast(`操作失败：${e.message}`);
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <div className="admin-panels">
+      <section className="admin-panel">
+        <h3>倒金检测筛选</h3>
+        <div className="admin-toolbar" style={{ flexWrap: 'wrap', gap: 10 }}>
+          <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+            最低溢价倍数
+            <input type="number" min="1" step="0.5" style={{ width: 90 }} value={minRatio} onChange={(e) => setMinRatio(e.target.value)} />
+          </label>
+          <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+            最低成交额
+            <input type="number" min="0" step="10000" style={{ width: 120 }} value={minGross} onChange={(e) => setMinGross(e.target.value)} />
+          </label>
+          <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+            类型
+            <select value={assetType} onChange={(e) => setAssetType(e.target.value as any)}>
+              <option value="all">全部</option>
+              <option value="fish">鱼获</option>
+              <option value="gear">装备</option>
+              <option value="item">道具</option>
+            </select>
+          </label>
+          <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+            状态
+            <select value={status} onChange={(e) => setStatus(e.target.value as any)}>
+              <option value="all">全部</option>
+              <option value="pending">待审查</option>
+              <option value="handled">已处置/忽略</option>
+            </select>
+          </label>
+          <button className="primary-button" type="button" onClick={load} disabled={loading}>检索异常交易</button>
+          {data?.summary && (
+            <span className="muted mono" style={{ marginLeft: 'auto' }}>
+              异常共 {data.summary.totalFlagged} 笔 · 待审查 {data.summary.pendingCount} · 已处理 {data.summary.handledCount}
+            </span>
+          )}
+        </div>
+        {error && <div className="operation-error">{error}</div>}
+      </section>
+
+      {selected && (
+        <section className="admin-panel" style={{ borderColor: 'var(--coral, #e05252)' }}>
+          <h3>处置异常交易：<RmtAsset item={selected} />（成交 {fmt(selected.gross)} / 参考 {fmt(selected.refTotalValue)} · {selected.priceRatio}x）</h3>
+          <div className="admin-form-grid" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))' }}>
+            <label>处罚对象
+              <select value={target} onChange={(e) => setTarget(e.target.value as any)}>
+                <option value="seller">卖家（{selected.seller.nickname} · 当前金币 {fmt(selected.seller.gold)}）</option>
+                <option value="buyer">买家（{selected.buyer.nickname} · 当前金币 {fmt(selected.buyer.gold)}）</option>
+                <option value="both">买卖双方均处罚</option>
+              </select>
+            </label>
+            <label>罚款基数
+              <select value={fineBase} onChange={(e) => setFineBase(e.target.value as any)}>
+                <option value="gross">成交总额（{fmt(selected.gross)}）</option>
+                <option value="excess">溢价差额（{fmt(selected.excessGold)}）</option>
+              </select>
+            </label>
+            <label>罚款倍数（支持小数，0 为不罚款）
+              <input type="number" min="0" max="100" step="0.1" value={fineMultiplier} onChange={(e) => setFineMultiplier(e.target.value)} />
+            </label>
+            <label>封禁原因
+              <input value={banReason} onChange={(e) => setBanReason(e.target.value)} placeholder="倒金违规" />
+            </label>
+            <label>审查备注
+              <input value={note} onChange={(e) => setNote(e.target.value)} placeholder="可选备注" />
+            </label>
+          </div>
+          <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 16, marginTop: 12 }}>
+            <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+              <input type="checkbox" checked={closeMarket} onChange={(e) => setCloseMarket(e.target.checked)} />
+              关闭市场交易权限
+            </label>
+            <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, color: 'var(--coral, #e05252)' }}>
+              <input type="checkbox" checked={banAccount} onChange={(e) => setBanAccount(e.target.checked)} />
+              封禁账号（踢出登录并禁用交易）
+            </label>
+            <span className="gold-text mono">
+              预计扣除金币：{fmt(previewFine())}（允许扣成负数）
+            </span>
+          </div>
+          <div className="admin-row-actions" style={{ marginTop: 12 }}>
+            <button className="danger-button" type="button" disabled={submitting} onClick={() => submitAction(false)}>确认执行处罚</button>
+            <button className="secondary-button" type="button" disabled={submitting} onClick={() => setSelected(null)}>取消</button>
+          </div>
+        </section>
+      )}
+
+      <section className="admin-panel">
+        <h3>倒金审查名单</h3>
+        <div className="admin-table-wrap">
+          <table className="admin-table">
+            <thead>
+              <tr>
+                <th>时间</th>
+                <th>物品</th>
+                <th>数量×单价</th>
+                <th>成交额 / 参考价</th>
+                <th>溢价倍数</th>
+                <th>卖家（当前金币/状态）</th>
+                <th>买家（当前金币/状态）</th>
+                <th>审查状态</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              {(data?.items ?? []).length === 0 ? (
+                <tr><td colSpan={9} className="muted" style={{ textAlign: 'center', padding: 20 }}>{loading ? '正在检索...' : '当前阈值下无异常倒金交易'}</td></tr>
+              ) : (data?.items ?? []).map((item: any) => (
+                <tr key={item.id}>
+                  <td className="mono">{item.createdAt?.slice(0, 19).replace('T', ' ')}</td>
+                  <td><RmtAsset item={item} /> <span className="muted">({({ fish: '鱼获', gear: '装备', item: '道具' } as Record<string, string>)[item.assetType] || item.assetType})</span></td>
+                  <td className="mono">{item.quantity} × {fmt(item.unitPrice)}</td>
+                  <td className="mono"><span className="gold-text">{fmt(item.gross)}</span> / {fmt(item.refTotalValue)}</td>
+                  <td className="mono" style={{ color: item.priceRatio >= 10 ? 'var(--coral, #e05252)' : undefined, fontWeight: 700 }}>{item.priceRatio}x</td>
+                  <td>
+                    <div>{item.seller.nickname} <span className="muted mono">#{item.seller.publicId}</span></div>
+                    <div className="mono muted">{fmt(item.seller.gold)} · {item.seller.isBanned ? '已封号' : item.seller.marketAccessStatus === 'disabled' ? '禁交易' : '正常'}</div>
+                  </td>
+                  <td>
+                    <div>{item.buyer.nickname} <span className="muted mono">#{item.buyer.publicId}</span></div>
+                    <div className="mono muted">{fmt(item.buyer.gold)} · {item.buyer.isBanned ? '已封号' : item.buyer.marketAccessStatus === 'disabled' ? '禁交易' : '正常'}</div>
+                  </td>
+                  <td className="mono">
+                    {item.reviewStatus === 'pending'
+                      ? '待审查'
+                      : item.reviewStatus === 'ignored'
+                        ? '已忽略'
+                        : `已罚 ${fmt(item.review?.fineAmount ?? 0)} (${item.review?.fineMultiplier ?? 0}x)${item.review?.banAccount ? ' · 已封号' : item.review?.closeMarket ? ' · 已禁交易' : ''}`}
+                  </td>
+                  <td className="admin-row-actions">
+                    {item.reviewStatus === 'pending' && <button className="primary-button" type="button" disabled={submitting} onClick={() => { setSelected(item); setNote(''); }}>处置</button>}
+                    {item.reviewStatus === 'pending' && (
+                      <button className="secondary-button" type="button" onClick={() => submitAction(true, item)}>忽略</button>
+                    )}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </div>
+  );
+}
+

@@ -1,4 +1,5 @@
 import { FastifyInstance } from 'fastify';
+import { resolveGroupConfigs } from '../services/tournamentScoring.js';
 import { z } from 'zod';
 import { db } from '../db/client.js';
 import * as schema from '../db/schema.js';
@@ -12,6 +13,7 @@ import { withPlayersLock } from '../services/playerLock.js';
 import { settleAllRunsTx, buildFishingState, summarizeSettlement, startFishingRunTx } from './fishing.js';
 import { buildSession } from './auth.js';
 import { syncAchievementProgress } from '../services/achievements.js';
+import { CROSS_BIOME_XP_TIERS, getCrossBiomeXpTier, getCrossBiomeXpCost, computeExtendedCrossBiomeEndsAt, computePartyBoatBonusBasisPoints, isPartyBoatJoinablePublic } from '../services/partyBoatCrossBiome.js';
 
 export async function registerSocialRoutes(app: FastifyInstance) {
   // ============ GUILDS ============
@@ -92,6 +94,8 @@ export async function registerSocialRoutes(app: FastifyInstance) {
     if (q) conds.push(sql`(${schema.guilds.name} ilike ${'%' + q + '%'} OR ${schema.guilds.tag} ilike ${'%' + q + '%'})`);
     const rawRows = await db.select().from(schema.guilds).where(conds.length ? and(...conds) : undefined).orderBy(desc(schema.guilds.level), asc(schema.guilds.id)).limit(limit + 1).offset(offset);
     const { items: rows, nextCursor } = finalizePage(rawRows, offset, limit);
+    const membersTotems = await db.select().from(schema.guildTotems).where(eq(schema.guildTotems.type, 'members'));
+    const totemLevelByGuild = new Map(membersTotems.map((t) => [t.guildId, t.level]));
     const out = [];
     for (const g of rows) {
       const count = await db.select({ count: sql<number>`count(*)::int` }).from(schema.guildMembers).where(eq(schema.guildMembers.guildId, g.id));
@@ -103,11 +107,11 @@ export async function registerSocialRoutes(app: FastifyInstance) {
       out.push({
         ...guildPublic(g),
         memberCount: Number(count[0]?.count ?? 1),
-        memberCapacity: GUILD_CONFIG.baseMemberCapacity + g.level,
+        memberCapacity: GUILD_CONFIG.baseMemberCapacity + (totemLevelByGuild.get(g.id) ?? 0),
         experienceToNextLevel: Math.max(1, g.level * 10000),
         availablePower: 0,
         taxRate: g.taxRatePercent,
-        leader: leader ? { publicId: leader.publicId, nickname: leader.nickname, level: leader.level } : null,
+        leader: leader ? { publicId: leader.publicId, nickname: leader.nickname, level: leader.level, avatar: { id: leader.avatarId || 'moonfall-scout', name: leader.avatarId || 'moonfall-scout', imagePath: `/api/avatars/${leader.avatarId || 'moonfall-scout'}/image`, isActive: true } } : null,
         isMember: joined.length > 0,
         hasPendingApplication: applied.length > 0,
       });
@@ -127,6 +131,7 @@ export async function registerSocialRoutes(app: FastifyInstance) {
       nameStyleMode: schema.guilds.nameStyleMode,
       nameStyleColors: schema.guilds.nameStyleColors,
       memberCount: sql<number>`(select count(*) from guild_members gm where gm.guild_id = guilds.id)::int`,
+      membersTotemLevel: sql<number>`(select coalesce(max(gt.level), 0) from guild_totems gt where gt.guild_id = guilds.id and gt.type = 'members')::int`,
     }).from(schema.guilds).orderBy(desc(schema.guilds.level), desc(schema.guilds.experience), asc(schema.guilds.id)).limit(limit + 1).offset(offset);
     const { items: rows, nextCursor } = finalizePage(rawRows, offset, limit);
     return {
@@ -138,7 +143,7 @@ export async function registerSocialRoutes(app: FastifyInstance) {
         level: row.level,
         experience: row.experience,
         memberCount: Number(row.memberCount),
-        memberCapacity: GUILD_CONFIG.baseMemberCapacity + row.level,
+        memberCapacity: GUILD_CONFIG.baseMemberCapacity + Number(row.membersTotemLevel),
         nameStyle: { mode: row.nameStyleMode, colors: row.nameStyleColors ?? [] },
         rank: offset + index + 1,
       })),
@@ -160,7 +165,12 @@ export async function registerSocialRoutes(app: FastifyInstance) {
       name: body.name, tag: body.tag, leaderId: player.id, publicDescription: '暂无公开介绍',
     }).returning())[0];
     await db.transaction(async (tx) => {
-      await tx.update(schema.players).set({ gold: sql`${schema.players.gold} - ${GUILD_CONFIG.creationCost}` }).where(eq(schema.players.id, player.id));
+      // 安全修复：事务内原子扣款，防止并发创建公会把金币扣成负数
+      const [debited] = await tx.update(schema.players)
+        .set({ gold: sql`${schema.players.gold} - ${GUILD_CONFIG.creationCost}` })
+        .where(and(eq(schema.players.id, player.id), sql`${schema.players.gold} >= ${GUILD_CONFIG.creationCost}`))
+        .returning({ id: schema.players.id });
+      if (!debited) throw new AppError('INSUFFICIENT_GOLD', '金币不足，创建公会需要 100,000 金币。');
       await tx.insert(schema.guildMembers).values({ guildId: guild.id, playerId: player.id, role: 'leader' });
       for (const type of ['strength', 'luck', 'experience', 'members', 'treasure']) {
         await tx.insert(schema.guildTotems).values({ guildId: guild.id, type });
@@ -198,10 +208,11 @@ export async function registerSocialRoutes(app: FastifyInstance) {
     if (!guild) throw new AppError('GUILD_NOT_FOUND', '公会不存在。');
     const membership = (await db.select().from(schema.guildMembers).where(eq(schema.guildMembers.playerId, player.id)))[0];
     if (membership) throw new AppError('ALREADY_IN_GUILD', '你已在公会中。');
-    const capacity = GUILD_CONFIG.baseMemberCapacity;
+    const capacity = await guildMemberCapacity(guildId);
     const memberCount = await db.select({ count: sql<number>`count(*)::int` }).from(schema.guildMembers).where(eq(schema.guildMembers.guildId, guildId));
     if (Number(memberCount[0]?.count ?? 0) >= capacity) throw new AppError('GUILD_FULL', '公会成员已满。');
     await db.insert(schema.guildMembers).values({ guildId, playerId: player.id, role: 'member' });
+    await logGuildActivity(db, guildId, 'member_joined', { actorId: player.id });
     return { success: true, serverTime: new Date().toISOString() };
   });
 
@@ -256,11 +267,12 @@ export async function registerSocialRoutes(app: FastifyInstance) {
     if (!appRow || appRow.guildId !== membership.guildId) throw new AppError('APPLICATION_NOT_FOUND', '申请不存在。');
     if (action === 'accept') {
       const memberCount = await db.select({ count: sql<number>`count(*)::int` }).from(schema.guildMembers).where(eq(schema.guildMembers.guildId, membership.guildId));
-      const capacity = GUILD_CONFIG.baseMemberCapacity + (10 - 1) * 0;
+      const capacity = await guildMemberCapacity(membership.guildId);
       if (Number(memberCount[0]?.count ?? 0) >= capacity) throw new AppError('GUILD_FULL', '公会成员已满。');
       await db.transaction(async (tx) => {
         await tx.update(schema.guildApplications).set({ status: 'accepted', reviewedAt: new Date() }).where(eq(schema.guildApplications.id, applicationId));
         await tx.insert(schema.guildMembers).values({ guildId: membership.guildId, playerId: appRow.playerId, role: 'member' });
+        await logGuildActivity(tx, membership.guildId, 'application_approved', { actorId: player.id, targetId: appRow.playerId });
       });
     } else {
       await db.update(schema.guildApplications).set({ status: 'rejected', reviewedAt: new Date() }).where(eq(schema.guildApplications.id, applicationId));
@@ -274,6 +286,7 @@ export async function registerSocialRoutes(app: FastifyInstance) {
     if (!membership) throw new AppError('NOT_IN_GUILD', '你不在公会中。');
     if (membership.role === 'leader') throw new AppError('LEADER_LEAVE', '会长需要先转让会长职位或解散公会。');
     await db.transaction(async (tx) => {
+      await logGuildActivity(tx, membership.guildId, 'member_left', { actorId: player.id });
       await tx.delete(schema.guildMembers).where(eq(schema.guildMembers.playerId, player.id));
       await tx.delete(schema.guildApplications).where(eq(schema.guildApplications.playerId, player.id));
     });
@@ -284,6 +297,7 @@ export async function registerSocialRoutes(app: FastifyInstance) {
     const player = await requireAuth(req, reply);
     const membership = (await db.select().from(schema.guildMembers).where(eq(schema.guildMembers.playerId, player.id)))[0];
     if (!membership || membership.role !== 'leader') throw new AppError('NOT_LEADER', '只有会长可以解散公会。');
+    await logGuildActivity(db, membership.guildId, 'guild_disbanded', { actorId: player.id });
     await db.delete(schema.guilds).where(eq(schema.guilds.id, membership.guildId));
     return { success: true };
   });
@@ -301,6 +315,7 @@ export async function registerSocialRoutes(app: FastifyInstance) {
       await tx.update(schema.guildMembers).set({ role: 'co_leader' }).where(and(eq(schema.guildMembers.playerId, player.id), eq(schema.guildMembers.guildId, membership.guildId)));
       await tx.update(schema.guildMembers).set({ role: 'leader' }).where(and(eq(schema.guildMembers.playerId, targetPlayerId), eq(schema.guildMembers.guildId, membership.guildId)));
       await tx.update(schema.guilds).set({ leaderId: targetPlayerId }).where(eq(schema.guilds.id, membership.guildId));
+      await logGuildActivity(tx, membership.guildId, 'leader_transferred', { actorId: player.id, targetId: targetPlayerId });
     });
     return { success: true, serverTime: new Date().toISOString() };
   });
@@ -399,7 +414,14 @@ export async function registerSocialRoutes(app: FastifyInstance) {
     if (body.minimumApplicationLevel !== undefined) patch.minimumApplicationLevel = body.minimumApplicationLevel;
     if (taxRate !== undefined && membership.role === 'leader') patch.taxRatePercent = taxRate;
     if (Object.keys(patch).length > 0) {
+      const guildRow = (await db.select().from(schema.guilds).where(eq(schema.guilds.id, membership.guildId)))[0];
       await db.update(schema.guilds).set(patch as any).where(eq(schema.guilds.id, membership.guildId));
+      if (patch.publicDescription !== undefined) await logGuildActivity(db, membership.guildId, 'public_description_updated', { actorId: player.id });
+      if (patch.announcement !== undefined) await logGuildActivity(db, membership.guildId, 'announcement_updated', { actorId: player.id });
+      if (patch.recruitmentMode !== undefined) await logGuildActivity(db, membership.guildId, 'recruitment_updated', { actorId: player.id });
+      if (taxRate !== undefined && membership.role === 'leader') {
+        await logGuildActivity(db, membership.guildId, 'tax_rate_updated', { actorId: player.id, data: { from: Number(guildRow?.taxRatePercent ?? 0), to: taxRate } });
+      }
     }
     return { success: true, serverTime: new Date().toISOString() };
   });
@@ -413,6 +435,7 @@ export async function registerSocialRoutes(app: FastifyInstance) {
     if (!guild || guild.treasuryGold < GUILD_CONFIG.identityChangeCost) throw new AppError('INSUFFICIENT_TREASURY', '公会金库金币不足。');
     await db.transaction(async (tx) => {
       await tx.update(schema.guilds).set({ treasuryGold: sql`${schema.guilds.treasuryGold} - ${GUILD_CONFIG.identityChangeCost}`, name: body.name, tag: body.tag }).where(eq(schema.guilds.id, membership.guildId));
+      await logGuildActivity(tx, membership.guildId, 'guild_identity_updated', { actorId: player.id });
     });
     return { success: true };
   });
@@ -486,19 +509,35 @@ export async function registerSocialRoutes(app: FastifyInstance) {
   app.post('/api/guilds/me/totems/:totemId/donate', async (req, reply) => {
     const player = await requireAuth(req, reply);
     const totemId = String((req.params as any).totemId);
-    const gold = Math.max(1, Number((req.body as any)?.amount ?? (req.body as any)?.gold ?? 0));
-    if (player.gold < gold) throw new AppError('INSUFFICIENT_GOLD', '金币不足。');
+    const gold = Math.floor(Number((req.body as any)?.amount ?? (req.body as any)?.gold ?? 0));
+    if (!Number.isSafeInteger(gold) || gold < 1) throw new AppError('INVALID_AMOUNT', '捐献金额无效。');
     const totem = (await db.select().from(schema.guildTotems).where(eq(schema.guildTotems.id, totemId)))[0];
     if (!totem) throw new AppError('TOTEM_NOT_FOUND', '图腾不存在。');
     await db.transaction(async (tx) => {
-      await tx.update(schema.players).set({ gold: sql`${schema.players.gold} - ${gold}` }).where(eq(schema.players.id, player.id));
+      // 安全修复：事务内带余额条件的原子扣款，防止并发捐献把金币扣成负数
+      const [debited] = await tx.update(schema.players)
+        .set({ gold: sql`${schema.players.gold} - ${gold}` })
+        .where(and(eq(schema.players.id, player.id), sql`${schema.players.gold} >= ${gold}`))
+        .returning({ id: schema.players.id });
+      if (!debited) throw new AppError('INSUFFICIENT_GOLD', '金币不足。');
       await tx.update(schema.guildTotems).set({ donatedGold: totem.donatedGold + gold }).where(eq(schema.guildTotems.id, totemId));
       await tx.update(schema.guildMembers).set({ totalDonatedGold: sql`${schema.guildMembers.totalDonatedGold} + ${gold}` }).where(eq(schema.guildMembers.playerId, player.id));
+      await logGuildActivity(tx, totem.guildId, 'donation', { actorId: player.id, data: { amount: gold } });
     });
-    // auto-level check
-    const updated = (await db.select().from(schema.guildTotems).where(eq(schema.guildTotems.id, totemId)))[0];
-    while (updated.donatedGold >= levelUpCostFor(updated.level) && updated.level < 10) {
-      await db.update(schema.guildTotems).set({ level: updated.level + 1, donatedGold: updated.donatedGold - levelUpCostFor(updated.level) }).where(eq(schema.guildTotems.id, totemId));
+    // auto-level check（修复：原代码循环内不刷新快照，一次捐够多级会死循环）
+    let guard = 0;
+    let current = (await db.select().from(schema.guildTotems).where(eq(schema.guildTotems.id, totemId)))[0];
+    while (current && current.donatedGold >= levelUpCostFor(current.level) && current.level < 10) {
+      const cost = levelUpCostFor(current.level);
+      const [levelled] = await db.update(schema.guildTotems)
+        .set({ level: current.level + 1, donatedGold: current.donatedGold - cost })
+        .where(and(eq(schema.guildTotems.id, totemId), eq(schema.guildTotems.level, current.level)))
+        .returning();
+      if (!levelled) break;
+      await logGuildActivity(db, totem.guildId, 'totem_upgraded', { actorId: player.id, data: { type: totem.type, level: current.level + 1 } });
+      current = levelled;
+      guard += 1;
+      if (guard > 20) break;
     }
     return { success: true, totem: totemPublic((await db.select().from(schema.guildTotems).where(eq(schema.guildTotems.id, totemId)))[0]) };
   });
@@ -510,9 +549,13 @@ export async function registerSocialRoutes(app: FastifyInstance) {
     const totem = (await db.select().from(schema.guildTotems).where(eq(schema.guildTotems.id, totemId)))[0];
     if (!totem) throw new AppError('TOTEM_NOT_FOUND', '图腾不存在。');
     const cost = totem.activationCostGold * hours;
-    if (player.gold < cost) throw new AppError('INSUFFICIENT_GOLD', '金币不足。');
     await db.transaction(async (tx) => {
-      await tx.update(schema.players).set({ gold: sql`${schema.players.gold} - ${cost}` }).where(eq(schema.players.id, player.id));
+      // 安全修复：事务内原子扣款，防止并发激活把金币扣成负数
+      const [debited] = await tx.update(schema.players)
+        .set({ gold: sql`${schema.players.gold} - ${cost}` })
+        .where(and(eq(schema.players.id, player.id), sql`${schema.players.gold} >= ${cost}`))
+        .returning({ id: schema.players.id });
+      if (!debited) throw new AppError('INSUFFICIENT_GOLD', '金币不足。');
       await tx.update(schema.guildTotems).set({
         activatedUntil: new Date(Math.max(Date.now(), totem.activatedUntil?.getTime() ?? 0) + hours * 3600 * 1000),
       }).where(eq(schema.guildTotems.id, totemId));
@@ -526,14 +569,18 @@ export async function registerSocialRoutes(app: FastifyInstance) {
     const membership = (await db.select().from(schema.guildMembers).where(eq(schema.guildMembers.playerId, player.id)))[0];
     if (!membership) throw new AppError('NOT_IN_GUILD', '你不在公会中。');
     const cost = GUILD_CONFIG.boostUnitCost * body.units;
-    if (player.gold < cost) throw new AppError('INSUFFICIENT_GOLD', '金币不足。');
     const boost = (await db.select().from(schema.guildBoosts).where(and(
       eq(schema.guildBoosts.guildId, membership.guildId), eq(schema.guildBoosts.type, body.type),
     )))[0];
     const now = Date.now();
     const base = Math.max(now, boost?.endsAt?.getTime() ?? 0);
     await db.transaction(async (tx) => {
-      await tx.update(schema.players).set({ gold: sql`${schema.players.gold} - ${cost}` }).where(eq(schema.players.id, player.id));
+      // 安全修复：事务内原子扣款，防止并发购买把金币扣成负数
+      const [debited] = await tx.update(schema.players)
+        .set({ gold: sql`${schema.players.gold} - ${cost}` })
+        .where(and(eq(schema.players.id, player.id), sql`${schema.players.gold} >= ${cost}`))
+        .returning({ id: schema.players.id });
+      if (!debited) throw new AppError('INSUFFICIENT_GOLD', '金币不足。');
       await tx.insert(schema.guildBoosts).values({
         guildId: membership.guildId, type: body.type, isActive: true,
         startsAt: new Date(now), endsAt: new Date(base + body.units * GUILD_CONFIG.boostDurationMinutes * 60 * 1000),
@@ -542,6 +589,7 @@ export async function registerSocialRoutes(app: FastifyInstance) {
         target: [schema.guildBoosts.guildId, schema.guildBoosts.type],
         set: { isActive: true, startsAt: new Date(now), endsAt: new Date(base + body.units * GUILD_CONFIG.boostDurationMinutes * 60 * 1000), purchasedUnits: (boost?.purchasedUnits ?? 0) + body.units },
       });
+      await logGuildActivity(tx, membership.guildId, 'boost_activated', { actorId: player.id, data: { units: body.units } });
     });
     return { success: true };
   });
@@ -565,6 +613,7 @@ export async function registerSocialRoutes(app: FastifyInstance) {
         experience: sql`${schema.guilds.experience} + ${expGain}`,
       }).where(eq(schema.guilds.id, membership.guildId)).returning();
       await tx.update(schema.guildMembers).set({ totalDonatedGold: sql`${schema.guildMembers.totalDonatedGold} + ${gold}` }).where(eq(schema.guildMembers.playerId, player.id));
+      await logGuildActivity(tx, membership.guildId, 'donation', { actorId: player.id, data: { amount: gold } });
       return { updatedPlayer, updatedGuild };
     });
     await syncGuildLevel(membership.guildId);
@@ -635,14 +684,15 @@ export async function registerSocialRoutes(app: FastifyInstance) {
     const guilds = await db.select().from(schema.guilds);
     const guild = guilds.find((item) => guildNumericId(item.id) === publicId);
     if (!guild) throw new AppError('GUILD_NOT_FOUND', '公会不存在。', 404);
-    const [members, leader] = await Promise.all([
+    const [members, leader, guildTotems] = await Promise.all([
       db.select().from(schema.guildMembers).where(eq(schema.guildMembers.guildId, guild.id)),
       db.select().from(schema.players).where(eq(schema.players.id, guild.leaderId)),
+      db.select().from(schema.guildTotems).where(and(eq(schema.guildTotems.guildId, guild.id), eq(schema.guildTotems.type, 'members'))),
     ]);
     return {
       ...guildPublic(guild),
       memberCount: members.length,
-      memberCapacity: GUILD_CONFIG.baseMemberCapacity,
+      memberCapacity: GUILD_CONFIG.baseMemberCapacity + (guildTotems[0]?.level ?? 0),
       experienceToNextLevel: levelUpCostFor(guild.level + 1),
       recruitmentMode: 'open',
       minimumApplicationLevel: 0,
@@ -661,15 +711,150 @@ export async function registerSocialRoutes(app: FastifyInstance) {
     const [members, players] = await Promise.all([db.select().from(schema.guildMembers).where(eq(schema.guildMembers.guildId, guild.id)), db.select().from(schema.players)]);
     const playerMap = new Map(players.map((item) => [item.id, item]));
     const q = (req.query ?? {}) as any;
-    const limit = Math.min(100, Math.max(1, Number(q.limit ?? 30)));
-    const allItems = members.map((member) => { const owner = playerMap.get(member.playerId); return owner ? { membershipId: member.playerId, identity: guildIdentity(owner), role: member.role, joinedAt: member.joinedAt.toISOString(), contribution: member.totalDonatedGold } : null; }).filter(Boolean);
-    const paged = paginateSlice(allItems, q.cursor, limit);
-    return { items: paged.items, nextCursor: paged.nextCursor, serverTime: new Date().toISOString() };
+    const limit = Math.min(100, Math.max(1, Number(q.limit ?? 100)));
+    const allItems = members.map((member) => {
+      const owner = playerMap.get(member.playerId);
+      if (!owner) return null;
+      return {
+        publicId: owner.publicId,
+        nickname: owner.nickname,
+        level: owner.level,
+        avatar: { id: owner.avatarId || 'moonfall-scout', name: owner.avatarId || 'moonfall-scout', imagePath: `/api/avatars/${owner.avatarId || 'moonfall-scout'}/image`, isActive: true },
+        reincarnationRound: 0,
+        role: member.role,
+        joinedAt: member.joinedAt.toISOString(),
+        currentBiomeId: owner.currentBiomeId,
+        nameStyle: { mode: owner.nameStyleMode, colors: owner.nameStyleColors ?? [], angle: owner.nameStyleAngle ?? undefined },
+        lifetimeContribution: Number(member.totalDonatedGold ?? 0) + Number(member.totalTaxContributed ?? 0),
+      };
+    }).filter(Boolean);
+    const paged = paginateSlice(allItems as any[], q.cursor, limit);
+    return { members: paged.items, nextCursor: paged.nextCursor, serverTime: new Date().toISOString() };
   });
 
-  app.get('/api/guilds/:publicId/tournament-history', async (req, reply) => { await requireAuth(req, reply); return { items: [], nextCursor: null, serverTime: new Date().toISOString() }; });
-  app.get('/api/guilds/:publicId/trophies', async (req, reply) => { await requireAuth(req, reply); return { trophies: [], items: [], serverTime: new Date().toISOString() }; });
-  app.get('/api/guilds/me/activities', async (req, reply) => { await requireAuth(req, reply); return { activities: [], items: [], nextCursor: null, serverTime: new Date().toISOString() }; });
+  app.get('/api/guilds/:publicId/tournament-history', async (req, reply) => {
+    await requireAuth(req, reply);
+    const q = (req.query ?? {}) as any;
+    const limit = Math.min(100, Math.max(1, Number(q.limit ?? 20)));
+    const offset = parseOffsetCursor(q.cursor);
+    const publicId = Number((req.params as any).publicId);
+    const guilds = await db.select().from(schema.guilds);
+    const guild = guilds.find((item) => guildNumericId(item.id) === publicId);
+    if (!guild) throw new AppError('GUILD_NOT_FOUND', '公会不存在。', 404);
+    const rawRows = await db.select({
+      tournamentId: schema.tournaments.id,
+      sequence: schema.tournaments.sequence,
+      biomeId: schema.tournaments.biomeId,
+      targets: schema.tournaments.targets,
+      groupConfigs: schema.tournaments.groupConfigs,
+      endAt: schema.tournaments.endAt,
+      status: schema.tournaments.status,
+      groupId: schema.tournamentRegistrations.groupId,
+      rank: schema.tournamentRegistrations.rank,
+      score: schema.tournamentRegistrations.score,
+      trophyType: schema.tournamentRegistrations.trophyType,
+    }).from(schema.tournamentRegistrations)
+      .innerJoin(schema.tournaments, eq(schema.tournaments.id, schema.tournamentRegistrations.tournamentId))
+      .where(and(eq(schema.tournamentRegistrations.guildId, guild.id), eq(schema.tournaments.type, 'guild'), sql`${schema.tournaments.endAt} <= now()`))
+      .orderBy(desc(schema.tournaments.startAt), asc(schema.tournamentRegistrations.groupId)).limit(limit + 1).offset(offset);
+    const { items: pageRows, nextCursor } = finalizePage(rawRows, offset, limit);
+    const tournamentIds = [...new Set(pageRows.map((row) => row.tournamentId))];
+    const [trophyRows, catchStats] = await Promise.all([
+      tournamentIds.length
+        ? db.select().from(schema.guildTrophies).where(and(eq(schema.guildTrophies.guildId, guild.id), inArray(schema.guildTrophies.tournamentId, tournamentIds)))
+        : Promise.resolve([] as typeof schema.guildTrophies.$inferSelect[]),
+      tournamentIds.length
+        ? db.select({
+            tournamentId: schema.tournamentCatchEvents.tournamentId,
+            groupId: schema.tournamentCatchEvents.groupId,
+            fishId: schema.tournamentCatchEvents.fishId,
+            quantity: sql<number>`sum(${schema.tournamentCatchEvents.quantity})::int`,
+          }).from(schema.tournamentCatchEvents).where(and(
+            eq(schema.tournamentCatchEvents.guildId, guild.id),
+            inArray(schema.tournamentCatchEvents.tournamentId, tournamentIds),
+          )).groupBy(schema.tournamentCatchEvents.tournamentId, schema.tournamentCatchEvents.groupId, schema.tournamentCatchEvents.fishId)
+        : Promise.resolve([] as Array<{ tournamentId: string; groupId: string | null; fishId: string; quantity: number }>),
+    ]);
+    const catchByTournamentGroup = new Map<string, Map<string, number>>();
+    for (const stat of catchStats) {
+      const k = `${stat.tournamentId}:${stat.groupId ?? 'legacy'}`;
+      const inner = catchByTournamentGroup.get(k) ?? new Map<string, number>();
+      inner.set(stat.fishId, Number(stat.quantity));
+      catchByTournamentGroup.set(k, inner);
+    }
+    const items = pageRows.map((row) => {
+      const gId = row.groupId ?? 'map-1-a';
+      const configs = resolveGroupConfigs({ type: 'guild', biomeId: row.biomeId, targets: row.targets as any, groupConfigs: row.groupConfigs as any });
+      const cfg = configs[gId] ?? configs['map-1-a'] ?? Object.values(configs)[0];
+      const rawTargets = cfg?.targets ?? (row.targets as Array<{ fishId: string; rarity: string; pointsPerFish: number }>) ?? [];
+      const caught = catchByTournamentGroup.get(`${row.tournamentId}:${gId}`) ?? catchByTournamentGroup.get(`${row.tournamentId}:legacy`) ?? new Map<string, number>();
+      const matchedTrophy = trophyRows.find((tr) => tr.tournamentId === row.tournamentId && (!tr.groupId || tr.groupId === gId));
+      return {
+        tournamentId: row.tournamentId,
+        groupId: gId,
+        groupName: null,
+        sequence: row.sequence,
+        biomeId: cfg?.biomeId ?? row.biomeId,
+        endAt: row.endAt.toISOString(),
+        guildScore: Number(row.score ?? 0),
+        rank: row.rank ?? null,
+        outcome: row.status === 'canceled' ? 'canceled' : row.status === 'active' ? 'finalizing' : row.score >= 10 ? 'awarded' : 'not_qualified',
+        trophyType: row.trophyType ?? matchedTrophy?.trophyId ?? null,
+        targets: rawTargets.map((tg) => ({ fishId: tg.fishId, rarity: tg.rarity, pointsPerFish: tg.pointsPerFish, caughtQuantity: caught.get(tg.fishId) ?? 0 })),
+      };
+    });
+    return { items, nextCursor, serverTime: new Date().toISOString() };
+  });
+  app.get('/api/guilds/:publicId/trophies', async (req, reply) => {
+    await requireAuth(req, reply);
+    const publicId = Number((req.params as any).publicId);
+    const guilds = await db.select().from(schema.guilds);
+    const guild = guilds.find((item) => guildNumericId(item.id) === publicId);
+    if (!guild) throw new AppError('GUILD_NOT_FOUND', '公会不存在。', 404);
+    const definitions = [
+      { type: 'diamond', bonusPerTrophy: 20 },
+      { type: 'platinum', bonusPerTrophy: 16 },
+      { type: 'gold', bonusPerTrophy: 12 },
+      { type: 'silver', bonusPerTrophy: 8 },
+      { type: 'bronze', bonusPerTrophy: 4 },
+      { type: 'participation', bonusPerTrophy: 0 },
+    ];
+    const rows = await db.select().from(schema.guildTrophies).where(eq(schema.guildTrophies.guildId, guild.id));
+    const counts = Object.fromEntries(definitions.map((definition) => [definition.type, rows.filter((r) => r.trophyId === definition.type).length]));
+    const trophies = definitions.map((definition) => ({ ...definition, count: counts[definition.type], totalBonus: counts[definition.type] * definition.bonusPerTrophy }));
+    const totalStatBonus = trophies.reduce((sum, t) => sum + t.totalBonus, 0);
+    return { trophies, items: [], counts, totalStatBonus, serverTime: new Date().toISOString() };
+  });
+  app.get('/api/guilds/me/activities', async (req, reply) => {
+    const player = await requireAuth(req, reply);
+    const membership = (await db.select().from(schema.guildMembers).where(eq(schema.guildMembers.playerId, player.id)))[0];
+    if (!membership) return { activities: [], nextCursor: null, serverTime: new Date().toISOString() };
+    const q = (req.query ?? {}) as any;
+    const limit = Math.min(100, Math.max(1, Number(q.limit ?? 50)));
+    const offset = parseOffsetCursor(q.cursor);
+    const rows = await db.select().from(schema.guildActivities)
+      .where(eq(schema.guildActivities.guildId, membership.guildId))
+      .orderBy(desc(schema.guildActivities.occurredAt), asc(schema.guildActivities.id))
+      .limit(limit + 1).offset(offset);
+    const { items: pageRows, nextCursor } = finalizePage(rows, offset, limit);
+    const playerIds = [...new Set(pageRows.flatMap((row) => [row.actorPlayerId, row.targetPlayerId].filter(Boolean) as string[]))];
+    const playerRows = playerIds.length
+      ? await db.select({ id: schema.players.id, nickname: schema.players.nickname }).from(schema.players).where(inArray(schema.players.id, playerIds))
+      : [];
+    const nameMap = new Map(playerRows.map((p) => [p.id, p.nickname]));
+    return {
+      activities: pageRows.map((row) => ({
+        id: row.id,
+        type: row.type,
+        actorNickname: row.actorPlayerId ? nameMap.get(row.actorPlayerId) ?? null : null,
+        targetNickname: row.targetPlayerId ? nameMap.get(row.targetPlayerId) ?? null : null,
+        data: row.data ?? {},
+        occurredAt: row.occurredAt.toISOString(),
+      })),
+      nextCursor,
+      serverTime: new Date().toISOString(),
+    };
+  });
 
   app.post('/api/guilds/me/applications/:applicationId/approve', async (req, reply) => {
     const player = await requireAuth(req, reply);
@@ -680,9 +865,13 @@ export async function registerSocialRoutes(app: FastifyInstance) {
       eq(schema.guildApplications.guildId, membership.guildId),
     )))[0];
     if (!application) throw new AppError('APPLICATION_NOT_FOUND', '申请不存在。');
+    const approveCapacity = await guildMemberCapacity(membership.guildId);
+    const approveMemberCount = await db.select({ count: sql<number>`count(*)::int` }).from(schema.guildMembers).where(eq(schema.guildMembers.guildId, membership.guildId));
+    if (Number(approveMemberCount[0]?.count ?? 0) >= approveCapacity) throw new AppError('GUILD_FULL', '公会成员已满。');
     await db.transaction(async (tx) => {
       await tx.update(schema.guildApplications).set({ status: 'approved', reviewedAt: new Date() }).where(eq(schema.guildApplications.id, application.id));
       await tx.insert(schema.guildMembers).values({ guildId: membership.guildId, playerId: application.playerId, role: 'member' }).onConflictDoNothing();
+      await logGuildActivity(tx, membership.guildId, 'application_approved', { actorId: player.id, targetId: application.playerId });
     });
     return { success: true, applicationId: application.id, status: 'approved', serverTime: new Date().toISOString() };
   });
@@ -744,6 +933,7 @@ export async function registerSocialRoutes(app: FastifyInstance) {
     if ((rankOrder[caller.role] ?? 0) <= (rankOrder[target.role] ?? 0)) {
       throw new AppError('PERMISSION_DENIED', '权限不足，无法移出该成员。');
     }
+    await logGuildActivity(db, caller.guildId, 'member_kicked', { actorId: player.id, targetId });
     await db.delete(schema.guildMembers).where(and(
       eq(schema.guildMembers.guildId, caller.guildId),
       eq(schema.guildMembers.playerId, targetId),
@@ -786,6 +976,7 @@ export async function registerSocialRoutes(app: FastifyInstance) {
           guildId: membership.guildId, type: biomeId, isActive: true, startsAt: new Date(now), endsAt, purchasedUnits: units,
         });
       }
+      await logGuildActivity(tx, membership.guildId, 'boost_activated', { actorId: player.id, data: { units } });
       // Immediately sync running fishing run snapshots for guild members on this biome
       const memberRows = await tx.select({ playerId: schema.guildMembers.playerId }).from(schema.guildMembers).where(eq(schema.guildMembers.guildId, membership.guildId));
       const memberIds = memberRows.map((m) => m.playerId);
@@ -874,20 +1065,24 @@ export async function registerSocialRoutes(app: FastifyInstance) {
   });
 
   // ============ PARTY BOATS ============
-  app.get('/api/party-boats/crowdfundings/current', async (req, reply) => {
-    const player = await requireAuth(req, reply);
-    const member = (await db.select().from(schema.partyBoatMembers).where(eq(schema.partyBoatMembers.playerId, player.id)))[0];
+  async function buildCrowdfundingState(playerId: string) {
+    const member = (await db.select().from(schema.partyBoatMembers).where(eq(schema.partyBoatMembers.playerId, playerId)))[0];
     const boat = member ? (await db.select().from(schema.partyBoats).where(eq(schema.partyBoats.id, member.boatId)))[0] : null;
-    return { current: boat?.status === 'funding' ? await currentCrowdfunding(boat.id) : null, expansion: null, disbandVote: null, serverTime: new Date().toISOString() };
-  });
+    return {
+      current: boat?.status === 'funding' ? await currentCrowdfunding(boat.id) : null,
+      expansion: null,
+      disbandVote: null,
+      serverTime: new Date().toISOString(),
+    };
+  }
 
-  app.get('/api/party-boats/overview', async (req, reply) => {
-    const player = await requireAuth(req, reply);
-    const [defs, myBoat] = await Promise.all([
+  async function buildPartyBoatOverview(playerId: string) {
+    const [playerRows, defs, myBoat] = await Promise.all([
+      db.select().from(schema.players).where(eq(schema.players.id, playerId)),
       db.select().from(schema.boatDefinitions).orderBy(schema.boatDefinitions.orderIndex),
-      db.select().from(schema.partyBoatMembers).innerJoin(schema.partyBoats, eq(schema.partyBoatMembers.boatId, schema.partyBoats.id)).where(eq(schema.partyBoatMembers.playerId, player.id)),
+      db.select().from(schema.partyBoatMembers).innerJoin(schema.partyBoats, eq(schema.partyBoatMembers.boatId, schema.partyBoats.id)).where(eq(schema.partyBoatMembers.playerId, playerId)),
     ]);
-    const activeBoats = await db.select().from(schema.partyBoats).where(eq(schema.partyBoats.status, 'active'));
+    const player = playerRows[0];
     const boat = myBoat[0]?.party_boats ?? null;
     let myBoatOut = null;
     if (boat) {
@@ -918,8 +1113,10 @@ export async function registerSocialRoutes(app: FastifyInstance) {
         maximumPartyBonusBasisPoints: d.crewExperienceBonusBasisPoints,
         imagePath: d.imagePath || '/party-boats/reedwake-dinghy.webp',
       })),
-      gold: player.gold,
-      relics: player.relics,
+      gold: Number(player?.gold ?? 0),
+      relics: Number(player?.relics ?? 0),
+      fragments: Number(player?.fragments ?? 0),
+      crossBiomeXpCatalog: CROSS_BIOME_XP_TIERS,
       nextRenameRelicCost: null,
       ownership: myBoatOut ? {
         id: myBoatOut.id,
@@ -935,6 +1132,10 @@ export async function registerSocialRoutes(app: FastifyInstance) {
         maintenanceDueAt: myBoatOut.maintenanceDueAt,
         isPermanent: myBoatOut.isPermanent,
         treasuryGold: boat?.treasuryGold ?? 0,
+        treasuryRelics: boat?.treasuryRelics ?? 0,
+        treasuryFragments: boat?.treasuryFragments ?? 0,
+        crossBiomeXpEndsAt: boat?.crossBiomeXpEndsAt?.toISOString() ?? null,
+        isCrossBiomeXpActive: !!(boat?.crossBiomeXpEndsAt && boat.crossBiomeXpEndsAt > new Date()),
         recycleGold: Math.floor((defs.find((item) => item.id === myBoatOut.boatDefinitionId)?.permanentPriceGold ?? 0) * 0.5),
       } : null,
       party: {
@@ -947,15 +1148,27 @@ export async function registerSocialRoutes(app: FastifyInstance) {
         boatName: myBoatOut?.boatName ?? null,
         visibility: myBoatOut?.visibility ?? null,
         boatBiomeId: myBoatOut?.biomeId ?? null,
+        crossBiomeXpEndsAt: boat?.crossBiomeXpEndsAt?.toISOString() ?? null,
+        isCrossBiomeXpActive: !!(boat?.crossBiomeXpEndsAt && boat.crossBiomeXpEndsAt > new Date()),
         rentalEndsAt: myBoatOut?.rentalEndsAt ?? null,
         maintenanceDueAt: myBoatOut?.maintenanceDueAt ?? null,
         rosterVersion: null,
         biomeVersion: null,
         identityVersion: null,
       },
-      crew: boat ? await buildCrewSnapshot(boat, defs, player.id) : null,
+      crew: boat ? await buildCrewSnapshot(boat, defs, playerId) : null,
       serverTime: new Date().toISOString(),
     };
+  }
+
+  app.get('/api/party-boats/crowdfundings/current', async (req, reply) => {
+    const player = await requireAuth(req, reply);
+    return buildCrowdfundingState(player.id);
+  });
+
+  app.get('/api/party-boats/overview', async (req, reply) => {
+    const player = await requireAuth(req, reply);
+    return buildPartyBoatOverview(player.id);
   });
 
   app.post('/api/party-boats/rent', async (req, reply) => {
@@ -980,10 +1193,15 @@ export async function registerSocialRoutes(app: FastifyInstance) {
       upkeepPaidAt: new Date(),
     }).returning())[0];
     await db.transaction(async (tx) => {
-      await tx.update(schema.players).set({ gold: sql`${schema.players.gold} - ${cost}` }).where(eq(schema.players.id, player.id));
+      // 安全修复：事务内原子扣款，防止并发请求把金币扣成负数
+      const [debited] = await tx.update(schema.players)
+        .set({ gold: sql`${schema.players.gold} - ${cost}` })
+        .where(and(eq(schema.players.id, player.id), sql`${schema.players.gold} >= ${cost}`))
+        .returning({ id: schema.players.id });
+      if (!debited) throw new AppError('INSUFFICIENT_GOLD', '金币不足。');
       await tx.insert(schema.partyBoatMembers).values({ boatId: boat.id, playerId: player.id, role: 'captain' });
     });
-    return { success: true, boat: { id: boat.id, name: boat.name, joinCode: boat.joinCode } };
+    return buildPartyBoatOverview(player.id);
   });
 
   app.post('/api/party-boats/launch', async (req, reply) => {
@@ -1004,10 +1222,15 @@ export async function registerSocialRoutes(app: FastifyInstance) {
       upkeepPaidAt: new Date(),
     }).returning())[0];
     await db.transaction(async (tx) => {
-      await tx.update(schema.players).set({ gold: sql`${schema.players.gold} - ${def.permanentPriceGold}` }).where(eq(schema.players.id, player.id));
+      // 安全修复：事务内原子扣款，防止并发请求把金币扣成负数
+      const [debited] = await tx.update(schema.players)
+        .set({ gold: sql`${schema.players.gold} - ${def.permanentPriceGold}` })
+        .where(and(eq(schema.players.id, player.id), sql`${schema.players.gold} >= ${def.permanentPriceGold}`))
+        .returning({ id: schema.players.id });
+      if (!debited) throw new AppError('INSUFFICIENT_GOLD', '金币不足。');
       await tx.insert(schema.partyBoatMembers).values({ boatId: boat.id, playerId: player.id, role: 'captain' });
     });
-    return { success: true, boat: { id: boat.id, name: boat.name, joinCode: boat.joinCode } };
+    return buildPartyBoatOverview(player.id);
   });
 
   app.post('/api/party-boats/purchase', async (req, reply) => {
@@ -1025,10 +1248,15 @@ export async function registerSocialRoutes(app: FastifyInstance) {
       maintenanceDueAt: new Date(Date.now() + 14 * 24 * 3600 * 1000), upkeepPaidAt: new Date(),
     }).returning())[0];
     await db.transaction(async (tx) => {
-      await tx.update(schema.players).set({ gold: sql`${schema.players.gold} - ${def.permanentPriceGold}` }).where(eq(schema.players.id, player.id));
+      // 安全修复：事务内原子扣款，防止并发请求把金币扣成负数
+      const [debited] = await tx.update(schema.players)
+        .set({ gold: sql`${schema.players.gold} - ${def.permanentPriceGold}` })
+        .where(and(eq(schema.players.id, player.id), sql`${schema.players.gold} >= ${def.permanentPriceGold}`))
+        .returning({ id: schema.players.id });
+      if (!debited) throw new AppError('INSUFFICIENT_GOLD', '金币不足。');
       await tx.insert(schema.partyBoatMembers).values({ boatId: boat.id, playerId: player.id, role: 'captain' });
     });
-    return { success: true, boat: { id: boat.id, name: boat.name, joinCode: boat.joinCode } };
+    return buildPartyBoatOverview(player.id);
   });
 
   app.post('/api/party-boats/recycle', async (req, reply) => {
@@ -1036,13 +1264,15 @@ export async function registerSocialRoutes(app: FastifyInstance) {
     const member = (await db.select().from(schema.partyBoatMembers).where(eq(schema.partyBoatMembers.playerId, player.id)))[0];
     if (!member || member.role !== 'captain') throw new AppError('NOT_CAPTAIN', '只有船长可以回收船只。');
     const boat = (await db.select().from(schema.partyBoats).where(eq(schema.partyBoats.id, member.boatId)))[0];
+    // 安全修复：租用的船只不能回收变现，否则“低价租船→按永久价50%回收”可无限刷金币。
+    if (!boat.isPermanent) throw new AppError('RENTAL_BOAT_NOT_RECYCLABLE', '租用的船只不能回收，请使用退租。');
     const def = (await db.select().from(schema.boatDefinitions).where(eq(schema.boatDefinitions.id, boat.boatDefinitionId)))[0];
     const refund = Math.floor((def?.permanentPriceGold ?? 0) * 0.5);
     await db.transaction(async (tx) => {
       await tx.update(schema.players).set({ gold: sql`${schema.players.gold} + ${refund}` }).where(eq(schema.players.id, player.id));
       await tx.delete(schema.partyBoats).where(eq(schema.partyBoats.id, boat.id));
     });
-    return { success: true, refundGold: refund };
+    return buildPartyBoatOverview(player.id);
   });
 
   app.post('/api/party-boats/visibility', async (req, reply) => {
@@ -1051,7 +1281,7 @@ export async function registerSocialRoutes(app: FastifyInstance) {
     const member = (await db.select().from(schema.partyBoatMembers).where(eq(schema.partyBoatMembers.playerId, player.id)))[0];
     if (!member || member.role !== 'captain') throw new AppError('NOT_CAPTAIN', '只有船长可以修改可见性。');
     await db.update(schema.partyBoats).set({ visibility }).where(eq(schema.partyBoats.id, member.boatId));
-    return { success: true, visibility };
+    return buildPartyBoatOverview(player.id);
   });
 
   app.post('/api/party-boats/name', async (req, reply) => {
@@ -1060,7 +1290,7 @@ export async function registerSocialRoutes(app: FastifyInstance) {
     const member = (await db.select().from(schema.partyBoatMembers).where(eq(schema.partyBoatMembers.playerId, player.id)))[0];
     if (!member || member.role !== 'captain') throw new AppError('NOT_CAPTAIN', '只有船长可以修改船名。');
     await db.update(schema.partyBoats).set({ name }).where(eq(schema.partyBoats.id, member.boatId));
-    return { success: true, name };
+    return buildPartyBoatOverview(player.id);
   });
 
   app.post('/api/party-boats/join-code/rotate', async (req, reply) => {
@@ -1069,7 +1299,7 @@ export async function registerSocialRoutes(app: FastifyInstance) {
     if (!member || member.role !== 'captain') throw new AppError('NOT_CAPTAIN', '只有船长可以轮换邀请码。');
     const joinCode = genCode();
     await db.update(schema.partyBoats).set({ joinCode }).where(eq(schema.partyBoats.id, member.boatId));
-    return { success: true, joinCode };
+    return buildPartyBoatOverview(player.id);
   });
 
   app.post('/api/party-boats/rental/end', async (req, reply) => {
@@ -1077,7 +1307,7 @@ export async function registerSocialRoutes(app: FastifyInstance) {
     const member = (await db.select().from(schema.partyBoatMembers).where(eq(schema.partyBoatMembers.playerId, player.id)))[0];
     if (!member || member.role !== 'captain') throw new AppError('NOT_CAPTAIN', '只有船长可以退租。');
     await db.delete(schema.partyBoats).where(eq(schema.partyBoats.id, member.boatId));
-    return { success: true };
+    return buildPartyBoatOverview(player.id);
   });
 
   app.post('/api/party-boats/rental/buyout', async (req, reply) => {
@@ -1093,7 +1323,7 @@ export async function registerSocialRoutes(app: FastifyInstance) {
       isPermanent: true, rentalEndsAt: null,
       maintenanceDueAt: new Date(Date.now() + 14 * 24 * 3600 * 1000), upkeepPaidAt: new Date(),
     }).where(eq(schema.partyBoats.id, boat.id));
-    return { success: true };
+    return buildPartyBoatOverview(player.id);
   });
 
   app.post('/api/party-boats/current-biome', async (req, reply) => {
@@ -1327,7 +1557,96 @@ export async function registerSocialRoutes(app: FastifyInstance) {
 
   app.get('/api/party-boats/public', async (req, reply) => {
     await requireAuth(req, reply);
-    return { items: [], nextCursor: null, serverTime: new Date().toISOString() };
+    const q = (req.query ?? {}) as any;
+    const limit = Math.min(50, Math.max(1, Number(q.limit ?? 20)));
+    const now = new Date();
+    const [boats, defs, memberRows, players, titleRows, guildRows, guildMemberRows] = await Promise.all([
+      db.select().from(schema.partyBoats).where(and(eq(schema.partyBoats.visibility, 'public'), eq(schema.partyBoats.status, 'active'))),
+      db.select().from(schema.boatDefinitions),
+      db.select().from(schema.partyBoatMembers),
+      db.select().from(schema.players),
+      db.select().from(schema.titles),
+      db.select().from(schema.guilds),
+      db.select().from(schema.guildMembers),
+    ]);
+    const defMap = new Map(defs.map((d) => [d.id, d]));
+    const playerMap = new Map(players.map((p) => [p.id, p]));
+    const titleMap = new Map(titleRows.map((t) => [t.id, t]));
+    const guildTagById = new Map(guildRows.map((g) => [g.id, g.tag]));
+    const guildTagByPlayer = new Map(guildMemberRows.map((gm) => [gm.playerId, guildTagById.get(gm.guildId) ?? null]));
+    const memberCountByBoat = new Map<string, number>();
+    for (const m of memberRows) {
+      memberCountByBoat.set(m.boatId, (memberCountByBoat.get(m.boatId) ?? 0) + 1);
+    }
+
+    const openBoats = boats
+      .map((boat) => {
+        const def = defMap.get(boat.boatDefinitionId);
+        const capacity = def?.capacity ?? 3;
+        const memberCount = memberCountByBoat.get(boat.id) ?? 0;
+        if (!isPartyBoatJoinablePublic({
+          visibility: boat.visibility,
+          status: boat.status,
+          isPermanent: boat.isPermanent,
+          rentalEndsAt: boat.rentalEndsAt,
+          maintenanceDueAt: boat.maintenanceDueAt,
+          memberCount,
+          capacity,
+        }, now)) {
+          return null;
+        }
+        const captain = playerMap.get(boat.captainId);
+        const title = captain?.equippedTitleId ? titleMap.get(captain.equippedTitleId) : null;
+        const maximumPartyBonusBasisPoints = def?.crewExperienceBonusBasisPoints ?? (Math.max(1, capacity - 1) * 500);
+        return {
+          id: boat.id,
+          name: boat.name,
+          boatDefinitionId: boat.boatDefinitionId,
+          currentBiomeId: boat.biomeId,
+          memberCount,
+          capacity,
+          maximumPartyBonusBasisPoints,
+          source: boat.isPermanent ? 'owned' : 'rented',
+          rentalEndsAt: boat.rentalEndsAt?.toISOString() ?? null,
+          maintenanceDueAt: boat.maintenanceDueAt?.toISOString() ?? null,
+          crossBiomeXpEndsAt: boat.crossBiomeXpEndsAt?.toISOString() ?? null,
+          isCrossBiomeXpActive: !!(boat.crossBiomeXpEndsAt && boat.crossBiomeXpEndsAt > now),
+          _createdAtMs: boat.createdAt.getTime(),
+          captain: {
+            publicId: captain?.publicId ?? 0,
+            nickname: captain?.nickname ?? '未知船长',
+            guildTag: captain ? (guildTagByPlayer.get(captain.id) ?? null) : null,
+            level: captain?.level ?? 0,
+            avatar: {
+              id: captain?.avatarId ?? 'moonfall-scout',
+              name: captain?.avatarId ?? 'moonfall-scout',
+              imagePath: `/api/avatars/${captain?.avatarId ?? 'moonfall-scout'}/image`,
+              isActive: true,
+            },
+            equippedTitle: title ? {
+              id: title.id,
+              name: title.name,
+              imagePath: title.imagePath,
+              description: title.description,
+            } : null,
+            nameStyle: {
+              mode: captain?.nameStyleMode ?? 'default',
+              colors: captain?.nameStyleColors ?? [],
+              angle: captain?.nameStyleAngle ?? undefined,
+            },
+          },
+        };
+      })
+      .filter((item): item is NonNullable<typeof item> => item !== null)
+      .sort((a, b) =>
+        b.maximumPartyBonusBasisPoints - a.maximumPartyBonusBasisPoints
+        || b.memberCount - a.memberCount
+        || b._createdAtMs - a._createdAtMs,
+      )
+      .map(({ _createdAtMs, ...rest }) => rest);
+
+    const paged = paginateSlice(openBoats, q.cursor, limit);
+    return { items: paged.items, nextCursor: paged.nextCursor, serverTime: now.toISOString() };
   });
 
   app.get('/api/party-boats/invitations', async (req, reply) => {
@@ -1341,7 +1660,7 @@ export async function registerSocialRoutes(app: FastifyInstance) {
     const q = String((req.query as any)?.q ?? '').trim();
     if (q.length < 2) return { items: [], serverTime: new Date().toISOString() };
     const rows = await db.select().from(schema.players).where(sql`(${schema.players.nickname} ilike ${'%' + q + '%'} OR CAST(${schema.players.publicId} AS text) = ${q})`).limit(10);
-    return { items: rows.filter((row) => row.id !== player.id).map((row) => ({ publicId: row.publicId, nickname: row.nickname, level: row.level, guildTag: null, equippedTitle: null, nameStyle: { mode: row.nameStyleMode, colors: row.nameStyleColors ?? [], angle: row.nameStyleAngle ?? undefined } })), serverTime: new Date().toISOString() };
+    return { items: rows.filter((row) => row.id !== player.id).map((row) => ({ publicId: row.publicId, nickname: row.nickname, level: row.level, guildTag: null, avatar: { id: row.avatarId || 'moonfall-scout', name: row.avatarId || 'moonfall-scout', imagePath: `/api/avatars/${row.avatarId || 'moonfall-scout'}/image`, isActive: true }, equippedTitle: null, nameStyle: { mode: row.nameStyleMode, colors: row.nameStyleColors ?? [], angle: row.nameStyleAngle ?? undefined } })), serverTime: new Date().toISOString() };
   });
 
   app.post('/api/party-boats/invitations', async (req, reply) => {
@@ -1353,7 +1672,7 @@ export async function registerSocialRoutes(app: FastifyInstance) {
     if (!member || member.role !== 'captain') throw new AppError('NOT_CAPTAIN', '只有船长可以邀请玩家。');
     const existing = await db.select().from(schema.partyBoatInvitations).where(and(eq(schema.partyBoatInvitations.boatId, member.boatId), eq(schema.partyBoatInvitations.playerId, invitee.id)));
     if (!existing.length) await db.insert(schema.partyBoatInvitations).values({ boatId: member.boatId, playerId: invitee.id });
-    return { success: true };
+    return buildPartyBoatOverview(player.id);
   });
 
   for (const action of ['accept', 'reject', 'cancel'] as const) {
@@ -1373,7 +1692,7 @@ export async function registerSocialRoutes(app: FastifyInstance) {
       } else {
         await db.delete(schema.partyBoatInvitations).where(eq(schema.partyBoatInvitations.id, invitation.id));
       }
-      return { success: true };
+      return buildPartyBoatOverview(player.id);
     });
   }
 
@@ -1409,11 +1728,16 @@ export async function registerSocialRoutes(app: FastifyInstance) {
       joinCode: genCode(), crowdfundingGold: participantGold, crowdfundingTarget: def.permanentPriceGold,
     }).returning())[0];
     await db.transaction(async (tx) => {
-      await tx.update(schema.players).set({ gold: sql`${schema.players.gold} - ${participantGold}` }).where(eq(schema.players.id, player.id));
+      // 安全修复：事务内原子扣款，防止并发发起合建把金币扣成负数
+      const [debited] = await tx.update(schema.players)
+        .set({ gold: sql`${schema.players.gold} - ${participantGold}` })
+        .where(and(eq(schema.players.id, player.id), sql`${schema.players.gold} >= ${participantGold}`))
+        .returning({ id: schema.players.id });
+      if (!debited) throw new AppError('INSUFFICIENT_GOLD', '金币不足。');
       await tx.insert(schema.partyBoatMembers).values({ boatId: boat.id, playerId: player.id, role: 'captain' });
       await tx.insert(schema.partyBoatCrowdfundingContributions).values({ boatId: boat.id, playerId: player.id, gold: participantGold });
     });
-    return { success: true, crowdfunding: await currentCrowdfunding(boat.id), serverTime: new Date().toISOString() };
+    return { overview: await buildPartyBoatOverview(player.id), crowdfunding: await buildCrowdfundingState(player.id) };
   });
 
   app.post('/api/party-boats/crowdfundings/current/cancel', async (req, reply) => {
@@ -1429,16 +1753,16 @@ export async function registerSocialRoutes(app: FastifyInstance) {
       }
       await tx.delete(schema.partyBoats).where(eq(schema.partyBoats.id, boat.id));
     });
-    return { success: true, current: null, expansion: null, disbandVote: null, serverTime: new Date().toISOString() };
+    return { overview: await buildPartyBoatOverview(player.id), crowdfunding: await buildCrowdfundingState(player.id) };
   });
 
   app.post('/api/party-boats/crowdfundings/current/disband-vote', async (req, reply) => {
-    await requireAuth(req, reply);
-    return { success: true, current: null, expansion: null, disbandVote: null, serverTime: new Date().toISOString() };
+    const player = await requireAuth(req, reply);
+    return { overview: await buildPartyBoatOverview(player.id), crowdfunding: await buildCrowdfundingState(player.id) };
   });
   app.post('/api/party-boats/crowdfundings/current/upgrade', async (req, reply) => {
-    await requireAuth(req, reply);
-    return { success: true, current: null, expansion: null, disbandVote: null, serverTime: new Date().toISOString() };
+    const player = await requireAuth(req, reply);
+    return { overview: await buildPartyBoatOverview(player.id), crowdfunding: await buildCrowdfundingState(player.id) };
   });
 
   app.post('/api/party-boats/crowdfundings/:crowdfundingId/join', async (req, reply) => {
@@ -1452,20 +1776,30 @@ export async function registerSocialRoutes(app: FastifyInstance) {
     const existing = (await db.select().from(schema.partyBoatMembers).where(eq(schema.partyBoatMembers.playerId, player.id)))[0];
     if (existing) throw new AppError('ALREADY_IN_PARTY', '你已在船队中。');
     await db.transaction(async (tx) => {
-      await tx.update(schema.players).set({ gold: sql`${schema.players.gold} - ${participantGold}` }).where(eq(schema.players.id, player.id));
+      // 安全修复：事务内原子扣款，防止并发参与合建把金币扣成负数
+      const [debited] = await tx.update(schema.players)
+        .set({ gold: sql`${schema.players.gold} - ${participantGold}` })
+        .where(and(eq(schema.players.id, player.id), sql`${schema.players.gold} >= ${participantGold}`))
+        .returning({ id: schema.players.id });
+      if (!debited) throw new AppError('INSUFFICIENT_GOLD', '金币不足。');
       await tx.update(schema.partyBoats).set({ crowdfundingGold: sql`${schema.partyBoats.crowdfundingGold} + ${participantGold}` }).where(eq(schema.partyBoats.id, boat.id));
       await tx.insert(schema.partyBoatMembers).values({ boatId: boat.id, playerId: player.id, role: 'crew' });
       await tx.insert(schema.partyBoatCrowdfundingContributions).values({ boatId: boat.id, playerId: player.id, gold: participantGold });
     });
     const count = (await db.select().from(schema.partyBoatMembers).where(eq(schema.partyBoatMembers.boatId, boat.id))).length;
     if (count >= (def?.capacity ?? 3)) await db.update(schema.partyBoats).set({ status: 'active', isPermanent: true, maintenanceDueAt: new Date(Date.now() + 14 * 86400_000) }).where(eq(schema.partyBoats.id, boat.id));
-    return { success: true, serverTime: new Date().toISOString() };
+    return { overview: await buildPartyBoatOverview(player.id), crowdfunding: await buildCrowdfundingState(player.id) };
   });
 
   app.post('/api/party-boats/public/:boatId/join', async (req, reply) => {
     const player = await requireAuth(req, reply);
     const boat = (await db.select().from(schema.partyBoats).where(eq(schema.partyBoats.id, String((req.params as any).boatId))))[0];
     if (!boat || boat.visibility !== 'public' || boat.status !== 'active') throw new AppError('BOAT_NOT_FOUND', '公开船只不存在。');
+    const nowJoin = new Date();
+    const boatExpired = boat.isPermanent
+      ? (!!boat.maintenanceDueAt && boat.maintenanceDueAt <= nowJoin)
+      : (!!boat.rentalEndsAt && boat.rentalEndsAt <= nowJoin);
+    if (boatExpired) throw new AppError('BOAT_INACTIVE', '该船只已到期或待保养，暂不可加入。');
     const existingSelf = await db.select().from(schema.partyBoatMembers).where(eq(schema.partyBoatMembers.playerId, player.id));
     if (existingSelf.length) throw new AppError('ALREADY_IN_PARTY', '你已在船队中。');
     const [defRows, currentMembers] = await Promise.all([
@@ -1475,10 +1809,10 @@ export async function registerSocialRoutes(app: FastifyInstance) {
     const cap = defRows[0]?.capacity ?? 3;
     if (currentMembers.length >= cap) throw new AppError('BOAT_FULL', '该船只人数已满。');
     await db.insert(schema.partyBoatMembers).values({ boatId: boat.id, playerId: player.id, role: 'crew' }).onConflictDoNothing();
-    return { success: true };
+    return buildPartyBoatOverview(player.id);
   });
 
-  app.patch('/api/party-boats/members/:publicId/role', async (req, reply) => {
+  const updatePartyRoleHandler = async (req: any, reply: any) => {
     const player = await requireAuth(req, reply);
     const captain = (await db.select().from(schema.partyBoatMembers).where(eq(schema.partyBoatMembers.playerId, player.id)))[0];
     if (!captain || captain.role !== 'captain') throw new AppError('NOT_CAPTAIN', '只有船长可以调整身份。');
@@ -1486,8 +1820,10 @@ export async function registerSocialRoutes(app: FastifyInstance) {
     const role = z.enum(['crew', 'helmsman']).parse((req.body as any)?.role);
     if (!target) throw new AppError('PLAYER_NOT_FOUND', '玩家不存在。');
     await db.update(schema.partyBoatMembers).set({ role: role === 'helmsman' ? 'helm' : 'crew' }).where(and(eq(schema.partyBoatMembers.boatId, captain.boatId), eq(schema.partyBoatMembers.playerId, target.id)));
-    return { success: true };
-  });
+    return buildPartyBoatOverview(player.id);
+  };
+  app.patch('/api/party-boats/members/:publicId/role', updatePartyRoleHandler);
+  app.post('/api/party-boats/members/:publicId/role', updatePartyRoleHandler);
 
   app.post('/api/party-boats/members/:publicId/captain', async (req, reply) => {
     const player = await requireAuth(req, reply);
@@ -1495,12 +1831,15 @@ export async function registerSocialRoutes(app: FastifyInstance) {
     if (!captain || captain.role !== 'captain') throw new AppError('NOT_CAPTAIN', '只有船长可以转让。');
     const target = (await db.select().from(schema.players).where(eq(schema.players.publicId, Number((req.params as any).publicId))))[0];
     if (!target) throw new AppError('PLAYER_NOT_FOUND', '玩家不存在。');
+    if (target.id === player.id) throw new AppError('INVALID_TARGET', '不能将船长转让给自己。');
+    const targetMember = (await db.select().from(schema.partyBoatMembers).where(and(eq(schema.partyBoatMembers.boatId, captain.boatId), eq(schema.partyBoatMembers.playerId, target.id))))[0];
+    if (!targetMember) throw new AppError('MEMBER_NOT_FOUND', '目标玩家不在当前船队中。');
     await db.transaction(async (tx) => {
       await tx.update(schema.partyBoatMembers).set({ role: 'crew' }).where(and(eq(schema.partyBoatMembers.boatId, captain.boatId), eq(schema.partyBoatMembers.playerId, player.id)));
       await tx.update(schema.partyBoatMembers).set({ role: 'captain' }).where(and(eq(schema.partyBoatMembers.boatId, captain.boatId), eq(schema.partyBoatMembers.playerId, target.id)));
       await tx.update(schema.partyBoats).set({ captainId: target.id }).where(eq(schema.partyBoats.id, captain.boatId));
     });
-    return { success: true };
+    return buildPartyBoatOverview(player.id);
   });
 
   app.post('/api/party-boats/members/:publicId/remove', async (req, reply) => {
@@ -1510,7 +1849,7 @@ export async function registerSocialRoutes(app: FastifyInstance) {
     const target = (await db.select().from(schema.players).where(eq(schema.players.publicId, Number((req.params as any).publicId))))[0];
     if (!target) throw new AppError('PLAYER_NOT_FOUND', '玩家不存在。');
     await db.delete(schema.partyBoatMembers).where(and(eq(schema.partyBoatMembers.boatId, captain.boatId), eq(schema.partyBoatMembers.playerId, target.id)));
-    return { success: true };
+    return buildPartyBoatOverview(player.id);
   });
 
   app.delete('/api/party-boats/members/:publicId', async (req, reply) => {
@@ -1520,7 +1859,7 @@ export async function registerSocialRoutes(app: FastifyInstance) {
     const target = (await db.select().from(schema.players).where(eq(schema.players.publicId, Number((req.params as any).publicId))))[0];
     if (!target) throw new AppError('PLAYER_NOT_FOUND', '玩家不存在。');
     await db.delete(schema.partyBoatMembers).where(and(eq(schema.partyBoatMembers.boatId, captain.boatId), eq(schema.partyBoatMembers.playerId, target.id)));
-    return { success: true };
+    return buildPartyBoatOverview(player.id);
   });
 
   app.get('/api/party-boats/treasury', async (req, reply) => {
@@ -1528,23 +1867,104 @@ export async function registerSocialRoutes(app: FastifyInstance) {
     const member = (await db.select().from(schema.partyBoatMembers).where(eq(schema.partyBoatMembers.playerId, player.id)))[0];
     const boat = member ? (await db.select().from(schema.partyBoats).where(eq(schema.partyBoats.id, member.boatId)))[0] : null;
     if (!boat) throw new AppError('NOT_IN_PARTY', '你不在船队中。');
-    const [members, players] = await Promise.all([
+    const [members, players, logs] = await Promise.all([
       db.select().from(schema.partyBoatMembers).where(eq(schema.partyBoatMembers.boatId, boat.id)),
       db.select().from(schema.players),
+      db.select().from(schema.partyBoatTreasuryLogs)
+        .where(eq(schema.partyBoatTreasuryLogs.boatId, boat.id))
+        .orderBy(desc(schema.partyBoatTreasuryLogs.createdAt))
+        .limit(200),
     ]);
     const playerMap = new Map(players.map((item) => [item.id, item]));
-    const contributors = members.map((item) => {
-      const row = playerMap.get(item.playerId);
+    const toIdentity = (row: typeof schema.players.$inferSelect | undefined) => ({
+      publicId: row?.publicId ?? 0,
+      nickname: row?.nickname ?? '未知玩家',
+      guildTag: null,
+      level: row?.level ?? 0,
+      avatar: { id: row?.avatarId ?? 'moonfall-scout', name: row?.avatarId ?? 'moonfall-scout', imagePath: `/api/avatars/${row?.avatarId ?? 'moonfall-scout'}/image`, isActive: true },
+      equippedTitle: null,
+      nameStyle: { mode: row?.nameStyleMode ?? 'default', colors: row?.nameStyleColors ?? [], angle: row?.nameStyleAngle ?? undefined },
+    });
+
+    const contribAgg = new Map<string, {
+      donatedGold: number;
+      donatedRelics: number;
+      donatedFragments: number;
+      donationCount: number;
+      lastDonatedAt: Date | null;
+    }>();
+    let totalDonatedGold = 0;
+    let totalDonatedRelics = 0;
+    let totalDonatedFragments = 0;
+    for (const log of logs) {
+      if (log.entryType !== 'deposit' || log.amount <= 0) continue;
+      const cur = contribAgg.get(log.actorPlayerId) ?? {
+        donatedGold: 0,
+        donatedRelics: 0,
+        donatedFragments: 0,
+        donationCount: 0,
+        lastDonatedAt: null,
+      };
+      if (log.currency === 'relic') {
+        cur.donatedRelics += Number(log.amount);
+        totalDonatedRelics += Number(log.amount);
+      } else if (log.currency === 'fragment') {
+        cur.donatedFragments += Number(log.amount);
+        totalDonatedFragments += Number(log.amount);
+      } else {
+        cur.donatedGold += Number(log.amount);
+        totalDonatedGold += Number(log.amount);
+      }
+      cur.donationCount += 1;
+      if (!cur.lastDonatedAt || log.createdAt > cur.lastDonatedAt) {
+        cur.lastDonatedAt = log.createdAt;
+      }
+      contribAgg.set(log.actorPlayerId, cur);
+    }
+
+    const contributorIds = new Set([...members.map((m) => m.playerId), ...contribAgg.keys()]);
+    const contributors = [...contributorIds].map((pid) => {
+      const row = playerMap.get(pid);
+      const agg = contribAgg.get(pid);
       return {
-        identity: {
-          publicId: row?.publicId ?? 0, nickname: row?.nickname ?? '未知玩家', guildTag: null, level: row?.level ?? 0,
-          avatar: { id: row?.avatarId ?? 'moonfall-scout', name: row?.avatarId ?? 'moonfall-scout', imagePath: `/api/avatars/${row?.avatarId ?? 'moonfall-scout'}/image`, isActive: true },
-          equippedTitle: null, nameStyle: { mode: row?.nameStyleMode ?? 'default', colors: row?.nameStyleColors ?? [], angle: row?.nameStyleAngle ?? undefined },
-        },
-        donatedGold: 0, donationCount: 0, lastDonatedAt: null,
+        identity: toIdentity(row),
+        donatedGold: agg?.donatedGold ?? 0,
+        donatedRelics: agg?.donatedRelics ?? 0,
+        donatedFragments: agg?.donatedFragments ?? 0,
+        donationCount: agg?.donationCount ?? 0,
+        lastDonatedAt: agg?.lastDonatedAt?.toISOString() ?? null,
       };
     });
-    return { targetId: boat.id, boatName: boat.name, treasuryGold: boat.treasuryGold, totalDonatedGold: 0, contributors, items: [], entries: [], nextCursor: null, serverTime: new Date().toISOString() };
+
+    const formattedItems = logs.slice(0, 50).map((log) => ({
+      id: log.id,
+      type: log.entryType,
+      currency: log.currency,
+      amount: Number(log.amount),
+      goldAmount: Number(log.amount),
+      balanceAfter: Number(log.balanceAfter),
+      detail: log.detail ?? {},
+      actor: toIdentity(playerMap.get(log.actorPlayerId)),
+      createdAt: log.createdAt.toISOString(),
+    }));
+
+    return {
+      targetId: boat.id,
+      boatName: boat.name,
+      treasuryGold: boat.treasuryGold,
+      treasuryRelics: boat.treasuryRelics ?? 0,
+      treasuryFragments: boat.treasuryFragments ?? 0,
+      crossBiomeXpEndsAt: boat.crossBiomeXpEndsAt?.toISOString() ?? null,
+      isCrossBiomeXpActive: !!(boat.crossBiomeXpEndsAt && boat.crossBiomeXpEndsAt > new Date()),
+      totalDonatedGold,
+      totalDonatedRelics,
+      totalDonatedFragments,
+      contributors,
+      items: formattedItems,
+      entries: formattedItems,
+      nextCursor: null,
+      serverTime: new Date().toISOString(),
+    };
   });
 
   app.post('/api/party-boats/join-by-code', async (req, reply) => {
@@ -1558,7 +1978,7 @@ export async function registerSocialRoutes(app: FastifyInstance) {
     const existing = await db.select().from(schema.partyBoatMembers).where(eq(schema.partyBoatMembers.playerId, player.id));
     if (existing.length) throw new AppError('ALREADY_IN_PARTY', '你已在船队中。');
     await db.insert(schema.partyBoatMembers).values({ boatId: boat.id, playerId: player.id, role: 'crew' });
-    return { success: true, boat: { id: boat.id, name: boat.name } };
+    return buildPartyBoatOverview(player.id);
   });
 
   app.post('/api/party-boats/leave', async (req, reply) => {
@@ -1567,7 +1987,7 @@ export async function registerSocialRoutes(app: FastifyInstance) {
     if (!member) throw new AppError('NOT_IN_PARTY', '你不在船队中。');
     if (member.role === 'captain') throw new AppError('CAPTAIN_LEAVE', '船长需先解散或转让。');
     await db.delete(schema.partyBoatMembers).where(eq(schema.partyBoatMembers.playerId, player.id));
-    return { success: true };
+    return buildPartyBoatOverview(player.id);
   });
 
   app.post('/api/party-boats/disband', async (req, reply) => {
@@ -1575,7 +1995,7 @@ export async function registerSocialRoutes(app: FastifyInstance) {
     const member = (await db.select().from(schema.partyBoatMembers).where(eq(schema.partyBoatMembers.playerId, player.id)))[0];
     if (!member || member.role !== 'captain') throw new AppError('NOT_CAPTAIN', '只有船长可以解散。');
     await db.delete(schema.partyBoats).where(eq(schema.partyBoats.id, member.boatId));
-    return { success: true };
+    return buildPartyBoatOverview(player.id);
   });
 
   app.post('/api/party-boats/upkeep', async (req, reply) => {
@@ -1586,10 +2006,15 @@ export async function registerSocialRoutes(app: FastifyInstance) {
     const def = (await db.select().from(schema.boatDefinitions).where(eq(schema.boatDefinitions.id, boat.boatDefinitionId)))[0];
     if (player.gold < def.maintenanceFourteenDayGold) throw new AppError('INSUFFICIENT_GOLD', '金币不足。');
     await db.transaction(async (tx) => {
-      await tx.update(schema.players).set({ gold: sql`${schema.players.gold} - ${def.maintenanceFourteenDayGold}` }).where(eq(schema.players.id, player.id));
+      // 安全修复：事务内原子扣款，防止并发支付保养费把金币扣成负数
+      const [debited] = await tx.update(schema.players)
+        .set({ gold: sql`${schema.players.gold} - ${def.maintenanceFourteenDayGold}` })
+        .where(and(eq(schema.players.id, player.id), sql`${schema.players.gold} >= ${def.maintenanceFourteenDayGold}`))
+        .returning({ id: schema.players.id });
+      if (!debited) throw new AppError('INSUFFICIENT_GOLD', '金币不足。');
       await tx.update(schema.partyBoats).set({ maintenanceDueAt: new Date(Date.now() + 14 * 24 * 3600 * 1000), upkeepPaidAt: new Date() }).where(eq(schema.partyBoats.id, boat.id));
     });
-    return { success: true };
+    return buildPartyBoatOverview(player.id);
   });
 
   app.post('/api/party-boats/rental/extend', async (req, reply) => {
@@ -1611,20 +2036,161 @@ export async function registerSocialRoutes(app: FastifyInstance) {
         rentalEndsAt: new Date(Math.max(Date.now(), boat.rentalEndsAt?.getTime() ?? Date.now()) + hours * 3600 * 1000),
       }).where(eq(schema.partyBoats.id, boat.id));
     });
-    return { success: true };
+    return buildPartyBoatOverview(player.id);
   });
 
   app.post('/api/party-boats/treasury/deposit', async (req, reply) => {
     const player = await requireAuth(req, reply);
-    const gold = Math.max(1, Number((req.body as any)?.amount ?? (req.body as any)?.gold ?? 0));
+    const rawBody = (req.body as any) ?? {};
+    const currencyRaw = rawBody.currency ?? 'gold';
+    const currency = currencyRaw === 'relic' || currencyRaw === 'fragment' || currencyRaw === 'gold' ? currencyRaw : null;
+    if (!currency) throw new AppError('INVALID_CURRENCY', '不支持的捐献货币类型。');
+    const amount = Math.floor(Number(rawBody.amount ?? rawBody.gold ?? 0));
+    if (!Number.isSafeInteger(amount) || amount < 1) throw new AppError('INVALID_AMOUNT', '存入数量无效。');
     const member = (await db.select().from(schema.partyBoatMembers).where(eq(schema.partyBoatMembers.playerId, player.id)))[0];
     if (!member) throw new AppError('NOT_IN_PARTY', '你不在船队中。');
-    if (player.gold < gold) throw new AppError('INSUFFICIENT_GOLD', '金币不足。');
     await db.transaction(async (tx) => {
-      await tx.update(schema.players).set({ gold: sql`${schema.players.gold} - ${gold}` }).where(eq(schema.players.id, player.id));
-      await tx.update(schema.partyBoats).set({ treasuryGold: sql`${schema.partyBoats.treasuryGold} + ${gold}` }).where(eq(schema.partyBoats.id, member.boatId));
+      let balanceAfter = 0;
+      if (currency === 'relic') {
+        const [debited] = await tx.update(schema.players)
+          .set({ relics: sql`${schema.players.relics} - ${amount}` })
+          .where(and(eq(schema.players.id, player.id), sql`${schema.players.relics} >= ${amount}`))
+          .returning({ id: schema.players.id });
+        if (!debited) throw new AppError('INSUFFICIENT_RELICS', '遗物不足。');
+        const [boatRow] = await tx.update(schema.partyBoats)
+          .set({ treasuryRelics: sql`${schema.partyBoats.treasuryRelics} + ${amount}` })
+          .where(eq(schema.partyBoats.id, member.boatId))
+          .returning({ bal: schema.partyBoats.treasuryRelics });
+        balanceAfter = Number(boatRow?.bal ?? 0);
+      } else if (currency === 'fragment') {
+        const [debited] = await tx.update(schema.players)
+          .set({ fragments: sql`${schema.players.fragments} - ${amount}` })
+          .where(and(eq(schema.players.id, player.id), sql`${schema.players.fragments} >= ${amount}`))
+          .returning({ id: schema.players.id });
+        if (!debited) throw new AppError('INSUFFICIENT_FRAGMENTS', '奥秘碎片不足。');
+        const [boatRow] = await tx.update(schema.partyBoats)
+          .set({ treasuryFragments: sql`${schema.partyBoats.treasuryFragments} + ${amount}` })
+          .where(eq(schema.partyBoats.id, member.boatId))
+          .returning({ bal: schema.partyBoats.treasuryFragments });
+        balanceAfter = Number(boatRow?.bal ?? 0);
+      } else {
+        const [debited] = await tx.update(schema.players)
+          .set({ gold: sql`${schema.players.gold} - ${amount}` })
+          .where(and(eq(schema.players.id, player.id), sql`${schema.players.gold} >= ${amount}`))
+          .returning({ id: schema.players.id });
+        if (!debited) throw new AppError('INSUFFICIENT_GOLD', '金币不足。');
+        const [boatRow] = await tx.update(schema.partyBoats)
+          .set({ treasuryGold: sql`${schema.partyBoats.treasuryGold} + ${amount}` })
+          .where(eq(schema.partyBoats.id, member.boatId))
+          .returning({ bal: schema.partyBoats.treasuryGold });
+        balanceAfter = Number(boatRow?.bal ?? 0);
+      }
+      await tx.insert(schema.partyBoatTreasuryLogs).values({
+        boatId: member.boatId,
+        actorPlayerId: player.id,
+        entryType: 'deposit',
+        currency,
+        amount,
+        balanceAfter,
+        detail: {},
+      });
     });
-    return { success: true };
+    return buildPartyBoatOverview(player.id);
+  });
+
+  app.post('/api/party-boats/cross-biome-xp/purchase', async (req, reply) => {
+    const player = await requireAuth(req, reply);
+    const body = z.object({
+      tierId: z.enum(['1d', '7d']),
+      currency: z.enum(['relic', 'fragment']),
+      source: z.enum(['treasury', 'personal']).default('treasury'),
+    }).parse(req.body as any);
+
+    const tier = getCrossBiomeXpTier(body.tierId);
+    if (!tier) throw new AppError('INVALID_TIER', '无效的四海同行时长档位。');
+    const cost = getCrossBiomeXpCost(tier, body.currency);
+
+    const member = (await db.select().from(schema.partyBoatMembers).where(eq(schema.partyBoatMembers.playerId, player.id)))[0];
+    if (!member) throw new AppError('NOT_IN_PARTY', '你不在船队中。');
+    if (body.source === 'treasury' && member.role !== 'captain' && member.role !== 'helm') {
+      throw new AppError('FORBIDDEN', '只有船长或舵手可以使用船队金库购买四海同行，船员可使用个人余额购买。', 403);
+    }
+
+    await db.transaction(async (tx) => {
+      const boat = (await tx.select().from(schema.partyBoats).where(eq(schema.partyBoats.id, member.boatId)))[0];
+      if (!boat) throw new AppError('BOAT_NOT_FOUND', '船队不存在。');
+      const now = new Date();
+      const boatActive = boat.status === 'active' && (boat.isPermanent
+        ? (!boat.maintenanceDueAt || boat.maintenanceDueAt >= now)
+        : (!boat.rentalEndsAt || boat.rentalEndsAt >= now));
+      if (!boatActive) {
+        throw new AppError('BOAT_INACTIVE', '当前船只已到期或待保养，恢复运营后才可开启四海同行。');
+      }
+
+      const nextEndsAt = computeExtendedCrossBiomeEndsAt(boat.crossBiomeXpEndsAt, tier.durationMs, now);
+      let balanceAfter = 0;
+
+      if (body.source === 'treasury') {
+        if (body.currency === 'relic') {
+          const [updated] = await tx.update(schema.partyBoats)
+            .set({
+              treasuryRelics: sql`${schema.partyBoats.treasuryRelics} - ${cost}`,
+              crossBiomeXpEndsAt: nextEndsAt,
+            })
+            .where(and(eq(schema.partyBoats.id, boat.id), sql`${schema.partyBoats.treasuryRelics} >= ${cost}`))
+            .returning({ bal: schema.partyBoats.treasuryRelics });
+          if (!updated) throw new AppError('INSUFFICIENT_TREASURY', '船队金库遗物不足。');
+          balanceAfter = Number(updated.bal ?? 0);
+        } else {
+          const [updated] = await tx.update(schema.partyBoats)
+            .set({
+              treasuryFragments: sql`${schema.partyBoats.treasuryFragments} - ${cost}`,
+              crossBiomeXpEndsAt: nextEndsAt,
+            })
+            .where(and(eq(schema.partyBoats.id, boat.id), sql`${schema.partyBoats.treasuryFragments} >= ${cost}`))
+            .returning({ bal: schema.partyBoats.treasuryFragments });
+          if (!updated) throw new AppError('INSUFFICIENT_TREASURY', '船队金库奥秘碎片不足。');
+          balanceAfter = Number(updated.bal ?? 0);
+        }
+      } else {
+        if (body.currency === 'relic') {
+          const [debited] = await tx.update(schema.players)
+            .set({ relics: sql`${schema.players.relics} - ${cost}` })
+            .where(and(eq(schema.players.id, player.id), sql`${schema.players.relics} >= ${cost}`))
+            .returning({ bal: schema.players.relics });
+          if (!debited) throw new AppError('INSUFFICIENT_RELICS', '个人遗物不足。');
+          balanceAfter = Number(debited.bal ?? 0);
+        } else {
+          const [debited] = await tx.update(schema.players)
+            .set({ fragments: sql`${schema.players.fragments} - ${cost}` })
+            .where(and(eq(schema.players.id, player.id), sql`${schema.players.fragments} >= ${cost}`))
+            .returning({ bal: schema.players.fragments });
+          if (!debited) throw new AppError('INSUFFICIENT_FRAGMENTS', '个人奥秘碎片不足。');
+          balanceAfter = Number(debited.bal ?? 0);
+        }
+        await tx.update(schema.partyBoats)
+          .set({ crossBiomeXpEndsAt: nextEndsAt })
+          .where(eq(schema.partyBoats.id, boat.id));
+      }
+
+      await tx.insert(schema.partyBoatTreasuryLogs).values({
+        boatId: boat.id,
+        actorPlayerId: player.id,
+        entryType: 'cross_biome_purchase',
+        currency: body.currency,
+        amount: -cost,
+        balanceAfter,
+        detail: {
+          tierId: tier.id,
+          label: tier.label,
+          durationHours: tier.durationHours,
+          source: body.source,
+          endsAt: nextEndsAt.toISOString(),
+        },
+      });
+    });
+
+    return buildPartyBoatOverview(player.id);
   });
 
   app.get('/api/party-boats/members', async (req, reply) => {
@@ -1699,17 +2265,18 @@ async function buildCrewSnapshot(boat: typeof schema.partyBoats.$inferSelect, de
       role: member.role === 'helm' ? 'helmsman' : member.role,
       currentBiomeId: player.currentBiomeId,
       joinedAt: member.joinedAt.toISOString(),
-      isEffectiveForCurrentPlayer: status === 'active' && player.currentBiomeId === boat.biomeId,
+      isEffectiveForCurrentPlayer: status === 'active' && ((!!boat.crossBiomeXpEndsAt && boat.crossBiomeXpEndsAt > new Date()) || player.currentBiomeId === boat.biomeId),
       fishingStatus,
     };
   }).filter(Boolean).sort((a: any, b: any) => (a.role === 'captain' ? -1 : b.role === 'captain' ? 1 : a.identity.publicId - b.identity.publicId));
+  const isCrossBiomeXpActive = status === 'active' && !!boat.crossBiomeXpEndsAt && boat.crossBiomeXpEndsAt > new Date();
   const effectiveCrewCount = status === 'active'
-    ? members.filter((m: any) => m.currentBiomeId === boat.biomeId).length
+    ? (isCrossBiomeXpActive ? members.length : members.filter((m: any) => m.currentBiomeId === boat.biomeId).length)
     : 1;
   const capacity = def?.capacity ?? 3;
   const maxBonusBp = def?.crewExperienceBonusBasisPoints ?? (Math.max(1, capacity - 1) * 500);
-  const partyBonusBasisPoints = status === 'active' && effectiveCrewCount > 1
-    ? Math.round(maxBonusBp * Math.min(capacity - 1, effectiveCrewCount - 1) / Math.max(1, capacity - 1))
+  const partyBonusBasisPoints = status === 'active'
+    ? computePartyBoatBonusBasisPoints(effectiveCrewCount, capacity, maxBonusBp)
     : 0;
   return {
     id: boat.id,
@@ -1724,6 +2291,10 @@ async function buildCrewSnapshot(boat: typeof schema.partyBoats.$inferSelect, de
     currentBiomeId: boat.biomeId,
     partyBonusBasisPoints,
     treasuryGold: boat.treasuryGold,
+    treasuryRelics: boat.treasuryRelics ?? 0,
+    treasuryFragments: boat.treasuryFragments ?? 0,
+    crossBiomeXpEndsAt: boat.crossBiomeXpEndsAt?.toISOString() ?? null,
+    isCrossBiomeXpActive,
     rentalEndsAt: boat.rentalEndsAt?.toISOString() ?? null,
     maintenanceDueAt: boat.maintenanceDueAt?.toISOString() ?? null,
     isCrowdfunded: boat.crowdfundingTarget > 0,
@@ -1758,7 +2329,8 @@ async function syncGuildLevel(guildId: string) {
 }
 
 function totemMaxLevelFor(type: string): number {
-  return type === 'members' ? 20 : 20;
+  if (type === 'strength' || type === 'luck') return 75;
+  return 20;
 }
 
 function levelUpCostFor(level: number): number {
@@ -1773,6 +2345,11 @@ function spentPowerForTotems(totems: Array<{ level: number }>): number {
     }
   }
   return spent;
+}
+
+async function guildMemberCapacity(guildId: string): Promise<number> {
+  const totems = await db.select().from(schema.guildTotems).where(and(eq(schema.guildTotems.guildId, guildId), eq(schema.guildTotems.type, 'members')));
+  return GUILD_CONFIG.baseMemberCapacity + (totems[0]?.level ?? 0);
 }
 
 function availablePowerForGuild(g: { level: number }, totems: Array<{ level: number }>): number {
@@ -1811,6 +2388,18 @@ function totemPublic(t: typeof schema.guildTotems.$inferSelect) {
 
 function guildNumericId(id: string) {
   return 10000 + (parseInt(id.replace(/-/g, '').slice(0, 8), 16) % 80000);
+}
+
+async function logGuildActivity(conn: any, guildId: string, type: string, options: { actorId?: string | null; targetId?: string | null; data?: Record<string, unknown> } = {}) {
+  try {
+    await conn.insert(schema.guildActivities).values({
+      guildId,
+      type,
+      actorPlayerId: options.actorId ?? null,
+      targetPlayerId: options.targetId ?? null,
+      data: options.data ?? {},
+    });
+  } catch { /* 动态记录失败不影响主流程 */ }
 }
 
 function guildIdentity(player: typeof schema.players.$inferSelect) {

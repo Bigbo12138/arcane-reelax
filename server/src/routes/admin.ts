@@ -2,13 +2,22 @@ import { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { db } from '../db/client.js';
 import * as schema from '../db/schema.js';
-import { eq, and, sql, desc, asc } from 'drizzle-orm';
+import { eq, and, sql, desc, asc, inArray } from 'drizzle-orm';
+import { computeRmtFineAmount, evaluateTradeRef, loadRmtReviews, saveRmtReviews, lockRmtReviewsTx } from '../services/rmtReview.js';
+import { lockPlayersTx } from '../services/playerLock.js';
 import { AppError } from '../util/errors.js';
+import { closeMarketOrder } from '../services/marketOrderLifecycle.js';
 import { sendMail } from '../services/mail.js';
 import { loadQqWhitelist, saveQqWhitelist } from '../services/qqWhitelist.js';
 import { getBotSystemStatus, runBotBootstrapAndTick, setBotSimulationEnabled } from '../services/botSimulation.js';
 import { createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import argon2 from 'argon2';
+import { RARITY_ORDER } from '../constants.js';
+import { loadLeaderboardExcluded, setLeaderboardExcluded, purgePlayerCompetitionData } from '../services/leaderboardExclusion.js';
+import { playerProbabilityKey, ensurePlayerProbabilityOverrides, FISH_RARITY_WEIGHTS, FISHING_CATEGORY_WEIGHTS } from '../config/fishingProbability.js';
+import { adminFishGrantInput, grantFishToPlayer } from '../services/adminFishGrant.js';
+import { extendConvenienceEntitlementsForLighthouseTx } from '../services/lighthouseConvenience.js';
+import { getAdminPlayerInspector, updateAdminPlayerAttributes, updateAdminPlayerGear } from '../services/adminPlayerInspector.js';
 
 // Admin auth: HMAC-signed, expiring session cookie. Set credentials in .env.
 const ADMIN_COOKIE = 'arcane-reelax-admin';
@@ -65,6 +74,24 @@ function loginAttemptKey(req: any, username: string) {
 }
 
 export async function registerAdminRoutes(app: FastifyInstance) {
+  app.get('/api/admin/players/:playerId/inspector', async (req, reply) => {
+    await requireAdmin(req, reply);
+    const playerId = z.string().uuid().parse((req.params as any).playerId);
+    return getAdminPlayerInspector(playerId);
+  });
+
+  app.put('/api/admin/players/:playerId/attributes', async (req, reply) => {
+    await requireAdmin(req, reply);
+    const playerId = z.string().uuid().parse((req.params as any).playerId);
+    return updateAdminPlayerAttributes(playerId, req.body, ADMIN_USERNAME);
+  });
+
+  app.put('/api/admin/players/:playerId/gear/:gearId', async (req, reply) => {
+    await requireAdmin(req, reply);
+    const { playerId, gearId } = z.object({ playerId: z.string().uuid(), gearId: z.string().uuid() }).parse(req.params);
+    return updateAdminPlayerGear(playerId, gearId, req.body, ADMIN_USERNAME);
+  });
+
   app.post('/api/admin/login', async (req, reply) => {
     const body = z.object({ username: z.string().max(64), password: z.string().max(256) }).parse(req.body as any);
     if (!ADMIN_PASSWORD) {
@@ -148,31 +175,64 @@ export async function registerAdminRoutes(app: FastifyInstance) {
     const page = Math.max(1, Number(q.page ?? 1));
     const limit = Math.min(100, Number(q.limit ?? 30));
     const search = String(q.q ?? '');
+    const sort = String(q.sort ?? 'level_desc');
+    const orderByExpr =
+      sort === 'created_desc' ? desc(schema.players.createdAt)
+      : sort === 'created_asc' ? asc(schema.players.createdAt)
+      : sort === 'gold_desc' ? desc(schema.players.gold)
+      : sort === 'relics_desc' ? desc(schema.players.relics)
+      : sort === 'fragments_desc' ? desc(schema.players.fragments)
+      : sort === 'public_id_asc' ? asc(schema.players.publicId)
+      : sort === 'public_id_desc' ? desc(schema.players.publicId)
+      : desc(schema.players.level);
     const conds: any[] = [
       sql`NOT EXISTS (SELECT 1 FROM accounts a WHERE a.id = ${schema.players.accountId} AND (a.email LIKE '%@bot.reelax.local' OR a.email LIKE '%@system.reelax.local'))`,
     ];
     if (search) {
-      conds.push(sql`(${schema.players.nickname} ilike ${'%' + search + '%'} OR ${schema.players.publicId}::text like ${'%' + search + '%'} OR EXISTS (SELECT 1 FROM accounts a WHERE a.id = ${schema.players.accountId} AND a.email ilike ${'%' + search + '%'}))`);
+      conds.push(sql`(${schema.players.nickname} ilike ${'%' + search + '%'} OR ${schema.players.publicId}::text like ${'%' + search + '%'} OR EXISTS (SELECT 1 FROM accounts a WHERE a.id = ${schema.players.accountId} AND a.email ilike ${'%' + search + '%'}) OR EXISTS (SELECT 1 FROM player_login_logs l WHERE l.player_id = ${schema.players.id} AND l.ip ilike ${'%' + search + '%'}))`);
     }
     const rows = await db.select().from(schema.players).where(conds.length ? and(...conds) : undefined)
-      .orderBy(desc(schema.players.level)).limit(limit).offset((page - 1) * limit);
-    const [total, accounts, reincRows] = await Promise.all([
+      .orderBy(orderByExpr, asc(schema.players.publicId)).limit(limit).offset((page - 1) * limit);
+    const playerIds = rows.map((p) => p.id);
+    const [total, accounts, reincRows, loginLogs] = await Promise.all([
       db.select({ count: sql<number>`count(*)::int` }).from(schema.players).where(conds.length ? and(...conds) : undefined),
       db.select({ id: schema.accounts.id, email: schema.accounts.email }).from(schema.accounts),
       db.select().from(schema.playerReincarnations),
+      playerIds.length > 0
+        ? db.select({
+            playerId: schema.playerLoginLogs.playerId,
+            ip: schema.playerLoginLogs.ip,
+            createdAt: schema.playerLoginLogs.createdAt,
+          }).from(schema.playerLoginLogs)
+            .where(inArray(schema.playerLoginLogs.playerId, playerIds))
+            .orderBy(desc(schema.playerLoginLogs.createdAt))
+        : Promise.resolve([]),
     ]);
+    const latestIpMap = new Map<string, { ip: string | null; createdAt: Date }>();
+    for (const log of loginLogs) {
+      if (!latestIpMap.has(log.playerId)) {
+        latestIpMap.set(log.playerId, { ip: log.ip ?? null, createdAt: log.createdAt });
+      }
+    }
     const accountEmailMap = new Map(accounts.map((a) => [a.id, a.email]));
     const reincMap = new Map(reincRows.map((r) => [r.playerId, r.round]));
+    const lbExcluded = await loadLeaderboardExcluded();
     return {
-      players: rows.map((p) => ({
-        id: p.id, publicId: p.publicId, nickname: p.nickname,
-        email: accountEmailMap.get(p.accountId) ?? '',
-        level: p.level, reincarnationRound: reincMap.get(p.id) ?? 0,
-        experience: p.experience, gold: p.gold, relics: p.relics, fragments: p.fragments,
-        unspentStatPoints: p.unspentStatPoints, marketAccessStatus: p.marketAccessStatus,
-        currentBiomeId: p.currentBiomeId, createdAt: p.createdAt.toISOString(),
-        totalCasts: p.totalCasts, totalFishCaught: p.totalFishCaught,
-      })),
+      players: rows.map((p) => {
+        const ipInfo = latestIpMap.get(p.id);
+        return {
+          id: p.id, publicId: p.publicId, nickname: p.nickname,
+          email: accountEmailMap.get(p.accountId) ?? '',
+          lastIp: ipInfo?.ip ?? null,
+          lastLoginAt: ipInfo?.createdAt.toISOString() ?? null,
+          level: p.level, reincarnationRound: reincMap.get(p.id) ?? 0,
+          experience: p.experience, gold: p.gold, relics: p.relics, fragments: p.fragments,
+          unspentStatPoints: p.unspentStatPoints, marketAccessStatus: p.marketAccessStatus, leaderboardExcluded: lbExcluded.has(p.id),
+          baseStrength: p.baseStrength, baseIntelligence: p.baseIntelligence, baseLuck: p.baseLuck, baseEndurance: p.baseEndurance,
+          currentBiomeId: p.currentBiomeId, createdAt: p.createdAt.toISOString(),
+          totalCasts: p.totalCasts, totalFishCaught: p.totalFishCaught,
+        };
+      }),
       total: Number(total[0]?.count ?? 0),
       page, limit,
     };
@@ -196,6 +256,13 @@ export async function registerAdminRoutes(app: FastifyInstance) {
     }).where(sql`NOT EXISTS (SELECT 1 FROM accounts a WHERE a.id = ${schema.players.accountId} AND (a.email LIKE '%@bot.reelax.local' OR a.email LIKE '%@system.reelax.local'))`).returning({ id: schema.players.id });
     await audit(ADMIN_USERNAME, 'player.grant_all', 'player', 'all', { ...body, affected: updated.length });
     return { success: true, affected: updated.length };
+  });
+
+  app.post('/api/admin/players/:playerId/grant-fish', async (req, reply) => {
+    await requireAdmin(req, reply);
+    const playerId = z.string().uuid().parse((req.params as any).playerId);
+    const body = adminFishGrantInput.parse(req.body);
+    return grantFishToPlayer(playerId, body, ADMIN_USERNAME);
   });
 
   app.post('/api/admin/players/:playerId/grant-items', async (req, reply) => {
@@ -227,6 +294,16 @@ export async function registerAdminRoutes(app: FastifyInstance) {
     }
     await audit(ADMIN_USERNAME, 'player.grant_items', 'player', playerId, body);
     return { success: true };
+  });
+
+  app.post('/api/admin/players/:playerId/leaderboard-exclude', async (req, reply) => {
+    await requireAdmin(req, reply);
+    const playerId = String((req.params as any).playerId);
+    const excluded = z.boolean().parse((req.body as any)?.excluded);
+    await setLeaderboardExcluded(playerId, excluded);
+    if (excluded) await purgePlayerCompetitionData(playerId);
+    await audit(ADMIN_USERNAME, 'player.leaderboard_exclude', 'player', playerId, { excluded });
+    return { success: true, leaderboardExcluded: excluded };
   });
 
   app.post('/api/admin/players/:playerId/market-access', async (req, reply) => {
@@ -273,6 +350,71 @@ export async function registerAdminRoutes(app: FastifyInstance) {
     }).where(eq(schema.players.id, playerId));
     await audit(ADMIN_USERNAME, 'player.set_level', 'player', playerId, { from: p.level, to: body.level, statPointsGranted });
     return { success: true, statPointsGranted };
+  });
+
+  app.post('/api/admin/players/:playerId/stats', async (req, reply) => {
+    await requireAdmin(req, reply);
+    const playerId = String((req.params as any).playerId);
+    const body = z.object({
+      strength: z.number().int().min(0).max(1_000_000),
+      intelligence: z.number().int().min(0).max(1_000_000),
+      luck: z.number().int().min(0).max(1_000_000),
+      endurance: z.number().int().min(0).max(1_000_000),
+    }).parse(req.body as any);
+    const p = (await db.select().from(schema.players).where(eq(schema.players.id, playerId)))[0];
+    if (!p) throw new AppError('PLAYER_NOT_FOUND', '玩家不存在。');
+    await db.update(schema.players).set({
+      baseStrength: body.strength,
+      baseIntelligence: body.intelligence,
+      baseLuck: body.luck,
+      baseEndurance: body.endurance,
+    }).where(eq(schema.players.id, playerId));
+    await audit(ADMIN_USERNAME, 'player.set_stats', 'player', playerId, {
+      from: { strength: p.baseStrength, intelligence: p.baseIntelligence, luck: p.baseLuck, endurance: p.baseEndurance },
+      to: body,
+    });
+    return { success: true };
+  });
+
+  app.get('/api/admin/players/:playerId/probability', async (req, reply) => {
+    await requireAdmin(req, reply);
+    const playerId = String((req.params as any).playerId);
+    const p = (await db.select().from(schema.players).where(eq(schema.players.id, playerId)))[0];
+    if (!p) throw new AppError('PLAYER_NOT_FOUND', '玩家不存在。', 404);
+    const row = (await db.select().from(schema.globalSettings).where(eq(schema.globalSettings.key, playerProbabilityKey(playerId))))[0];
+    const value = row?.value as any;
+    return {
+      playerId,
+      nickname: p.nickname,
+      rarityMultipliers: value?.rarityMultipliers ?? {},
+      categoryMultipliers: value?.categoryMultipliers ?? {},
+      defaults: { rarityWeights: FISH_RARITY_WEIGHTS, categoryWeights: FISHING_CATEGORY_WEIGHTS },
+      updatedAt: row?.updatedAt?.toISOString?.() ?? null,
+      serverTime: new Date().toISOString(),
+    };
+  });
+
+  app.put('/api/admin/players/:playerId/probability', async (req, reply) => {
+    await requireAdmin(req, reply);
+    const playerId = String((req.params as any).playerId);
+    const body = z.object({
+      rarityMultipliers: z.record(z.string(), z.number().min(0).max(1000)),
+      categoryMultipliers: z.object({
+        relic: z.number().min(0).max(1000).optional(),
+        gear: z.number().min(0).max(1000).optional(),
+        chest: z.number().min(0).max(1000).optional(),
+      }),
+    }).parse(req.body as any);
+    const p = (await db.select().from(schema.players).where(eq(schema.players.id, playerId)))[0];
+    if (!p) throw new AppError('PLAYER_NOT_FOUND', '玩家不存在。', 404);
+    const rarityMultipliers: Record<string, number> = {};
+    for (const rarity of RARITY_ORDER) rarityMultipliers[rarity] = Number(body.rarityMultipliers[rarity] ?? 1);
+    const value = { rarityMultipliers, categoryMultipliers: body.categoryMultipliers };
+    await db.insert(schema.globalSettings).values({ key: playerProbabilityKey(playerId), value })
+      .onConflictDoUpdate({ target: schema.globalSettings.key, set: { value, updatedAt: new Date() } });
+    await ensurePlayerProbabilityOverrides(playerId, true);
+    await audit(ADMIN_USERNAME, 'player.set_probability', 'player', playerId, value);
+    return { success: true };
   });
 
   app.post('/api/admin/players/:playerId/ban', async (req, reply) => {
@@ -356,7 +498,22 @@ export async function registerAdminRoutes(app: FastifyInstance) {
       expiresDays: z.number().int().optional().nullable().default(null),
       prefix: z.string().max(12).optional().default('ARC'),
       customCode: z.string().trim().max(32).optional().nullable().default(null),
+      allowedPlayerPublicIds: z.array(z.number().int().positive()).max(500).optional().default([]),
     }).parse(req.body as any);
+    const allowedIds = [...new Set(body.allowedPlayerPublicIds)];
+    let allowedPlayers: Array<{ publicId: number; nickname: string }> = [];
+    if (allowedIds.length > 0) {
+      const foundPlayers = await db.select({
+        publicId: schema.players.publicId,
+        nickname: schema.players.nickname,
+      }).from(schema.players).where(inArray(schema.players.publicId, allowedIds));
+      const foundSet = new Set(foundPlayers.map((p) => Number(p.publicId)));
+      const missing = allowedIds.filter((id) => !foundSet.has(id));
+      if (missing.length > 0) {
+        throw new AppError('PLAYER_NOT_FOUND', `以下玩家 ID 不存在：${missing.join(', ')}`, 400);
+      }
+      allowedPlayers = foundPlayers.map((p) => ({ publicId: Number(p.publicId), nickname: p.nickname }));
+    }
     const codes: string[] = [];
     const rows = [];
     const totalToCreate = body.customCode ? 1 : body.count;
@@ -373,13 +530,14 @@ export async function registerAdminRoutes(app: FastifyInstance) {
           chestId: body.chestId || null, quantity: body.chestQuantity, chestQuantity: body.chestQuantity,
           itemId: body.itemId || null, itemQuantity: body.itemQuantity,
           dualRodEarlyAccess: body.dualRodEarlyAccess,
+          ...(allowedIds.length > 0 ? { allowedPlayerPublicIds: allowedIds, allowedPlayers } : {}),
         },
         maxRedemptions: body.maxRedemptions,
         expiresAt: body.expiresDays ? new Date(Date.now() + body.expiresDays * 86400000) : null,
       });
     }
     await db.insert(schema.cdkCodes).values(rows as any);
-    await audit(ADMIN_USERNAME, 'cdk.create', 'cdk', codes[0] ?? 'batch', { count: codes.length, maxRedemptions: body.maxRedemptions });
+    await audit(ADMIN_USERNAME, 'cdk.create', 'cdk', codes[0] ?? 'batch', { count: codes.length, maxRedemptions: body.maxRedemptions, allowedPlayerPublicIds: allowedIds });
     return { codes };
   });
 
@@ -604,14 +762,41 @@ export async function registerAdminRoutes(app: FastifyInstance) {
   });
 
   // ============ settings ============
+  const INTERNAL_SETTING_PREFIXES = [
+    'cdk-idemp:',
+    'player-pity:',
+    'player-items:',
+    'player-rename-count:',
+    'player-lighthouse-titles:',
+    'dualRodEarlyAccess:',
+    'daily-artifacts:',
+    'fish-inventory-settings:',
+    'gear-loadouts:',
+    'wb-session:',
+    'weekly-shop:',
+    'routeAssistant:',
+    'routeAssistantSettings:',
+    'admin-player-probability:',
+    'reincarnation:',
+  ];
+  const INTERNAL_SETTING_KEYS = new Set(['admin-rmt-reviews', 'leaderboard-excluded-players']);
+
   app.get('/api/admin/settings', async (req, reply) => {
     await requireAdmin(req, reply);
-    return { items: await db.select().from(schema.globalSettings).orderBy(asc(schema.globalSettings.key)) };
+    const includeInternal = String((req.query as any)?.includeInternal ?? '') === '1';
+    const rows = await db.select().from(schema.globalSettings).orderBy(asc(schema.globalSettings.key));
+    const items = includeInternal
+      ? rows
+      : rows.filter((row) => !INTERNAL_SETTING_KEYS.has(row.key) && !INTERNAL_SETTING_PREFIXES.some((p) => row.key.startsWith(p)));
+    return { items };
   });
 
   app.put('/api/admin/settings/:key', async (req, reply) => {
     await requireAdmin(req, reply);
     const key = String((req.params as any).key);
+    if (key === 'admin-rmt-reviews') {
+      throw new AppError('RMT_SETTING_PROTECTED', '请通过倒金审查专用功能修改审查数据。', 403);
+    }
     const body = z.object({ value: z.unknown() }).parse(req.body as any);
     const row = (await db.insert(schema.globalSettings).values({ key, value: body.value })
       .onConflictDoUpdate({ target: [schema.globalSettings.key], set: { value: body.value, updatedAt: new Date() } }).returning())[0];
@@ -642,8 +827,7 @@ export async function registerAdminRoutes(app: FastifyInstance) {
   app.post('/api/admin/market/orders/:orderId/cancel', async (req, reply) => {
     await requireAdmin(req, reply);
     const id = String((req.params as any).orderId);
-    const row = (await db.update(schema.marketOrders).set({ status: 'cancelled', cancelledAt: new Date(), updatedAt: new Date() }).where(eq(schema.marketOrders.id, id)).returning())[0];
-    if (!row) throw new AppError('ORDER_NOT_FOUND', '订单不存在。', 404);
+    await closeMarketOrder(id);
     await audit(ADMIN_USERNAME, 'market.order.cancel', 'market_order', id);
     return { success: true };
   });
@@ -874,17 +1058,29 @@ export async function registerAdminRoutes(app: FastifyInstance) {
     await requireAdmin(req, reply);
     const minutes = z.number().int().min(1).max(43200).parse((req.body as any)?.minutes ?? 60);
     const key = 'lighthouse-lottery-state';
-    const row = (await db.select().from(schema.globalSettings).where(eq(schema.globalSettings.key, key)))[0];
-    const prev = (row?.value && typeof row.value === 'object' ? row.value : {}) as any;
-    const prevMs = typeof prev.litUntil === 'string' ? Date.parse(prev.litUntil) : Number.NaN;
-    const baseMs = Number.isFinite(prevMs) ? Math.max(Date.now(), prevMs) : Date.now();
-    const nextState = {
-      totalContributedGold: Number(prev.totalContributedGold ?? 0),
-      currentStepGold: Number(prev.currentStepGold ?? 0),
-      litUntil: new Date(baseMs + minutes * 60_000).toISOString(),
-    };
-    await db.insert(schema.globalSettings).values({ key, value: nextState })
-      .onConflictDoUpdate({ target: schema.globalSettings.key, set: { value: nextState, updatedAt: new Date() } });
+    const nextState = await db.transaction(async (tx) => {
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${key})::bigint)`);
+      const now = new Date();
+      const row = (await tx.select().from(schema.globalSettings).where(eq(schema.globalSettings.key, key)))[0];
+      const prev = (row?.value && typeof row.value === 'object' ? row.value : {}) as any;
+      const prevMs = typeof prev.litUntil === 'string' ? Date.parse(prev.litUntil) : Number.NaN;
+      const baseMs = Number.isFinite(prevMs) ? Math.max(now.getTime(), prevMs) : now.getTime();
+      const litUntilIso = new Date(baseMs + minutes * 60_000).toISOString();
+      const state = {
+        totalContributedGold: Number(prev.totalContributedGold ?? 0),
+        currentStepGold: Number(prev.currentStepGold ?? 0),
+        litUntil: litUntilIso,
+      };
+      await tx.insert(schema.globalSettings).values({ key, value: state })
+        .onConflictDoUpdate({ target: schema.globalSettings.key, set: { value: state, updatedAt: now } });
+      await extendConvenienceEntitlementsForLighthouseTx(
+        tx,
+        Number.isFinite(prevMs) ? new Date(prevMs) : null,
+        new Date(litUntilIso),
+        now,
+      );
+      return state;
+    });
     await audit(ADMIN_USERNAME, 'lighthouse.light', 'lighthouse', key, { minutes, litUntil: nextState.litUntil });
     return { success: true, litUntil: nextState.litUntil };
   });
@@ -940,6 +1136,223 @@ export async function registerAdminRoutes(app: FastifyInstance) {
       count: saved.qqNumbers.length,
       updatedAt: saved.updatedAt,
     };
+  });
+
+
+  // ============ RMT / Gold-transfer detection & review (倒金审查) ============
+  app.get('/api/admin/rmt/reviews', async (req, reply) => {
+    await requireAdmin(req, reply);
+    const q = (req.query ?? {}) as any;
+    const minRatio = Math.max(1, Number(q.minRatio ?? 5));
+    const minGross = Math.max(0, Number(q.minGross ?? 100000));
+    const statusFilter = String(q.status ?? 'all');
+    const assetTypeFilter = String(q.assetType ?? 'all');
+    const limit = Math.min(300, Math.max(1, Number(q.limit ?? 100)));
+
+    const [tradeRows, reviewsMap, fishRows] = await Promise.all([
+      db.select().from(schema.marketTrades).orderBy(desc(schema.marketTrades.createdAt)).limit(2000),
+      loadRmtReviews(),
+      db.select().from(schema.fish),
+    ]);
+
+    const orderIds = [...new Set(tradeRows.flatMap((t) => [t.sellerOrderId, t.buyerOrderId]).filter((id): id is string => !!id))];
+    const playerIds = [...new Set(tradeRows.flatMap((t) => [t.sellerId, t.buyerId]).filter(Boolean))];
+
+    const [orderRows, playerRows, bannedRows] = await Promise.all([
+      orderIds.length ? db.select().from(schema.marketOrders).where(inArray(schema.marketOrders.id, orderIds)) : Promise.resolve([]),
+      playerIds.length ? db.select({
+        id: schema.players.id,
+        publicId: schema.players.publicId,
+        nickname: schema.players.nickname,
+        level: schema.players.level,
+        gold: schema.players.gold,
+        goldPenaltyTotal: schema.players.goldPenaltyTotal,
+        marketAccessStatus: schema.players.marketAccessStatus,
+      }).from(schema.players).where(inArray(schema.players.id, playerIds)) : Promise.resolve([]),
+      playerIds.length ? db.select().from(schema.bannedPlayers).where(inArray(schema.bannedPlayers.playerId, playerIds)) : Promise.resolve([]),
+    ]);
+
+    const gearIds = [...new Set(orderRows.map((o) => o.gearId).filter((id): id is string => !!id))];
+    const gearRows = gearIds.length ? await db.select().from(schema.gearItems).where(inArray(schema.gearItems.id, gearIds)) : [];
+
+    const fishMap = new Map(fishRows.map((f) => [f.id, f]));
+    const orderMap = new Map(orderRows.map((o) => [o.id, o]));
+    const gearMap = new Map(gearRows.map((g) => [g.id, g]));
+    const playerMap = new Map(playerRows.map((p) => [p.id, p]));
+    const bannedSet = new Set(bannedRows.map((b) => b.playerId));
+
+    const flaggedAll: any[] = [];
+    let pendingCount = 0;
+    let handledCount = 0;
+
+    for (const t of tradeRows) {
+      if (assetTypeFilter !== 'all' && t.assetType !== assetTypeFilter) continue;
+      const metrics = evaluateTradeRef(t, fishMap, orderMap, gearMap);
+      if (metrics.priceRatio < minRatio || metrics.gross < minGross) continue;
+
+      const review = reviewsMap[t.id] ?? null;
+      const reviewStatus = review?.status ?? 'pending';
+      if (reviewStatus === 'pending') pendingCount += 1;
+      else handledCount += 1;
+
+      if (statusFilter === 'pending' && reviewStatus !== 'pending') continue;
+      if (statusFilter === 'handled' && reviewStatus === 'pending') continue;
+
+      const seller = playerMap.get(t.sellerId);
+      const buyer = playerMap.get(t.buyerId);
+      flaggedAll.push({
+        id: t.id,
+        assetType: t.assetType,
+        assetName: metrics.assetName,
+        assetRarity: metrics.assetRarity,
+        assetQuality: metrics.assetQuality,
+        assetUpgradeLevel: metrics.assetUpgradeLevel,
+        assetUnavailable: metrics.assetUnavailable,
+        assetHistoryEstimated: metrics.assetHistoryEstimated,
+        referenceReliable: metrics.referenceReliable,
+        unitPrice: Number(t.unitPrice),
+        quantity: Number(t.quantity),
+        gross: metrics.gross,
+        refUnitValue: metrics.refUnitValue,
+        refTotalValue: metrics.refTotalValue,
+        excessGold: metrics.excessGold,
+        priceRatio: metrics.priceRatio,
+        seller: {
+          id: t.sellerId,
+          publicId: seller?.publicId ?? 0,
+          nickname: seller?.nickname ?? t.sellerId.slice(0, 8),
+          level: seller?.level ?? 0,
+          gold: Number(seller?.gold ?? 0),
+          goldPenaltyTotal: Number(seller?.goldPenaltyTotal ?? 0),
+          marketAccessStatus: seller?.marketAccessStatus ?? 'enabled',
+          isBanned: bannedSet.has(t.sellerId) || seller?.marketAccessStatus === 'banned',
+        },
+        buyer: {
+          id: t.buyerId,
+          publicId: buyer?.publicId ?? 0,
+          nickname: buyer?.nickname ?? t.buyerId.slice(0, 8),
+          level: buyer?.level ?? 0,
+          gold: Number(buyer?.gold ?? 0),
+          goldPenaltyTotal: Number(buyer?.goldPenaltyTotal ?? 0),
+          marketAccessStatus: buyer?.marketAccessStatus ?? 'enabled',
+          isBanned: bannedSet.has(t.buyerId) || buyer?.marketAccessStatus === 'banned',
+        },
+        reviewStatus,
+        review,
+        createdAt: t.createdAt.toISOString(),
+      });
+    }
+
+    return {
+      items: flaggedAll.slice(0, limit),
+      summary: { totalFlagged: flaggedAll.length, pendingCount, handledCount },
+      serverTime: new Date().toISOString(),
+    };
+  });
+
+  app.post('/api/admin/rmt/trades/:tradeId/action', async (req, reply) => {
+    await requireAdmin(req, reply);
+    const tradeId = z.string().uuid().parse((req.params as any).tradeId);
+    const body = z.object({
+      target: z.enum(['seller', 'buyer', 'both']).default('seller'),
+      fineMultiplier: z.number().min(0).max(100).default(0),
+      fineBase: z.enum(['gross', 'excess']).default('gross'),
+      closeMarket: z.boolean().default(false),
+      banAccount: z.boolean().default(false),
+      banReason: z.string().max(200).optional().default('倒金违规'),
+      ignoreOnly: z.boolean().default(false),
+      note: z.string().max(200).optional().default(''),
+    }).parse(req.body as any);
+
+    const trade = (await db.select().from(schema.marketTrades).where(eq(schema.marketTrades.id, tradeId)))[0];
+    if (!trade) throw new AppError('TRADE_NOT_FOUND', '未找到该成交记录。', 404);
+
+    const [fishRows, orderRows] = await Promise.all([
+      trade.fishId ? db.select().from(schema.fish).where(eq(schema.fish.id, trade.fishId)) : Promise.resolve([]),
+      trade.sellerOrderId || trade.buyerOrderId
+        ? db.select().from(schema.marketOrders).where(inArray(schema.marketOrders.id, [trade.sellerOrderId, trade.buyerOrderId].filter((x): x is string => !!x)))
+        : Promise.resolve([]),
+    ]);
+    const gearIds = orderRows.map((o) => o.gearId).filter((x): x is string => !!x);
+    const gearRows = gearIds.length ? await db.select().from(schema.gearItems).where(inArray(schema.gearItems.id, gearIds)) : [];
+
+    const metrics = evaluateTradeRef(
+      trade,
+      new Map(fishRows.map((f) => [f.id, f])),
+      new Map(orderRows.map((o) => [o.id, o])),
+      new Map(gearRows.map((g) => [g.id, g])),
+    );
+
+    const baseVal = body.fineBase === 'excess' ? metrics.excessGold : metrics.gross;
+    const fineAmount = body.ignoreOnly ? 0 : computeRmtFineAmount(baseVal, body.fineMultiplier);
+
+    const targetIds = body.ignoreOnly
+      ? []
+      : body.target === 'both'
+        ? [...new Set([trade.sellerId, trade.buyerId])]
+        : body.target === 'buyer'
+          ? [trade.buyerId]
+          : [trade.sellerId];
+
+    const affectedPlayers: Array<{ playerId: string; nickname: string; goldAfter: number; marketAccessStatus: string }> = [];
+
+    await db.transaction(async (tx) => {
+      await lockRmtReviewsTx(tx);
+      const reviews = await loadRmtReviews(tx);
+      if (reviews[tradeId]?.status && reviews[tradeId].status !== 'pending') {
+        throw new AppError('RMT_ALREADY_HANDLED', '该交易已处理，不能重复处置。', 409);
+      }
+      await lockPlayersTx(tx, targetIds);
+      if (!body.ignoreOnly && targetIds.length > 0) {
+        const targetPlayers = await tx.select().from(schema.players).where(inArray(schema.players.id, targetIds)).orderBy(asc(schema.players.id));
+        for (const tp of targetPlayers) {
+          let nextMarketStatus = tp.marketAccessStatus;
+          if (body.banAccount) nextMarketStatus = 'banned';
+          else if (body.closeMarket) nextMarketStatus = 'disabled';
+
+          const [updated] = await tx.update(schema.players).set({
+            gold: sql`${schema.players.gold} - ${fineAmount}`,
+            goldPenaltyTotal: sql`${schema.players.goldPenaltyTotal} + ${fineAmount}`,
+            marketAccessStatus: nextMarketStatus,
+          }).where(eq(schema.players.id, tp.id)).returning();
+
+          if (body.banAccount) {
+            await tx.delete(schema.sessions).where(eq(schema.sessions.accountId, tp.accountId));
+            await tx.execute(sql`INSERT INTO banned_players (player_id, reason, expires_at, created_at) VALUES (${tp.id}, ${body.banReason || '倒金违规'}, NULL, now()) ON CONFLICT (player_id) DO UPDATE SET reason = EXCLUDED.reason, expires_at = EXCLUDED.expires_at`);
+          }
+
+          affectedPlayers.push({
+            playerId: tp.id,
+            nickname: tp.nickname,
+            goldAfter: Number(updated?.gold ?? tp.gold),
+            marketAccessStatus: nextMarketStatus,
+          });
+        }
+      }
+
+      reviews[tradeId] = {
+        status: body.ignoreOnly ? 'ignored' : 'penalized',
+        target: body.ignoreOnly ? null : body.target,
+        fineMultiplier: body.ignoreOnly ? 0 : body.fineMultiplier,
+        fineBase: body.fineBase,
+        fineAmount,
+        closeMarket: body.ignoreOnly ? false : body.closeMarket,
+        banAccount: body.ignoreOnly ? false : body.banAccount,
+        banReason: body.banReason,
+        note: body.note,
+        handledBy: ADMIN_USERNAME,
+        handledAt: new Date().toISOString(),
+        affectedPlayers,
+      };
+      await saveRmtReviews(reviews, tx);
+      await tx.insert(schema.adminAuditLogs).values({
+        actor: ADMIN_USERNAME, action: body.ignoreOnly ? 'rmt.ignore' : 'rmt.penalize',
+        targetType: 'market_trade', targetId: tradeId,
+        details: { ...body, fineAmount, affectedPlayers },
+      });
+    });
+
+    return { success: true, fineAmount, affectedPlayers };
   });
 
   // ============ logs ============

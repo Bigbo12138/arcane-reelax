@@ -8,6 +8,21 @@ import { buildSession } from './auth.js';
 import { AppError } from '../util/errors.js';
 import { QUEST_REROLL_COST } from '../constants.js';
 import { withPlayerLock } from '../services/playerLock.js';
+import { ensureQuestsTx, isArcaneSurgeActive, periodInfoFor, pickDistinctQuests, questSignature, QuestPeriod } from '../services/quests.js';
+import { computeMasteryBonusBasisPoints, ensureNextMasteryTarget, recomputePlayerBiomeMastery } from '../services/mastery.js';
+import { syncAchievementProgress } from '../services/achievements.js';
+
+let achViewStaticCache: { loadedAt: number; defs: (typeof schema.achievementDefinitions.$inferSelect)[]; titles: (typeof schema.titles.$inferSelect)[] } | null = null;
+async function getAchViewStatic() {
+  const now = Date.now();
+  if (achViewStaticCache && now - achViewStaticCache.loadedAt < 60_000) return achViewStaticCache;
+  const [defs, titles] = await Promise.all([
+    db.select().from(schema.achievementDefinitions).orderBy(asc(schema.achievementDefinitions.orderIndex)),
+    db.select().from(schema.titles),
+  ]);
+  achViewStaticCache = { loadedAt: now, defs, titles };
+  return achViewStaticCache;
+}
 
 export async function registerProgressionRoutes(app: FastifyInstance) {
   app.get('/api/quests', async (req, reply) => {
@@ -82,14 +97,14 @@ export async function registerProgressionRoutes(app: FastifyInstance) {
     if (body.periodKey !== periodInfo.key) throw new AppError('QUEST_PERIOD_EXPIRED', '当前任务周期已经结束，请刷新后重试。');
 
     const { rows, updatedGold, unlockedSet } = await withPlayerLock(authPlayer.id, async (tx) => {
+      await ensureQuestsTx(tx, authPlayer.id);
       await autoClaimCompletedQuestsTx(tx, authPlayer.id);
-      const [current, templates, playerBiomes] = await Promise.all([
+      const [current, playerBiomes] = await Promise.all([
         tx.select().from(schema.playerQuests).where(and(
           eq(schema.playerQuests.playerId, authPlayer.id),
           eq(schema.playerQuests.period, periodType),
           eq(schema.playerQuests.periodKey, periodInfo.key),
         )),
-        tx.select().from(schema.questTemplates).where(eq(schema.questTemplates.period, periodType)),
         tx.select().from(schema.playerBiomes).where(eq(schema.playerBiomes.playerId, authPlayer.id)),
       ]);
       if (current.length === 0) throw new AppError('QUEST_REROLL_UNAVAILABLE', '当前没有可重随的任务。');
@@ -104,19 +119,27 @@ export async function registerProgressionRoutes(app: FastifyInstance) {
       if (!deducted) throw new AppError('QUEST_REROLL_INSUFFICIENT_GOLD', '金币不足，任务没有发生变化。');
 
       const unlockedSet = new Set<string>(['b_001', ...playerBiomes.filter((pb: any) => pb.isUnlocked).map((pb: any) => pb.biomeId)]);
-      const usedTemplates = new Set<string>();
-      for (const quest of current.sort((a: any, b: any) => a.slot - b.slot)) {
-        if (quest.status === 'claimed' || quest.status === 'completed') {
-          if (quest.templateId) usedTemplates.add(quest.templateId);
-          continue;
-        }
-        const choices = templates.filter((template: any) => !usedTemplates.has(template.id));
-        const template = choices[Math.floor(Math.random() * choices.length)] ?? templates.find((item: any) => !usedTemplates.has(item.id));
-        if (!template) throw new AppError('QUEST_REROLL_UNAVAILABLE', '可用任务模板不足，无法重随。');
-        usedTemplates.add(template.id);
+      const sorted = [...current].sort((a: any, b: any) => a.slot - b.slot);
+      const completedQuests = sorted.filter((q: any) => q.status === 'claimed' || q.status === 'completed');
+      const inProgressQuests = sorted.filter((q: any) => q.status !== 'claimed' && q.status !== 'completed');
+      const keptSignatures = new Set<string>(completedQuests.map((q: any) => questSignature(q)));
+      const previousSignatures = new Set<string>(inProgressQuests.map((q: any) => questSignature(q)));
+      const excludeWeatherTasks = await isArcaneSurgeActive(tx);
+      const replacements = pickDistinctQuests(
+        periodType as QuestPeriod,
+        unlockedSet,
+        inProgressQuests.length,
+        keptSignatures,
+        previousSignatures,
+        { excludeWeatherTasks },
+      );
+
+      for (let i = 0; i < inProgressQuests.length; i += 1) {
+        const quest = inProgressQuests[i]!;
+        const replacement = replacements[i];
+        if (!replacement) throw new AppError('QUEST_REROLL_UNAVAILABLE', '可用任务模板不足，无法重随。');
         await tx.update(schema.playerQuests).set({
-          templateId: template.id,
-          ...questFromTemplate(template, unlockedSet),
+          ...replacement,
           periodKey: periodInfo.key,
           progress: 0,
           status: 'in_progress',
@@ -138,11 +161,10 @@ export async function registerProgressionRoutes(app: FastifyInstance) {
 
   app.get('/api/achievements', async (req, reply) => {
     const player = await requireAuth(req, reply);
-    await syncAchievements(player.id);
-    const [defs, progress, titles] = await Promise.all([
-      db.select().from(schema.achievementDefinitions).orderBy(asc(schema.achievementDefinitions.orderIndex)),
+    await syncAchievementProgress(player.id, true);
+    const [{ defs, titles }, progress] = await Promise.all([
+      getAchViewStatic(),
       db.select().from(schema.playerAchievements).where(eq(schema.playerAchievements.playerId, player.id)),
-      db.select().from(schema.titles),
     ]);
     const progMap = new Map(progress.map((p) => [p.achievementId, p]));
     const titleMap = new Map(titles.map((t) => [t.id, t.name]));
@@ -308,7 +330,10 @@ export async function registerProgressionRoutes(app: FastifyInstance) {
     const targets = await db.select().from(schema.masteryTargets).where(and(eq(schema.masteryTargets.biomeId, biomeId), eq(schema.masteryTargets.rarity, rarity))).orderBy(asc(schema.masteryTargets.levelIndex));
     const progress = await db.select().from(schema.playerMasteryProgress).where(eq(schema.playerMasteryProgress.playerId, player.id));
     const map = new Map(progress.map((row) => [row.targetId, row]));
-    const target = targets.find((item) => (map.get(item.id)?.completedLevel ?? 0) < 1);
+    let target = targets.find((item) => (map.get(item.id)?.completedLevel ?? 0) < 1) ?? null;
+    if (!target) {
+      target = await ensureNextMasteryTarget(db, biomeId, rarity, targets.length);
+    }
     if (!target) throw new AppError('TARGET_NOT_FOUND', '专精目标不存在或已完成。');
     const res = await contributeMastery(player.id, target.id, quantity);
     const state = await buildMasteryState(player.id);
@@ -457,55 +482,6 @@ async function autoClaimCompletedQuestsTx(tx: any, playerId: string) {
   }
 }
 
-function questFromTemplate(t: typeof schema.questTemplates.$inferSelect, unlockedSet?: Set<string>) {
-  let biomeName: string | null = null;
-  if (t.biomeId) {
-    const names: Record<string, string> = {
-      b_001: '月落溪谷', b_002: '雾语湿地', b_003: '镜潮海岸', b_004: '雷痕峡湾', b_005: '星根洞窟',
-      b_006: '霞栖湖原', b_007: '云汐悬湖', b_008: '赤砂涌泉', b_009: '极昼冰湾', b_010: '沉钟古港',
-      b_011: '翡翠洪林', b_012: '熔潮环礁', b_013: '天穹鲸海', b_014: '时镜回流', b_015: '星渊圣海',
-    };
-    biomeName = names[t.biomeId] ?? t.biomeId;
-  }
-  const baitName = t.baitTier ? baitTierName(t.baitTier) : null;
-  return {
-    category: t.category,
-    objectiveType: t.objectiveType,
-    description: t.descriptionTemplate
-      .replace('{target}', t.target.toLocaleString('zh-CN'))
-      .replace('{biome}', biomeName ?? '')
-      .replace('{weather}', weatherName(t.weatherId) ?? '')
-      .replace('{baittier}', baitName ?? ''),
-    target: t.target,
-    rewardRelics: t.rewardRelics,
-    rewardGold: t.rewardGold,
-    biomeId: t.biomeId,
-    biomeName,
-    isBiomeUnlocked: t.biomeId ? (unlockedSet ? unlockedSet.has(t.biomeId) : true) : null,
-    weatherId: t.weatherId,
-    weatherName: weatherName(t.weatherId),
-    baitId: t.baitTier ? 'bait_' + t.baitTier : null,
-    baitName,
-    rarity: t.rarity,
-    rarityName: t.rarity ? rarityNameOf(t.rarity) : null,
-    settlementMode: t.settlementMode,
-  };
-}
-
-function baitTierName(tier: string): string {
-  const map: Record<string, string> = { basic: '基础饵', low: '低级饵', medium: '中级饵', high: '高级饵', supreme: '顶级饵' };
-  return map[tier] ?? tier;
-}
-
-function weatherName(id: string | null): string | null {
-  if (!id) return null;
-  const map: Record<string, string> = {
-    clear: '晴朗', rain: '雨幕', gale: '强风', mist: '浓雾', heatwave: '热浪',
-    tempest: '雷暴', wither_tide: '枯潮', gilded_current: '金风', arcane_surge: '奥秘涌流',
-  };
-  return map[id] ?? id;
-}
-
 function rarityNameOf(id: string): string {
   const map: Record<string, string> = {
     common: '普通', uncommon: '罕见', fine: '精良', rare: '稀有', epic: '史诗',
@@ -520,33 +496,6 @@ function upgradeCostFor(rank: number): number {
     total += r <= 2 ? 1 : r <= 5 ? 2 : 3;
   }
   return total;
-}
-
-function periodInfoFor(period: string) {
-  const now = new Date();
-  const china = new Date(now.getTime() + 8 * 60 * 60 * 1000);
-  const p = (n: number) => String(n).padStart(2, '0');
-  const today = `${china.getUTCFullYear()}-${p(china.getUTCMonth() + 1)}-${p(china.getUTCDate())}`;
-  if (period === 'daily') {
-    return {
-      key: today,
-      startsAt: new Date(Date.UTC(china.getUTCFullYear(), china.getUTCMonth(), china.getUTCDate(), 0, 0, 0) - 8 * 3600 * 1000),
-      endsAt: new Date(Date.UTC(china.getUTCFullYear(), china.getUTCMonth(), china.getUTCDate() + 1, 0, 0, 0) - 8 * 3600 * 1000),
-    };
-  }
-  if (period === 'weekly') {
-    const monday = new Date(Date.UTC(china.getUTCFullYear(), china.getUTCMonth(), china.getUTCDate() - ((china.getUTCDay() + 6) % 7), 0, 0, 0) - 8 * 3600 * 1000);
-    return {
-      key: monday.toISOString().slice(0, 10),
-      startsAt: monday,
-      endsAt: new Date(monday.getTime() + 7 * 24 * 3600 * 1000),
-    };
-  }
-  return {
-    key: today.slice(0, 7),
-    startsAt: new Date(Date.UTC(china.getUTCFullYear(), china.getUTCMonth(), 1, 0, 0, 0) - 8 * 3600 * 1000),
-    endsAt: new Date(Date.UTC(china.getUTCFullYear(), china.getUTCMonth() + 1, 1, 0, 0, 0) - 8 * 3600 * 1000),
-  };
 }
 
 function achievementPublic(
@@ -624,32 +573,6 @@ function questPublic(q: typeof schema.playerQuests.$inferSelect, unlockedSet?: S
     rarityName: q.rarityName,
     settlementMode: q.settlementMode,
   };
-}
-
-async function ensureQuestsTx(tx: any, playerId: string) {
-  const playerBiomes = await tx.select().from(schema.playerBiomes).where(eq(schema.playerBiomes.playerId, playerId));
-  const unlockedSet = new Set<string>(['b_001', ...playerBiomes.filter((pb: any) => pb.isUnlocked).map((pb: any) => pb.biomeId)]);
-
-  for (const period of ['daily', 'weekly', 'monthly']) {
-    const info = periodInfoFor(period);
-    const existing = await tx.select().from(schema.playerQuests).where(and(
-      eq(schema.playerQuests.playerId, playerId),
-      eq(schema.playerQuests.period, period),
-      eq(schema.playerQuests.periodKey, info.key),
-    ));
-    if (existing.length > 0) continue;
-    const templates = await tx.select().from(schema.questTemplates).where(eq(schema.questTemplates.period, period));
-    for (const t of templates) {
-      await tx.insert(schema.playerQuests).values({
-        playerId,
-        period,
-        periodKey: info.key,
-        slot: t.slot,
-        templateId: t.id,
-        ...questFromTemplate(t, unlockedSet),
-      }).onConflictDoNothing();
-    }
-  }
 }
 
 async function syncAchievements(playerId: string) {
@@ -809,7 +732,10 @@ async function buildMasteryState(playerId: string) {
       const rarityTargets = rarityTargetsByRarity.get(rarity) ?? [];
       if (!rarityTargets.length) continue;
       const completedLevel = rarityCompletedMap.get(rarity) ?? 0;
-      const activeTarget = rarityTargets.find((item) => (progMap.get(item.id)?.completedLevel ?? 0) < 1) ?? null;
+      let activeTarget = rarityTargets.find((item) => (progMap.get(item.id)?.completedLevel ?? 0) < 1) ?? null;
+      if (!activeTarget) {
+        activeTarget = await ensureNextMasteryTarget(db, b.id, rarity, completedLevel);
+      }
       const isMaxed = !activeTarget;
       const isWaiting = !isMaxed && completedLevel >= biomeLevel + MAX_RARITY_LEAD;
       const rec = activeTarget ? progMap.get(activeTarget.id) : null;
@@ -818,8 +744,8 @@ async function buildMasteryState(playerId: string) {
       const requiredQuantity = activeTarget && !isWaiting ? Number(activeTarget.requiredQuantity) : 0;
       const contributedQuantity = activeTarget && !isWaiting ? Math.min(requiredQuantity, Math.max(0, Number(rec?.contributedQuantity ?? 0))) : 0;
       const completedTargets = rarityTargets.filter((item) => (progMap.get(item.id)?.completedLevel ?? 0) >= 1);
-      const xpBonusBasisPoints = completedTargets.reduce((sum, item) => sum + Number(item.xpBonusBasisPointsPerLevel ?? 250), 0);
-      const directGoldBonusBasisPoints = completedTargets.reduce((sum, item) => sum + Number(item.directGoldBonusBasisPointsPerLevel ?? 250), 0);
+      const xpBonusBasisPoints = completedTargets.reduce((sum, item) => sum + Number(item.xpBonusBasisPointsPerLevel ?? computeMasteryBonusBasisPoints(item.rarity)), 0);
+      const directGoldBonusBasisPoints = completedTargets.reduce((sum, item) => sum + Number(item.directGoldBonusBasisPointsPerLevel ?? computeMasteryBonusBasisPoints(item.rarity)), 0);
       rarities.push({
         rarity,
         rarityName: rarityNameOf(rarity),
@@ -995,10 +921,11 @@ async function contributeMastery(playerId: string, targetId: string, qty: number
       for (const bt of biomeTargets) {
         const lv = bt.id === target.id ? completedLevel : Number((bpMap.get(bt.id) as any)?.completedLevel ?? 0);
         if (lv >= 1) {
-          totalXpBp += Number(bt.xpBonusBasisPointsPerLevel ?? 250);
-          totalGoldBp += Number(bt.directGoldBonusBasisPointsPerLevel ?? 250);
+          totalXpBp += Number(bt.xpBonusBasisPointsPerLevel ?? computeMasteryBonusBasisPoints(bt.rarity));
+          totalGoldBp += Number(bt.directGoldBonusBasisPointsPerLevel ?? computeMasteryBonusBasisPoints(bt.rarity));
         }
       }
+      await ensureNextMasteryTarget(tx, target.biomeId, target.rarity, target.levelIndex + 1);
       const playerBiome = playerBiomeRows[0];
       await tx.insert(schema.playerBiomes).values({
         playerId,

@@ -1,3 +1,5 @@
+import crypto from 'node:crypto';
+import zlib from 'node:zlib';
 import { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { db } from '../db/client.js';
@@ -15,28 +17,44 @@ import { settleAllRunsTx, buildFishingState, summarizeSettlement, startFishingRu
 import { syncAchievementProgress } from '../services/achievements.js';
 import { computeRareFishHardPity, loadPityReductionPercent, loadPlayerPityState } from '../services/rareFishPity.js';
 
+let bootstrapCache: { expiresAt: number; json: string; gz: Buffer; etag: string } | null = null;
+
+let avatarImageCache: { loadedAt: number; avatars: Map<string, string>; fish: Map<string, string> } | null = null;
+
+async function getAvatarImageMaps() {
+  const now = Date.now();
+  if (avatarImageCache && now - avatarImageCache.loadedAt < 60_000) {
+    return avatarImageCache;
+  }
+  const [avatarRows, fishRows] = await Promise.all([
+    db.select({ id: schema.avatars.id, imagePath: schema.avatars.imagePath }).from(schema.avatars),
+    db.select({ id: schema.fish.id, imagePath: schema.fish.imagePath }).from(schema.fish),
+  ]);
+  const avatars = new Map<string, string>();
+  for (const a of avatarRows) {
+    if (a.imagePath && !a.imagePath.startsWith('/api/avatars/')) {
+      avatars.set(a.id, a.imagePath);
+    }
+  }
+  const fish = new Map<string, string>();
+  for (const f of fishRows) {
+    if (f.imagePath) fish.set(f.id, f.imagePath);
+  }
+  avatarImageCache = { loadedAt: now, avatars, fish };
+  return avatarImageCache;
+}
+
 export async function registerContentRoutes(app: FastifyInstance) {
   app.get('/api/avatars/:avatarId/image', async (req, reply) => {
-    const avatarId = String((req.params as any).avatarId);
+    const avatarId = String((req.params as any).avatarId || 'moonfall-scout');
     if (/^(?:13000000|14000000)-/.test(avatarId)) return reply.redirect(`/avatars/${avatarId}.webp`);
-    const themes: Record<string, { a: string; b: string; c: string; mark: string }> = {
-      '13000000-0000-4000-8000-000000000001': { a: '#d8f1f4', b: '#3c8da0', c: '#efd084', mark: '月' },
-      '13000000-0000-4000-8000-000000000002': { a: '#c8e3e7', b: '#274f69', c: '#80d9d5', mark: '潮' },
-      '13000000-0000-4000-8000-000000000003': { a: '#f7d0ba', b: '#a94c42', c: '#efb74f', mark: '烬' },
-      '13000000-0000-4000-8000-000000000004': { a: '#d8cff2', b: '#514785', c: '#9ce1d8', mark: '星' },
-      '13000000-0000-4000-8000-000000000005': { a: '#f4e2a9', b: '#6e4a8d', c: '#62d3cb', mark: '奥' },
-    };
-    const theme = themes[avatarId] ?? { a: '#d8eef0', b: '#2c7d88', c: '#efbd4e', mark: '鱼' };
-    const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
-      <defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop stop-color="${theme.a}"/><stop offset="1" stop-color="${theme.b}"/></linearGradient></defs>
-      <rect width="256" height="256" rx="128" fill="url(#g)"/>
-      <circle cx="128" cy="128" r="98" fill="none" stroke="${theme.c}" stroke-opacity=".55" stroke-width="3"/>
-      <path d="M58 135c25-32 51-42 83-37 22 4 39 17 58 34-19 17-39 28-62 31-30 4-55-8-79-28Z" fill="#fff" fill-opacity=".72" stroke="${theme.b}" stroke-width="3"/>
-      <path d="M139 98l21-25 4 30M139 173l21 24 5-31" fill="${theme.c}" fill-opacity=".85"/>
-      <circle cx="94" cy="124" r="5" fill="${theme.b}"/><path d="M86 140c10 8 22 11 35 9" fill="none" stroke="${theme.c}" stroke-width="4" stroke-linecap="round"/>
-      <text x="128" y="224" text-anchor="middle" font-family="serif" font-size="22" fill="${theme.b}" opacity=".85">${theme.mark}</text>
-    </svg>`;
-    return reply.type('image/svg+xml').header('Cache-Control', 'public, max-age=604800').send(svg);
+    const maps = await getAvatarImageMaps();
+    const mappedAvatar = maps.avatars.get(avatarId);
+    if (mappedAvatar) return reply.redirect(mappedAvatar);
+    const fishKey = avatarId.startsWith('fish:') ? avatarId.slice(5) : avatarId;
+    const mappedFish = maps.fish.get(fishKey);
+    if (mappedFish) return reply.redirect(mappedFish);
+    return reply.redirect(maps.avatars.get('moonfall-scout') ?? '/fish/b_001_common_01.90188ba7bdd6cf23.webp');
   });
 
   app.get('/api/site-config', async () => publicSiteConfig());
@@ -51,53 +69,78 @@ export async function registerContentRoutes(app: FastifyInstance) {
 
   app.get('/api/content/bootstrap', async (req, reply) => {
     await requireAuthOrNull(req, reply);
-    const [meta, biomes, fish, avatars, baits, rods, weather] = await Promise.all([
-      db.select().from(schema.contentMeta),
-      db.select().from(schema.biomes).orderBy(schema.biomes.orderIndex),
-      db.select().from(schema.fish),
-      db.select().from(schema.avatars).where(eq(schema.avatars.source, 'base')).orderBy(schema.avatars.orderIndex),
-      db.select().from(schema.baits).orderBy(schema.baits.orderIndex),
-      db.select().from(schema.rods).orderBy(schema.rods.orderIndex),
-      db.select().from(schema.weather).orderBy(schema.weather.orderIndex),
-    ]);
+    const nowMs = Date.now();
+    if (!bootstrapCache || nowMs >= bootstrapCache.expiresAt) {
+      const [meta, biomes, fish, avatars, baits, rods, weather] = await Promise.all([
+        db.select().from(schema.contentMeta),
+        db.select().from(schema.biomes).orderBy(schema.biomes.orderIndex),
+        db.select().from(schema.fish),
+        db.select().from(schema.avatars).where(eq(schema.avatars.source, 'base')).orderBy(schema.avatars.orderIndex),
+        db.select().from(schema.baits).orderBy(schema.baits.orderIndex),
+        db.select().from(schema.rods).orderBy(schema.rods.orderIndex),
+        db.select().from(schema.weather).orderBy(schema.weather.orderIndex),
+      ]);
 
-    return {
-      contentVersion: meta[0]?.contentVersion ?? '2026.22',
-      statResetCost: { currency: 'gold', amount: meta[0]?.statResetCostGold ?? 10000 },
-      rarities: RARITIES,
-      biomes: biomes.map((b) => ({
-        id: b.id, name: b.name, theme: b.theme,
-        requiredLevel: b.requiredLevel, unlockCost: b.unlockCost, valueMultiplier: b.valueMultiplier,
-      })),
-      fish: fish.map((f) => ({
-        id: f.id, name: f.name, description: f.description, category: '鱼类',
-        biomeId: f.biomeId, rarity: f.rarity, sellPrice: f.sellPrice, imagePath: f.imagePath,
-      })),
-      avatars: avatars.map((a) => ({ id: a.id, name: a.name, imagePath: a.imagePath, isActive: a.isActive })),
-      baits: baits.map((b) => ({
-        id: b.id, tier: b.tier, name: b.name, unitPrice: b.unitPrice, luck: b.luck,
-        minRarity: b.minRarityIndex, maxRarity: b.maxRarityIndex,
-        fishRarityMultipliers: b.fishRarityMultipliers ?? {},
-        allowsRelic: b.allowsRelic, allowsGear: b.allowsGear, allowsChest: b.allowsChest, isUnlimited: b.isUnlimited,
-      })),
-      rods: rods.map((r) => ({
-        id: r.id, name: r.name, description: r.description, requiredLevel: r.requiredLevel,
-        purchaseCost: r.purchaseCost, baseUpgradeCost: r.baseUpgradeCost, upgradeCostGrowth: r.upgradeCostGrowth,
-        maxLevel: r.maxLevel, statPerLevel: r.statPerLevel ?? {}, specialEffect: r.specialEffect ?? null,
-        gearCategoryMultiplier: r.specialEffect?.kind === 'gear_weight' ? 1 + r.specialEffect.value / 10_000 : undefined,
-        chestCategoryMultiplier: r.specialEffect?.kind === 'chest_weight' ? 1 + r.specialEffect.value / 10_000 : undefined,
-      })),
-      weather: weather.map((w) => ({
-        id: w.id, name: w.name, effect: w.effect, refreshWeight: w.refreshWeight,
-        xpMultiplier: w.xpMultiplier, quantityBonus: w.quantityBonus,
-        gearCategoryMultiplier: w.gearCategoryMultiplier, relicCategoryMultiplier: w.relicCategoryMultiplier,
-        rarityMultipliers: w.rarityMultipliers ?? {}, directGoldRangeBonus: w.directGoldRangeBonus ?? null,
-        excludedBiomeIds: w.excludedBiomeIds ?? [], rarityDisplayPercentages: w.rarityDisplayPercentages ?? {},
-      })),
-      gearSlots: [...GEAR_SLOTS, 'magic_stone'],
-      equippedGearSlots: ['head', 'chest', 'legs', 'boots', 'gloves', 'ring_1', 'ring_2', 'amulet', 'charm', 'magic_stone'],
-      serverTime: new Date().toISOString(),
-    };
+      const body = {
+        contentVersion: meta[0]?.contentVersion ?? '2026.22',
+        statResetCost: { currency: 'gold', amount: meta[0]?.statResetCostGold ?? 10000 },
+        rarities: RARITIES,
+        biomes: biomes.map((b) => ({
+          id: b.id, name: b.name, theme: b.theme,
+          requiredLevel: b.requiredLevel, unlockCost: b.unlockCost, valueMultiplier: b.valueMultiplier,
+        })),
+        fish: fish.map((f) => ({
+          id: f.id, name: f.name, description: f.description, category: '鱼类',
+          biomeId: f.biomeId, rarity: f.rarity, sellPrice: f.sellPrice, imagePath: f.imagePath,
+        })),
+        avatars: avatars.map((a) => ({ id: a.id, name: a.name, imagePath: a.imagePath, isActive: a.isActive })),
+        baits: baits.map((b) => ({
+          id: b.id, tier: b.tier, name: b.name, unitPrice: b.unitPrice, luck: b.luck,
+          minRarity: b.minRarityIndex, maxRarity: b.maxRarityIndex,
+          fishRarityMultipliers: b.fishRarityMultipliers ?? {},
+          allowsRelic: b.allowsRelic, allowsGear: b.allowsGear, allowsChest: b.allowsChest, isUnlimited: b.isUnlimited,
+        })),
+        rods: rods.map((r) => ({
+          id: r.id, name: r.name, description: r.description, requiredLevel: r.requiredLevel,
+          purchaseCost: r.purchaseCost, baseUpgradeCost: r.baseUpgradeCost, upgradeCostGrowth: r.upgradeCostGrowth,
+          maxLevel: r.maxLevel, statPerLevel: r.statPerLevel ?? {}, specialEffect: r.specialEffect ?? null,
+          gearCategoryMultiplier: r.specialEffect?.kind === 'gear_weight' ? 1 + r.specialEffect.value / 10_000 : undefined,
+          chestCategoryMultiplier: r.specialEffect?.kind === 'chest_weight' ? 1 + r.specialEffect.value / 10_000 : undefined,
+        })),
+        weather: weather.map((w) => ({
+          id: w.id, name: w.name, effect: w.effect, refreshWeight: w.refreshWeight,
+          xpMultiplier: w.xpMultiplier, quantityBonus: w.quantityBonus,
+          gearCategoryMultiplier: w.gearCategoryMultiplier, relicCategoryMultiplier: w.relicCategoryMultiplier,
+          rarityMultipliers: w.rarityMultipliers ?? {}, directGoldRangeBonus: w.directGoldRangeBonus ?? null,
+          excludedBiomeIds: w.excludedBiomeIds ?? [], rarityDisplayPercentages: w.rarityDisplayPercentages ?? {},
+        })),
+        gearSlots: [...GEAR_SLOTS, 'magic_stone'],
+        equippedGearSlots: ['head', 'chest', 'legs', 'boots', 'gloves', 'ring_1', 'ring_2', 'amulet', 'charm', 'magic_stone'],
+        serverTime: new Date().toISOString(),
+      };
+
+      const json = JSON.stringify(body);
+      const etag = 'W/"' + crypto.createHash('sha1').update(json).digest('hex').slice(0, 16) + '"';
+      const gz = zlib.gzipSync(Buffer.from(json), { level: 6 });
+      bootstrapCache = { expiresAt: nowMs + 60_000, json, gz, etag };
+    }
+
+    reply.header('Cache-Control', 'public, max-age=60');
+    reply.header('ETag', bootstrapCache.etag);
+    reply.header('Vary', 'Accept-Encoding');
+
+    if (req.headers['if-none-match'] === bootstrapCache.etag) {
+      return reply.code(304).send();
+    }
+
+    const ae = String(req.headers['accept-encoding'] ?? '');
+    reply.header('Content-Type', 'application/json; charset=utf-8');
+    if (/\bgzip\b/i.test(ae)) {
+      reply.header('Content-Encoding', 'gzip');
+      reply.header('Content-Length', bootstrapCache.gz.length);
+      return reply.send(bootstrapCache.gz);
+    }
+    return reply.send(bootstrapCache.json);
   });
 
   app.get('/api/biomes', async (req, reply) => {
@@ -269,16 +312,49 @@ export async function registerContentRoutes(app: FastifyInstance) {
   };
   app.put('/api/player/current-biome', switchPersonalBiome);
 
+  let staticContentCache: {
+    loadedAt: number;
+    biomes: (typeof schema.biomes.$inferSelect)[];
+    biomeMap: Map<string, typeof schema.biomes.$inferSelect>;
+    fish: (typeof schema.fish.$inferSelect)[];
+    fishByBiome: Map<string, (typeof schema.fish.$inferSelect)[]>;
+    fishRarityById: Map<string, string>;
+    weatherDefs: (typeof schema.weather.$inferSelect)[];
+  } | null = null;
+
+  async function getStaticContent() {
+    const now = Date.now();
+    if (staticContentCache && now - staticContentCache.loadedAt < 60_000) {
+      return staticContentCache;
+    }
+    const [biomes, fish, weatherDefs] = await Promise.all([
+      db.select().from(schema.biomes).orderBy(schema.biomes.orderIndex),
+      db.select().from(schema.fish),
+      db.select().from(schema.weather).orderBy(schema.weather.orderIndex),
+    ]);
+    const biomeMap = new Map(biomes.map((b) => [b.id, b]));
+    const fishByBiome = new Map<string, (typeof schema.fish.$inferSelect)[]>();
+    const fishRarityById = new Map<string, string>();
+    for (const f of fish) {
+      fishRarityById.set(f.id, f.rarity);
+      const list = fishByBiome.get(f.biomeId) ?? [];
+      list.push(f);
+      fishByBiome.set(f.biomeId, list);
+    }
+    staticContentCache = { loadedAt: now, biomes, biomeMap, fish, fishByBiome, fishRarityById, weatherDefs };
+    return staticContentCache;
+  }
+
   app.get('/api/fishpedia', async (req, reply) => {
     const player = await requireAuth(req, reply);
     const biomeId = String((req.query as any).biomeId ?? 'b_001');
-    const biome = (await db.select().from(schema.biomes).where(eq(schema.biomes.id, biomeId)))[0];
-    if (!biome) throw new AppError('BIOME_NOT_FOUND', '地图不存在。');
-
-    const [fishRows, inv] = await Promise.all([
-      db.select().from(schema.fish).where(eq(schema.fish.biomeId, biomeId)),
+    const [staticData, inv] = await Promise.all([
+      getStaticContent(),
       db.select().from(schema.playerInventoryFish).where(eq(schema.playerInventoryFish.playerId, player.id)),
     ]);
+    const biome = staticData.biomeMap.get(biomeId);
+    if (!biome) throw new AppError('BIOME_NOT_FOUND', '地图不存在。');
+    const fishRows = staticData.fishByBiome.get(biomeId) ?? [];
 
     const invMap = new Map(inv.filter((i) => i.totalCaught > 0).map((i) => [i.fishId, i]));
     const discovered = fishRows.filter((f) => invMap.has(f.id));
@@ -336,7 +412,7 @@ export async function registerContentRoutes(app: FastifyInstance) {
         const hasEarlyAccess = isDualStat && hasDualRodEarlyAccess;
         const stats = { strength: 0, intelligence: 0, luck: 0, endurance: 0 };
         for (const [k, v] of Object.entries(r.statPerLevel ?? {})) {
-          stats[k as keyof typeof stats] = (v as number) * Math.max(0, level - 1);
+          stats[k as keyof typeof stats] = isOwned ? (v as number) * Math.max(0, level) : 0;
         }
         const remainingLevels = isOwned ? Math.max(0, r.maxLevel - level) : 0;
         const upgradeLevels = [...new Set([1, 5, 10, 25, remainingLevels].filter((amount) => amount > 0 && amount <= remainingLevels))].sort((a, b) => a - b);
@@ -354,8 +430,8 @@ export async function registerContentRoutes(app: FastifyInstance) {
           hasEarlyAccess,
           level: isOwned ? level : null,
           nextUpgradeCost: upgradeOptions[0]?.cost ?? null,
-          resetRefundGold: isOwned ? Math.floor((owned?.investedGold ?? 0) * 0.75) : 0,
-          resetRefundBasisPoints: 7500,
+          resetRefundGold: isOwned ? Math.floor((owned?.investedGold ?? 0) * (Number(player.freeRodResetCredits ?? 0) > 0 ? 1 : 0.75)) : 0,
+          resetRefundBasisPoints: Number(player.freeRodResetCredits ?? 0) > 0 ? 10_000 : 7_500,
           upgradeOptions,
           stats,
         };
@@ -489,72 +565,72 @@ export async function registerContentRoutes(app: FastifyInstance) {
 
   app.get('/api/statistics', async (req, reply) => {
     const player = await requireAuth(req, reply);
-    const [biomes, totalFish, stats, weatherCasts, runs, invRows, weatherDefs] = await Promise.all([
-      db.select().from(schema.biomes).orderBy(schema.biomes.orderIndex),
-      db.select().from(schema.fish),
+    const [staticData, stats, weatherCasts, runGroups, invRows, biomeCasts] = await Promise.all([
+      getStaticContent(),
       db.select().from(schema.playerStats).where(eq(schema.playerStats.playerId, player.id)),
       db.select().from(schema.playerWeatherCasts).where(eq(schema.playerWeatherCasts.playerId, player.id)),
-      db.select().from(schema.fishingRuns).where(eq(schema.fishingRuns.playerId, player.id)).orderBy(asc(schema.fishingRuns.startedAt)),
+      db.select({
+        biomeId: schema.fishingRuns.biomeId,
+        mode: schema.fishingRuns.mode,
+        batchGold: sql<number>`coalesce(sum(${schema.fishingRuns.batchGold}), 0)::bigint`,
+        batchExperience: sql<number>`coalesce(sum(${schema.fishingRuns.batchExperience}), 0)::bigint`,
+        batchFishQuantity: sql<number>`coalesce(sum(${schema.fishingRuns.batchFishQuantity}), 0)::bigint`,
+        batchRelics: sql<number>`coalesce(sum(${schema.fishingRuns.batchRelics}), 0)::bigint`,
+      }).from(schema.fishingRuns)
+        .where(eq(schema.fishingRuns.playerId, player.id))
+        .groupBy(schema.fishingRuns.biomeId, schema.fishingRuns.mode),
       db.select().from(schema.playerInventoryFish).where(eq(schema.playerInventoryFish.playerId, player.id)),
-      db.select().from(schema.weather).orderBy(schema.weather.orderIndex),
+      db.select().from(schema.playerBiomeCasts).where(eq(schema.playerBiomeCasts.playerId, player.id)),
     ]);
+    const { biomes, fish: totalFish, fishRarityById, weatherDefs } = staticData;
     const st = stats[0];
 
     const byBiome = new Map<string, { casts: number; fishCaught: number; fishingGold: number; fishingExperience: number }>();
     for (const b of biomes) byBiome.set(b.id, { casts: 0, fishCaught: 0, fishingGold: 0, fishingExperience: 0 });
+    for (const row of biomeCasts) {
+      const entry = byBiome.get(row.biomeId);
+      if (entry) entry.casts += Number(row.casts ?? 0);
+    }
     const byRarity = new Map<string, number>();
     let fishingGold = 0, fishingExperience = 0;
     let runsRelicDrops = 0;
-    let exoticCurrentDry = 0, exoticMaxDry = 0;
-    let arcaneCurrentDry = 0, arcaneMaxDry = 0;
     const byMode = new Map<string, { casts: number; fishCaught: number; fishingGold: number; fishingExperience: number }>();
 
-    for (const r of runs) {
-      const resultsArr = Array.isArray(r.results) ? (r.results as any[]) : [];
-      const castsInRun = resultsArr.length;
+    for (const r of runGroups) {
+      const bg = Number(r.batchGold ?? 0);
+      const be = Number(r.batchExperience ?? 0);
+      const bfq = Number(r.batchFishQuantity ?? 0);
       const key = byBiome.get(r.biomeId);
       if (key) {
-        key.casts += castsInRun;
-        key.fishingGold += Number(r.batchGold ?? 0);
-        key.fishingExperience += Number(r.batchExperience ?? 0);
+        key.fishingGold += bg;
+        key.fishingExperience += be;
+        key.fishCaught += bfq;
       }
-      fishingGold += Number(r.batchGold ?? 0);
-      fishingExperience += Number(r.batchExperience ?? 0);
+      fishingGold += bg;
+      fishingExperience += be;
       const mk = byMode.get(r.mode) ?? { casts: 0, fishCaught: 0, fishingGold: 0, fishingExperience: 0 };
-      mk.casts += castsInRun;
-      mk.fishingGold += Number(r.batchGold ?? 0);
-      mk.fishingExperience += Number(r.batchExperience ?? 0);
+      mk.fishingGold += bg;
+      mk.fishingExperience += be;
+      mk.fishCaught += bfq;
       byMode.set(r.mode, mk);
-
-      let runResultRelicDrops = 0;
-      for (const res of resultsArr) {
-        if ((res.relics ?? 0) > 0) runResultRelicDrops += 1;
-        if (res.kind === 'fish') {
-          const bb = byBiome.get(r.biomeId);
-          if (bb) bb.fishCaught += res.quantity ?? 0;
-          byRarity.set(res.rarity, (byRarity.get(res.rarity) ?? 0) + (res.quantity ?? 0));
-          const mm = byMode.get(r.mode);
-          if (mm) mm.fishCaught += res.quantity ?? 0;
-        }
-        if (res.kind === 'fish' && res.rarity === 'exotic') {
-          exoticCurrentDry = 0;
-        } else {
-          exoticCurrentDry += 1;
-          if (exoticCurrentDry > exoticMaxDry) exoticMaxDry = exoticCurrentDry;
-        }
-        if (res.kind === 'fish' && res.rarity === 'arcane') {
-          arcaneCurrentDry = 0;
-        } else {
-          arcaneCurrentDry += 1;
-          if (arcaneCurrentDry > arcaneMaxDry) arcaneMaxDry = arcaneCurrentDry;
-        }
-      }
-      runsRelicDrops += Math.max(runResultRelicDrops, Number(r.batchRelics ?? 0) > 0 && runResultRelicDrops === 0 ? Number(r.batchRelics) : runResultRelicDrops);
+      runsRelicDrops += Number(r.batchRelics ?? 0);
     }
 
     const discovered = invRows.filter((i) => i.totalCaught > 0).length;
     const wMap = new Map(weatherCasts.map((x) => [x.weatherId, x.casts]));
     const relicDropCount = Math.max(Number(player.totalRelicDrops ?? 0), runsRelicDrops);
+    for (const row of invRows) {
+      const caught = Number(row.totalCaught ?? 0);
+      if (caught <= 0) continue;
+      const rarity = fishRarityById.get(row.fishId);
+      if (!rarity) continue;
+      byRarity.set(rarity, (byRarity.get(rarity) ?? 0) + caught);
+    }
+    for (const mode of ['online', 'offline'] as const) {
+      const entry = byMode.get(mode) ?? { casts: 0, fishCaught: 0, fishingGold: 0, fishingExperience: 0 };
+      entry.casts = mode === 'online' ? Number(st?.onlineCasts ?? 0) : Number(st?.offlineCasts ?? 0);
+      byMode.set(mode, entry);
+    }
 
     const [playerCtx, biomeWeather, baitRows, storedPity, pityReductionPercent] = await Promise.all([
       loadPlayerContext(player.id),
@@ -570,10 +646,10 @@ export async function registerContentRoutes(app: FastifyInstance) {
       weather: activeWeatherDef,
       pityReductionPercent,
     });
-    const finalExoticDry = storedPity.initialized ? storedPity.exoticCurrentDryCasts : exoticCurrentDry;
-    const finalExoticMax = Math.max(storedPity.exoticMaxDryCasts, exoticMaxDry, finalExoticDry);
-    const finalArcaneDry = storedPity.initialized ? storedPity.arcaneCurrentDryCasts : arcaneCurrentDry;
-    const finalArcaneMax = Math.max(storedPity.arcaneMaxDryCasts, arcaneMaxDry, finalArcaneDry);
+    const finalExoticDry = storedPity.exoticCurrentDryCasts;
+    const finalExoticMax = Math.max(storedPity.exoticMaxDryCasts, finalExoticDry);
+    const finalArcaneDry = storedPity.arcaneCurrentDryCasts;
+    const finalArcaneMax = Math.max(storedPity.arcaneMaxDryCasts, finalArcaneDry);
 
     return {
       totals: {
@@ -737,7 +813,7 @@ export async function registerContentRoutes(app: FastifyInstance) {
     const authPlayer = await requireAuth(req, reply);
     const rodId = String((req.params as any).rodId);
 
-    const { updatedPlayer, refund } = await withPlayerLock(authPlayer.id, async (tx) => {
+    const { updatedPlayer, refund, useFreeCredit } = await withPlayerLock(authPlayer.id, async (tx) => {
       const owned = (await tx.select().from(schema.playerRods).where(and(
         eq(schema.playerRods.playerId, authPlayer.id),
         eq(schema.playerRods.rodId, rodId),
@@ -745,7 +821,9 @@ export async function registerContentRoutes(app: FastifyInstance) {
       if (!owned?.isOwned) throw new AppError('ROD_NOT_OWNED', '尚未拥有该鱼竿。');
       if (owned.level <= 1) throw new AppError('ROD_NOT_UPGRADED', '鱼竿尚未升级。');
 
-      const refund = Math.floor(Number(owned.investedGold ?? 0) * 0.75);
+      const creditRow = (await tx.select({ credits: schema.players.freeRodResetCredits }).from(schema.players).where(eq(schema.players.id, authPlayer.id)))[0];
+      const useFreeCredit = Number(creditRow?.credits ?? 0) > 0;
+      const refund = Math.floor(Number(owned.investedGold ?? 0) * (useFreeCredit ? 1 : 0.75));
       const resetRows = await tx.update(schema.playerRods)
         .set({ level: 1, investedGold: 0, upgradeCount: 0 })
         .where(and(
@@ -757,15 +835,18 @@ export async function registerContentRoutes(app: FastifyInstance) {
       if (!resetRows.length) throw new AppError('ROD_NOT_UPGRADED', '鱼竿尚未升级。');
 
       const [updatedPlayer] = await tx.update(schema.players)
-        .set({ gold: sql`${schema.players.gold} + ${refund}` })
+        .set({
+          gold: sql`${schema.players.gold} + ${refund}`,
+          ...(useFreeCredit ? { freeRodResetCredits: sql`${schema.players.freeRodResetCredits} - 1` } : {}),
+        })
         .where(eq(schema.players.id, authPlayer.id))
         .returning();
 
-      return { updatedPlayer, refund };
+      return { updatedPlayer, refund, useFreeCredit };
     });
 
     const session = await buildSession(updatedPlayer);
-    return { player: session.player, refundGold: refund, serverTime: new Date().toISOString() };
+    return { player: session.player, refundGold: refund, usedFreeResetCredit: useFreeCredit, serverTime: new Date().toISOString() };
   });
 }
 

@@ -10,6 +10,13 @@ import { EXCHANGE_LIMITS } from '../constants.js';
 import { collapsePlayerBuffs, grantGlobalBuff, grantPlayerBuff } from '../services/buffs.js';
 import { getWeatherForBiome, nextCycleStart } from '../services/weather.js';
 import { loadPlayerContext } from '../services/playerState.js';
+import { withPlayerLock } from '../services/playerLock.js';
+import { computePurchasedConvenienceWindow, loadLighthouseLitUntil, resolveConvenienceEntitlementStatus } from '../services/lighthouseConvenience.js';
+import { buildDailyCheckInLeaderboard, type DailyCheckInLeaderboardEntry } from '../services/dailyCheckInLeaderboard.js';
+import {
+  planFishContribution,
+  targetContributionForSetting,
+} from '../services/routeAssistantSacrifice.js';
 
 export async function registerShopRoutes(app: FastifyInstance) {
   app.get('/api/shop', async (req, reply) => {
@@ -23,7 +30,7 @@ export async function registerShopRoutes(app: FastifyInstance) {
 
     const [shop, buffs, avatars] = await Promise.all([
       db.select().from(schema.shopBuffs).orderBy(schema.shopBuffs.orderIndex),
-      db.select().from(schema.shopBuffs).where(eq(schema.shopBuffs.shop, tab)),
+      db.select().from(schema.shopBuffs).where(eq(schema.shopBuffs.shop, tab)).orderBy(schema.shopBuffs.orderIndex),
       db.select().from(schema.avatars).where(eq(schema.avatars.source, 'shop')),
     ]);
 
@@ -155,7 +162,7 @@ export async function registerShopRoutes(app: FastifyInstance) {
           nickname: p?.nickname ?? '神秘钓手',
           guildTag: null,
           level: p?.level ?? 1,
-          avatar: { id: p?.avatarId ?? 'moonfall-scout', name: '钓手', imagePath: '/fish/b_001_common_01.webp', isActive: true },
+          avatar: { id: p?.avatarId ?? 'moonfall-scout', name: p?.avatarId ?? 'moonfall-scout', imagePath: `/api/avatars/${p?.avatarId ?? 'moonfall-scout'}/image`, isActive: true },
           equippedTitle: null,
           nameStyle: { mode: p?.nameStyleMode ?? 'default', colors: p?.nameStyleColors ?? [], angle: p?.nameStyleAngle ?? undefined },
         },
@@ -203,8 +210,12 @@ export async function registerShopRoutes(app: FastifyInstance) {
         eq(schema.playerAvatars.playerId, player.id), eq(schema.playerAvatars.avatarId, avatar.id),
       ));
       if (owned.length) throw new AppError('ALREADY_OWNED', '已拥有该头像。');
-      await db.transaction(async (tx) => {
-        await tx.update(schema.players).set({ [currency]: sql`${currency === 'relics' ? schema.players.relics : schema.players.fragments} - ${price}` }).where(eq(schema.players.id, player.id));
+      await withPlayerLock(player.id, async (tx) => {
+        const ownedNow = await tx.select().from(schema.playerAvatars).where(and(
+          eq(schema.playerAvatars.playerId, player.id), eq(schema.playerAvatars.avatarId, avatar.id),
+        ));
+        if (ownedNow.length) throw new AppError('ALREADY_OWNED', '已拥有该头像。');
+        await debitShopBalance(tx, player.id, currency, price);
         await tx.insert(schema.playerAvatars).values({ playerId: player.id, avatarId: avatar.id });
       });
       const product = {
@@ -224,8 +235,8 @@ export async function registerShopRoutes(app: FastifyInstance) {
     const now = new Date();
     let grantedPersonalBuff: any = null;
     let grantedGlobalBuff: any = null;
-    await db.transaction(async (tx) => {
-      await tx.update(schema.players).set({ [currency]: sql`${currency === 'relics' ? schema.players.relics : schema.players.fragments} - ${totalPrice}` }).where(eq(schema.players.id, player.id));
+    await withPlayerLock(player.id, async (tx) => {
+      await debitShopBalance(tx, player.id, currency, totalPrice);
       if (buff.isGlobal) {
         grantedGlobalBuff = await grantGlobalBuff(tx, {
           purchaserId: player.id,
@@ -280,56 +291,6 @@ export async function registerShopRoutes(app: FastifyInstance) {
     };
   });
 
-  app.get('/api/shop/exchange-quote', async (req, reply) => {
-    const player = await requireAuth(req, reply);
-    const kind = String((req.query as any).kind ?? 'goldToRelic');
-    return { ...await exchangeQuote(kind as 'goldToRelic'), balances: await balancesOf(player.id), serverTime: new Date().toISOString() };
-  });
-
-  app.post('/api/shop/exchanges', async (req, reply) => {
-    const player = await requireAuth(req, reply);
-    const body = z.object({
-      kind: z.enum(['goldToRelic', 'goldToFragment']),
-      quantity: z.number().int().min(1).max(100000),
-    }).parse(req.body as any);
-
-    const today = chinaDate();
-    const quote = await exchangeQuote(body.kind);
-    const isRelic = body.kind === 'goldToRelic';
-    const max = isRelic ? EXCHANGE_LIMITS.goldToRelicDailyMax : EXCHANGE_LIMITS.goldToFragmentDailyMax;
-
-    const used = await db.select({
-      total: sql<number>`COALESCE(sum(amount), 0)::int`,
-    }).from(schema.exchangeLogs).where(and(
-      eq(schema.exchangeLogs.playerId, player.id),
-      eq(schema.exchangeLogs.kind, body.kind),
-      eq(schema.exchangeLogs.date, today),
-    ));
-    const usedCount = Number(used[0]?.total ?? 0);
-    const remaining = Math.max(0, max - usedCount);
-    if (body.quantity > remaining) throw new AppError('DAILY_LIMIT', '今日兑换数量已达上限。');
-
-    const cost = quote.currentUnitPrice * body.quantity;
-    if (player.gold < cost) throw new AppError('INSUFFICIENT_GOLD', '金币不足。');
-
-    const gained = isRelic ? body.quantity : body.quantity;
-    await db.transaction(async (tx) => {
-      await tx.update(schema.players).set({
-        gold: sql`${schema.players.gold} - ${cost}`,
-        relics: isRelic ? sql`${schema.players.relics} + ${gained}` : schema.players.relics,
-        fragments: !isRelic ? sql`${schema.players.fragments} + ${gained}` : schema.players.fragments,
-      }).where(eq(schema.players.id, player.id));
-      await tx.insert(schema.exchangeLogs).values({ playerId: player.id, kind: body.kind, amount: body.quantity, goldCost: cost, date: today });
-    });
-
-    return {
-      success: true,
-      balances: await balancesOf(player.id),
-      quote: await exchangeQuote(body.kind),
-      serverTime: new Date().toISOString(),
-    };
-  });
-
   app.get('/api/shop/weekly-exchange-quote', async (req, reply) => {
     const player = await requireAuth(req, reply);
     const query = req.query as any;
@@ -345,19 +306,16 @@ export async function registerShopRoutes(app: FastifyInstance) {
       quantity: z.number().int().min(1).max(1_000_000),
       maxGoldCost: z.number().int().positive(),
     }).parse(req.body as any);
-    const quote = await weeklyExchangeQuote(player.id, body.target, body.quantity);
-    if (quote.goldCost > body.maxGoldCost) throw new AppError('PRICE_CHANGED', '兑换价格已经变化，请重新确认。');
-    if (quote.quote.remainingQuantity < body.quantity) throw new AppError('WEEKLY_LIMIT', '本周兑换额度不足。');
-    if (player.gold < quote.goldCost) throw new AppError('INSUFFICIENT_GOLD', '金币不足。');
-    const week = chinaWeekStart();
-    await db.transaction(async (tx) => {
-      const updated = await tx.update(schema.players).set({
-        gold: sql`${schema.players.gold} - ${quote.goldCost}`,
-        relics: body.target === 'relic' ? sql`${schema.players.relics} + ${body.quantity}` : schema.players.relics,
-        fragments: body.target === 'fragment' ? sql`${schema.players.fragments} + ${body.quantity}` : schema.players.fragments,
-      }).where(and(eq(schema.players.id, player.id), sql`${schema.players.gold} >= ${quote.goldCost}`)).returning({ id: schema.players.id });
-      if (!updated.length) throw new AppError('INSUFFICIENT_GOLD', '金币不足。');
-      await tx.insert(schema.exchangeLogs).values({ playerId: player.id, kind: `weekly-${body.target}`, amount: body.quantity, goldCost: quote.goldCost, date: week.weekStart });
+    const quote = await withPlayerLock(player.id, async (tx) => {
+      const quote = await weeklyExchangeQuote(player.id, body.target, body.quantity, tx);
+      if (quote.goldCost > body.maxGoldCost) throw new AppError('PRICE_CHANGED', '兑换价格已经变化，请重新确认。');
+      await debitShopBalance(tx, player.id, 'gold', quote.goldCost);
+      await tx.update(schema.players).set(body.target === 'relic'
+        ? { relics: sql`${schema.players.relics} + ${body.quantity}` }
+        : { fragments: sql`${schema.players.fragments} + ${body.quantity}` })
+        .where(eq(schema.players.id, player.id));
+      await tx.insert(schema.exchangeLogs).values({ playerId: player.id, kind: `weekly-${body.target}`, amount: body.quantity, goldCost: quote.goldCost, date: quote.quote.weekStart });
+      return quote;
     });
     const state = await weeklyExchangeState(player.id);
     const updatedQuote = state.exchangeQuotes.find((item) => item.target === body.target)!;
@@ -372,14 +330,13 @@ export async function registerShopRoutes(app: FastifyInstance) {
     const body = z.object({ quantity: z.number().int().min(1).max(1_000_000), expectedRelicsPerFragment: z.number().int().min(1).max(1_000_000) }).parse(req.body as any);
     const ratio = 5;
     if (body.expectedRelicsPerFragment !== ratio) throw new AppError('RATIO_CHANGED', '兑换比例已经变化，请重新确认。');
-    const state = await weeklyExchangeState(player.id);
-    if (body.quantity > state.fragmentExchange.remainingQuantity) throw new AppError('WEEKLY_LIMIT', '本周碎片兑换额度不足。');
-    if (player.fragments < body.quantity) throw new AppError('INSUFFICIENT_FRAGMENTS', '奥秘碎片不足。');
-    const week = chinaWeekStart();
     const relicsReceived = body.quantity * ratio;
-    await db.transaction(async (tx) => {
-      await tx.update(schema.players).set({ fragments: sql`${schema.players.fragments} - ${body.quantity}`, relics: sql`${schema.players.relics} + ${relicsReceived}` }).where(eq(schema.players.id, player.id));
-      await tx.insert(schema.exchangeLogs).values({ playerId: player.id, kind: 'weekly-fragment-relic', amount: body.quantity, goldCost: 0, date: week.weekStart });
+    await withPlayerLock(player.id, async (tx) => {
+      const state = await weeklyExchangeState(player.id, tx);
+      if (body.quantity > state.fragmentExchange.remainingQuantity) throw new AppError('WEEKLY_LIMIT', '本周碎片兑换额度不足。');
+      await debitShopBalance(tx, player.id, 'fragments', body.quantity);
+      await tx.update(schema.players).set({ relics: sql`${schema.players.relics} + ${relicsReceived}` }).where(eq(schema.players.id, player.id));
+      await tx.insert(schema.exchangeLogs).values({ playerId: player.id, kind: 'weekly-fragment-relic', amount: body.quantity, goldCost: 0, date: state.fragmentExchange.weekStart });
     });
     const next = await weeklyExchangeState(player.id);
     return { fragmentsSpent: body.quantity, relicsReceived, balances: await balancesOf(player.id), ...next, serverTime: new Date().toISOString() };
@@ -393,13 +350,15 @@ export async function registerShopRoutes(app: FastifyInstance) {
   app.put('/api/convenience/route-assistant/enabled', async (req, reply) => {
     const player = await requireAuth(req, reply);
     const enabled = Boolean((req.body as any)?.enabled);
-    const [entitlements, partyMemberRows] = await Promise.all([
+    const [entitlements, partyMemberRows, lighthouseLitUntil] = await Promise.all([
       db.select().from(schema.convenienceEntitlements).where(eq(schema.convenienceEntitlements.playerId, player.id)),
       db.select().from(schema.partyBoatMembers).where(eq(schema.partyBoatMembers.playerId, player.id)),
+      loadLighthouseLitUntil(),
     ]);
     const now = new Date();
+    const lighthouseLit = !!lighthouseLitUntil && lighthouseLitUntil > now;
     const route = entitlements.find((item) => item.productId === 'route-assistant' && item.isActive && !!item.endsAt && item.endsAt > now);
-    if (enabled && !route) throw new AppError('ROUTE_ASSISTANT_NOT_OWNED', '需要先购买航线助手。');
+    if (enabled && !route && !lighthouseLit) throw new AppError('ROUTE_ASSISTANT_NOT_OWNED', '需要先购买航线助手。');
     const partyMember = partyMemberRows[0];
     if (enabled && partyMember && partyMember.role !== 'captain' && partyMember.role !== 'helm') {
       const currentSettings = await loadRouteSettings(player.id);
@@ -441,22 +400,27 @@ export async function registerShopRoutes(app: FastifyInstance) {
     if (player.relics < option.price) throw new AppError('INSUFFICIENT_RELICS', '遗物不足。');
 
     const now = new Date();
-    await db.transaction(async (tx) => {
+    await withPlayerLock(player.id, async (tx) => {
       const [deducted] = await tx.update(schema.players)
         .set({ relics: sql`${schema.players.relics} - ${option.price}` })
         .where(and(eq(schema.players.id, player.id), sql`${schema.players.relics} >= ${option.price}`))
         .returning();
       if (!deducted) throw new AppError('INSUFFICIENT_RELICS', '遗物不足。');
 
-      const existing = (await tx.select().from(schema.convenienceEntitlements).where(and(
-        eq(schema.convenienceEntitlements.playerId, player.id),
-        eq(schema.convenienceEntitlements.productId, body.productId),
-      )))[0];
-      const baseMs = existing?.endsAt && existing.endsAt.getTime() > now.getTime()
-        ? existing.endsAt.getTime()
-        : now.getTime();
-      const startsAt = new Date(baseMs);
-      const endsAt = new Date(baseMs + option.durationSeconds * 1000);
+      const [existingRows, lighthouseLitUntil] = await Promise.all([
+        tx.select().from(schema.convenienceEntitlements).where(and(
+          eq(schema.convenienceEntitlements.playerId, player.id),
+          eq(schema.convenienceEntitlements.productId, body.productId),
+        )),
+        loadLighthouseLitUntil(tx),
+      ]);
+      const existing = existingRows[0];
+      const { startsAt, endsAt } = computePurchasedConvenienceWindow({
+        now,
+        existingEndsAt: existing?.endsAt,
+        lighthouseLitUntil,
+        durationSeconds: option.durationSeconds,
+      });
 
       await tx.insert(schema.convenienceEntitlements).values({
         playerId: player.id,
@@ -493,13 +457,15 @@ export async function registerShopRoutes(app: FastifyInstance) {
     const serverTime = now.toISOString();
     const reevaluateAt = nextCycleStart().toISOString();
 
-    const [entitlements, enabledRow, settings, partyMemberRows] = await Promise.all([
+    const [entitlements, enabledRow, settings, partyMemberRows, lighthouseLitUntil] = await Promise.all([
       db.select().from(schema.convenienceEntitlements).where(eq(schema.convenienceEntitlements.playerId, player.id)),
       db.select().from(schema.globalSettings).where(eq(schema.globalSettings.key, `routeAssistant:${player.id}`)),
       loadRouteSettings(player.id),
       db.select().from(schema.partyBoatMembers).where(eq(schema.partyBoatMembers.playerId, player.id)),
+      loadLighthouseLitUntil(),
     ]);
 
+    const lighthouseLit = !!lighthouseLitUntil && lighthouseLitUntil > now;
     const routeEntitlement = entitlements.find((item) => item.productId === 'route-assistant' && item.isActive && !!item.endsAt && item.endsAt > now);
     const isEnabled = enabledRow[0]?.value === true;
     const partyMember = partyMemberRows[0] ?? null;
@@ -522,7 +488,7 @@ export async function registerShopRoutes(app: FastifyInstance) {
       serverTime,
     });
 
-    if (!routeEntitlement || !isEnabled || !settings.isAutoTravelEnabled) {
+    if ((!routeEntitlement && !lighthouseLit) || !isEnabled || !settings.isAutoTravelEnabled) {
       return idleResponse('disabled');
     }
     if (scope === 'party' && partyMember && partyMember.role !== 'captain' && partyMember.role !== 'helm') {
@@ -764,63 +730,102 @@ export async function registerShopRoutes(app: FastifyInstance) {
     }
 
     const resourceType = round.resourceType as 'fish' | 'gold' | 'relic';
-    const targetPct = Math.max(0, Math.min(100, Number(settings.arcaneSacrificeTargetByResource?.[resourceType] ?? 0)));
+    const rawTargetSetting = Number(settings.arcaneSacrificeTargetByResource?.[resourceType] ?? 0);
+    const targetSetting = rawTargetSetting === 50 || rawTargetSetting === 100 ? rawTargetSetting : 0;
     const roundRemaining = Math.max(0, Number(round.target ?? 0) - Number(round.progress ?? 0));
     const currentContrib = Number(sacrifice?.currentPlayerRoundContribution?.contribution ?? 0);
-    const desiredContrib = Math.floor((Number(round.target ?? 0) * targetPct) / 100);
+    const desiredContrib = targetContributionForSetting(Number(round.target ?? 0), targetSetting);
     const needed = Math.min(roundRemaining, Math.max(0, desiredContrib - currentContrib));
     if (needed <= 0) {
       return { action: 'noop', contribution: null, serverTime: new Date().toISOString() };
     }
 
-    let payload: Record<string, unknown> | null = null;
+    const maximumContribution = needed;
+    const playerLimitPercentage = targetSetting / 100;
+    const payloads: Array<Record<string, unknown>> = [];
     if (resourceType === 'gold') {
       const avail = Number(sacrifice?.availableAssets?.gold ?? 0);
       const qty = Math.min(avail, needed);
-      if (qty > 0) payload = { resourceType: 'gold', quantity: qty };
+      if (qty > 0) payloads.push({ resourceType: 'gold', quantity: qty });
     } else if (resourceType === 'relic') {
       const avail = Number(sacrifice?.availableAssets?.relics ?? 0);
       const qty = Math.min(avail, needed);
-      if (qty > 0) payload = { resourceType: 'relic', quantity: qty };
+      if (qty > 0) payloads.push({ resourceType: 'relic', quantity: qty });
     } else if (resourceType === 'fish') {
-      const allowedRarities = Array.isArray(settings.arcaneSacrificeFishRarities) && settings.arcaneSacrificeFishRarities.length > 0
+      const allowedRarities = Array.isArray(settings.arcaneSacrificeFishRarities)
         ? settings.arcaneSacrificeFishRarities
-        : ['common', 'uncommon', 'fine', 'rare'];
-      const pointsMap: Record<string, number> = { common: 1, uncommon: 3, fine: 5, rare: 15, epic: 30 };
+        : [];
+      if (allowedRarities.length === 0) {
+        return { action: 'noop', contribution: null, serverTime: new Date().toISOString() };
+      }
       const fishDefs = await db.select().from(schema.fish);
       const fishRarityById = new Map(fishDefs.map((f) => [f.id, f.rarity]));
       const invRows = await db.select().from(schema.playerInventoryFish).where(eq(schema.playerInventoryFish.playerId, player.id));
-      const countByRarity = new Map<string, number>();
+      const countByRarity: Record<string, number> = {};
       for (const row of invRows) {
-        if (row.quantity <= 0) continue;
+        if (row.quantity <= 0 || row.isLocked) continue;
         const r = fishRarityById.get(row.fishId);
         if (!r || !allowedRarities.includes(r)) continue;
-        countByRarity.set(r, (countByRarity.get(r) ?? 0) + Number(row.quantity));
+        countByRarity[r] = (countByRarity[r] ?? 0) + Number(row.quantity);
       }
-      for (const rarity of allowedRarities) {
-        const avail = countByRarity.get(rarity) ?? 0;
-        if (avail <= 0) continue;
-        const pts = pointsMap[rarity] ?? 1;
-        const qty = Math.min(avail, Math.max(1, Math.ceil(needed / pts)));
-        payload = { resourceType: 'fish', quantity: qty, rarity };
-        break;
+      const fishPlan = planFishContribution({
+        needed,
+        maximumContribution,
+        allowedRarities,
+        inventoryByRarity: countByRarity,
+      });
+      if (!fishPlan) {
+        return { action: 'noop', contribution: null, serverTime: new Date().toISOString() };
+      }
+      for (const step of fishPlan.steps) {
+        payloads.push({ resourceType: 'fish', quantity: step.quantity, rarity: step.rarity });
       }
     }
 
-    if (!payload) {
+    if (payloads.length === 0) {
       return { action: 'noop', contribution: null, serverTime: new Date().toISOString() };
     }
 
-    const contribRes = await app.inject({
-      method: 'POST',
-      url: '/api/events/arcane-sacrifice/contributions',
-      headers: forwardHeaders,
-      payload,
-    });
-    if (contribRes.statusCode >= 400) {
-      return { action: 'state-changed', contribution: null, serverTime: new Date().toISOString() };
+    const contributionResults: Array<Record<string, any>> = [];
+    let expectedContribution = currentContrib;
+    for (let stepIndex = 0; stepIndex < payloads.length; stepIndex += 1) {
+      const payload = payloads[stepIndex]!;
+      const idempotencyKey = [
+        'route-assistant',
+        sacrifice?.day?.date ?? '',
+        round.roundNumber ?? '',
+        player.id,
+        desiredContrib,
+        currentContrib,
+        stepIndex,
+      ].join(':');
+      const contribRes = await app.inject({
+        method: 'POST',
+        url: '/api/events/arcane-sacrifice/contributions',
+        headers: forwardHeaders,
+        payload: {
+          ...payload,
+          expectedContribution,
+          playerLimitPercentage,
+          idempotencyKey,
+        },
+      });
+      if (contribRes.statusCode >= 400) {
+        return { action: 'state-changed', contribution: null, serverTime: new Date().toISOString() };
+      }
+      const result = contribRes.json() as Record<string, any>;
+      contributionResults.push(result);
+      expectedContribution += Number(result?.contribution?.contribution ?? 0);
     }
-    const contribution = contribRes.json();
+    const contributions = contributionResults.map((result) => result.contribution).filter(Boolean);
+    const contribution = contributions.length <= 1
+      ? contributions[0] ?? null
+      : {
+          resourceType,
+          inputQuantity: contributions.reduce((total, item) => total + Number(item.inputQuantity ?? 0), 0),
+          contribution: contributions.reduce((total, item) => total + Number(item.contribution ?? 0), 0),
+          steps: contributions,
+        };
     return { action: 'contributed', contribution, serverTime: new Date().toISOString() };
   });
 
@@ -879,6 +884,7 @@ export async function registerShopRoutes(app: FastifyInstance) {
       method: 'POST',
       url: `/api/guilds/me/boosts/${encodeURIComponent(player.currentBiomeId)}`,
       headers: forwardHeaders,
+      payload: { units: 1 },
     });
     if (injected.statusCode >= 400) {
       const errBody = injected.json();
@@ -908,32 +914,49 @@ export async function registerShopRoutes(app: FastifyInstance) {
 
   app.get('/api/daily-check-in/leaderboard', async (req, reply) => {
     const player = await requireAuth(req, reply);
-    const type = String((req.query as any)?.type ?? 'today');
+    const { type, limit } = z.object({
+      type: z.enum(['today', 'streak']).default('today'),
+      limit: z.coerce.number().int().min(1).max(100).default(50),
+    }).parse(req.query);
     const today = chinaDate();
-    const rows = await db.select().from(schema.dailyCheckIns).orderBy(desc(schema.dailyCheckIns.claimedAt)).limit(50);
-    const players = await db.select().from(schema.players);
+    const yesterday = new Date(Date.parse(`${today}T00:00:00Z`) - 86_400_000).toISOString().slice(0, 10);
+    // Load complete histories only for players who can appear on this board.
+    // Truncating records before ranking loses streaks and the current player's rank.
+    const eligiblePlayers = db.select({ playerId: schema.dailyCheckIns.playerId }).from(schema.dailyCheckIns)
+      .where(inArray(schema.dailyCheckIns.date, type === 'today' ? [today] : [today, yesterday]));
+    const rows = await db.select({
+      playerId: schema.dailyCheckIns.playerId,
+      date: schema.dailyCheckIns.date,
+      claimedAt: schema.dailyCheckIns.claimedAt,
+    }).from(schema.dailyCheckIns).where(inArray(schema.dailyCheckIns.playerId, eligiblePlayers));
+    const ranked = buildDailyCheckInLeaderboard({ rows, type, today, currentPlayerId: player.id, limit });
+    const playerIds = [...new Set([...ranked.entries.map((entry) => entry.playerId), ...(ranked.currentPlayer ? [ranked.currentPlayer.playerId] : [])])];
+    const players = playerIds.length ? await db.select().from(schema.players).where(inArray(schema.players.id, playerIds)) : [];
     const playerMap = new Map(players.map((item) => [item.id, item]));
-    const entries = rows.map((row, index) => {
-      const owner = playerMap.get(row.playerId);
+    const withIdentity = ({ playerId, ...entry }: DailyCheckInLeaderboardEntry) => {
+      const owner = playerMap.get(playerId);
       return {
-        position: index + 1,
+        ...entry,
         identity: {
           publicId: owner?.publicId ?? 0, nickname: owner?.nickname ?? '未知玩家', guildTag: null, level: owner?.level ?? 0,
           avatar: { id: owner?.avatarId ?? 'moonfall-scout', name: owner?.avatarId ?? 'moonfall-scout', imagePath: `/api/avatars/${owner?.avatarId ?? 'moonfall-scout'}/image`, isActive: true },
           equippedTitle: null, nameStyle: { mode: owner?.nameStyleMode ?? 'default', colors: owner?.nameStyleColors ?? [], angle: owner?.nameStyleAngle ?? undefined },
         },
-        streakDays: 0,
-        checkedInAt: row.claimedAt.toISOString(),
-        isCurrentPlayer: row.playerId === player.id,
       };
-    });
-    return { chinaDate: today, type, entries, currentPlayer: entries.find((entry) => entry.isCurrentPlayer) ?? null, serverTime: new Date().toISOString() };
+    };
+    return {
+      chinaDate: today, type,
+      entries: ranked.entries.map(withIdentity),
+      currentPlayer: ranked.currentPlayer ? withIdentity(ranked.currentPlayer) : null,
+      serverTime: new Date().toISOString(),
+    };
   });
 
   app.post('/api/daily-check-in/claim', async (req, reply) => {
     const player = await requireAuth(req, reply);
+    const { claim, chestBalance } = await withPlayerLock(player.id, async (tx) => {
     const today = chinaDate();
-    const rows = await db.select().from(schema.dailyCheckIns).where(eq(schema.dailyCheckIns.playerId, player.id)).orderBy(desc(schema.dailyCheckIns.claimedAt));
+    const rows = await tx.select().from(schema.dailyCheckIns).where(eq(schema.dailyCheckIns.playerId, player.id)).orderBy(desc(schema.dailyCheckIns.claimedAt));
     const last = rows[0];
     if (last?.date === today) throw new AppError('ALREADY_CHECKED_IN', '今日已签到。');
 
@@ -954,22 +977,23 @@ export async function registerShopRoutes(app: FastifyInstance) {
       cycleIndex = diff === 1 ? (last.cycleIndex % 7) + 1 : 1;
     }
     const reward = rewards[cycleIndex - 1];
-    const claim = (await db.insert(schema.dailyCheckIns).values({
+    const claim = (await tx.insert(schema.dailyCheckIns).values({
       playerId: player.id, date: today, cycleIndex, rewardDay: cycleIndex,
     }).returning())[0];
 
-    const balances = await balancesOf(player.id);
     let chestBalance: any = null;
     if (reward.chest) {
-      await db.insert(schema.playerChests).values({ playerId: player.id, chestId: reward.chest.definitionId, quantity: reward.chest.quantity })
+      await tx.insert(schema.playerChests).values({ playerId: player.id, chestId: reward.chest.definitionId, quantity: reward.chest.quantity })
         .onConflictDoUpdate({ target: [schema.playerChests.playerId, schema.playerChests.chestId], set: { quantity: sql`${schema.playerChests.quantity} + ${reward.chest.quantity}` } });
-      chestBalance = (await db.select().from(schema.playerChests).where(and(eq(schema.playerChests.playerId, player.id), eq(schema.playerChests.chestId, reward.chest.definitionId))))[0];
+      chestBalance = (await tx.select().from(schema.playerChests).where(and(eq(schema.playerChests.playerId, player.id), eq(schema.playerChests.chestId, reward.chest.definitionId))))[0];
     }
-    await db.update(schema.players).set({
+    await tx.update(schema.players).set({
       gold: sql`${schema.players.gold} + ${reward.gold}`,
       relics: sql`${schema.players.relics} + ${reward.relics}`,
       fragments: sql`${schema.players.fragments} + ${reward.fragments}`,
     }).where(eq(schema.players.id, player.id));
+    return { claim, chestBalance };
+    });
 
     return {
       claim,
@@ -981,13 +1005,13 @@ export async function registerShopRoutes(app: FastifyInstance) {
   });
 }
 
-async function exchangeQuote(kind: 'goldToRelic' | 'goldToFragment') {
+async function exchangeQuote(kind: 'goldToRelic' | 'goldToFragment', conn: any = db) {
   const today = chinaDate();
   const isRelic = kind === 'goldToRelic';
   const dailyMax = isRelic ? EXCHANGE_LIMITS.goldToRelicDailyMax : EXCHANGE_LIMITS.goldToFragmentDailyMax;
   const basePrice = isRelic ? EXCHANGE_LIMITS.goldToRelicInitialPrice : EXCHANGE_LIMITS.goldToFragmentInitialPrice;
   const step = isRelic ? EXCHANGE_LIMITS.goldToRelicStep : EXCHANGE_LIMITS.goldToFragmentStep;
-  const total = await db.select({ total: sql<number>`COALESCE(sum(amount), 0)::int` }).from(schema.exchangeLogs).where(eq(schema.exchangeLogs.date, today));
+  const total = await conn.select({ total: sql<number>`COALESCE(sum(amount), 0)::int` }).from(schema.exchangeLogs).where(eq(schema.exchangeLogs.date, today));
   const used = Number(total[0]?.total ?? 0);
   const currentUnitPrice = basePrice + used * step;
   return {
@@ -1031,10 +1055,10 @@ function weeklyExchangeCost(target: 'relic' | 'fragment', sold: number, quantity
   return cost;
 }
 
-async function weeklyExchangeState(playerId: string) {
+async function weeklyExchangeState(playerId: string, conn: any = db) {
   const week = chinaWeekStart();
-  const logs = await db.select().from(schema.exchangeLogs).where(and(eq(schema.exchangeLogs.playerId, playerId), eq(schema.exchangeLogs.date, week.weekStart)));
-  const soldFor = (kind: string) => logs.filter((row) => row.kind === kind).reduce((sum, row) => sum + Number(row.amount), 0);
+  const logs = await conn.select().from(schema.exchangeLogs).where(and(eq(schema.exchangeLogs.playerId, playerId), eq(schema.exchangeLogs.date, week.weekStart)));
+  const soldFor = (kind: string) => logs.filter((row: typeof schema.exchangeLogs.$inferSelect) => row.kind === kind).reduce((sum: number, row: typeof schema.exchangeLogs.$inferSelect) => sum + Number(row.amount), 0);
   const exchangeQuotes = (['relic', 'fragment'] as const).map((target) => {
     const config = WEEKLY_EXCHANGE_CONFIG[target];
     const soldQuantity = soldFor(`weekly-${target}`);
@@ -1066,8 +1090,8 @@ async function weeklyExchangeState(playerId: string) {
   };
 }
 
-async function weeklyExchangeQuote(playerId: string, target: 'relic' | 'fragment', quantity: number) {
-  const state = await weeklyExchangeState(playerId);
+async function weeklyExchangeQuote(playerId: string, target: 'relic' | 'fragment', quantity: number, conn: any = db) {
+  const state = await weeklyExchangeState(playerId, conn);
   const quote = state.exchangeQuotes.find((item) => item.target === target)!;
   if (quantity > quote.remainingQuantity) throw new AppError('WEEKLY_LIMIT', '本周兑换额度不足。');
   return {
@@ -1075,7 +1099,7 @@ async function weeklyExchangeQuote(playerId: string, target: 'relic' | 'fragment
     quantity,
     goldCost: weeklyExchangeCost(target, quote.soldQuantity, quantity),
     quote,
-    balances: await balancesOf(playerId),
+    balances: await balancesOf(playerId, conn),
     serverTime: new Date().toISOString(),
   };
 }
@@ -1133,20 +1157,22 @@ async function upsertSetting(key: string, value: unknown) {
 
 async function convenienceState(playerId: string) {
   const now = new Date();
-  const [entitlements, enabledRow, settings, playerRows, partyMemberRows] = await Promise.all([
+  const [entitlements, enabledRow, settings, playerRows, partyMemberRows, lighthouseLitUntil] = await Promise.all([
     db.select().from(schema.convenienceEntitlements).where(eq(schema.convenienceEntitlements.playerId, playerId)),
     db.select().from(schema.globalSettings).where(eq(schema.globalSettings.key, `routeAssistant:${playerId}`)),
     loadRouteSettings(playerId),
     db.select().from(schema.players).where(eq(schema.players.id, playerId)),
     db.select().from(schema.partyBoatMembers).where(eq(schema.partyBoatMembers.playerId, playerId)),
+    loadLighthouseLitUntil(),
   ]);
+  const lighthouseLit = !!lighthouseLitUntil && lighthouseLitUntil > now;
   const entMap = new Map(entitlements.map((item) => [item.productId, item]));
   const products = [
     { id: 'unlimited-online-fishing', name: '在线畅钓', description: '在线结算的每一杆不再消耗当前批次钓鱼次数。灯塔点亮期间全服免费，已购时长暂停消耗。', purchaseOptions: [{ durationDays: 1, durationSeconds: 86400, price: 100 }, { durationDays: 30, durationSeconds: 2592000, price: 1000 }] },
     { id: 'route-assistant', name: '航线助手', description: '在网页保持在线时自动处理航线、鱼饵、签到和已开启的世界事件。', purchaseOptions: [{ durationDays: 1, durationSeconds: 86400, price: 100 }, { durationDays: 30, durationSeconds: 2592000, price: 1000 }] },
   ];
   const routeEntitlement = entMap.get('route-assistant');
-  const routeOwned = !!routeEntitlement?.isActive && !!routeEntitlement.endsAt && routeEntitlement.endsAt > now;
+  const routeOwned = (!!routeEntitlement?.isActive && !!routeEntitlement.endsAt && routeEntitlement.endsAt > now) || lighthouseLit;
   const isEnabled = routeOwned && enabledRow[0]?.value === true;
 
   const partyMember = partyMemberRows[0] ?? null;
@@ -1190,7 +1216,7 @@ async function convenienceState(playerId: string) {
         db.select().from(schema.globalSettings).where(eq(schema.globalSettings.key, `routeAssistant:${ctrl.playerId}`)),
         db.select().from(schema.players).where(eq(schema.players.id, ctrl.playerId)),
       ]);
-      const active = !!cEnt[0]?.isActive && !!cEnt[0]?.endsAt && cEnt[0].endsAt > now && cEn[0]?.value === true;
+      const active = ((!!cEnt[0]?.isActive && !!cEnt[0]?.endsAt && cEnt[0].endsAt > now) || lighthouseLit) && cEn[0]?.value === true;
       if (active && cPlayer[0]) {
         occupant = { publicId: cPlayer[0].publicId, nickname: cPlayer[0].nickname };
         isCurrentPlayer = ctrl.playerId === playerId;
@@ -1208,17 +1234,22 @@ async function convenienceState(playerId: string) {
 
   return {
     products,
-    entitlements: Object.fromEntries(products.map((product) => {
-      const entitlement = entMap.get(product.id);
-      return [product.id, { productId: product.id, isActive: !!entitlement?.isActive && !!entitlement.endsAt && entitlement.endsAt > now, endsAt: entitlement?.endsAt?.toISOString() ?? null }];
-    })),
+    entitlements: Object.fromEntries(products.map((product) => [
+      product.id,
+      resolveConvenienceEntitlementStatus({
+        productId: product.id,
+        entitlement: entMap.get(product.id),
+        lighthouseLitUntil,
+        now,
+      }),
+    ])),
     routeAssistant: {
       isEnabled,
       isOperational: routeOwned && isEnabled,
       settings,
       occupancy,
       allPartyMembersUnlockedBiomeIds,
-      dailyCheckInPlan: { chinaDate: chinaDate(), scheduledAt: null },
+      dailyCheckInPlan: { chinaDate: chinaDate(), scheduledAt: now.toISOString() },
     },
     balances: {
       gold: playerRows[0]?.gold ?? 0,
@@ -1229,8 +1260,8 @@ async function convenienceState(playerId: string) {
   };
 }
 
-async function balancesOf(playerId: string) {
-  const p = (await db.select().from(schema.players).where(eq(schema.players.id, playerId)))[0];
+async function balancesOf(playerId: string, conn: any = db) {
+  const p = (await conn.select().from(schema.players).where(eq(schema.players.id, playerId)))[0];
   return { gold: p.gold, relics: p.relics, fragments: p.fragments };
 }
 
@@ -1303,4 +1334,14 @@ function nextChinaMidnight(): Date {
   const china = new Date(now.getTime() + 8 * 60 * 60 * 1000);
   const midnight = new Date(Date.UTC(china.getUTCFullYear(), china.getUTCMonth(), china.getUTCDate() + 1, 0, 0, 0));
   return new Date(midnight.getTime() - 8 * 60 * 60 * 1000);
+}
+
+async function debitShopBalance(tx: any, playerId: string, currency: 'gold' | 'relics' | 'fragments', amount: number) {
+  if (!Number.isSafeInteger(amount) || amount < 0) throw new AppError('INVALID_PRICE', '商品价格无效。');
+  const column = schema.players[currency];
+  const [deducted] = await tx.update(schema.players)
+    .set({ [currency]: sql`${column} - ${amount}` })
+    .where(and(eq(schema.players.id, playerId), sql`${column} >= ${amount}`))
+    .returning({ id: schema.players.id });
+  if (!deducted) throw new AppError('INSUFFICIENT_FUNDS', '余额不足。');
 }

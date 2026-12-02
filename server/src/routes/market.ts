@@ -2,17 +2,19 @@ import { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { db } from '../db/client.js';
 import * as schema from '../db/schema.js';
-import { eq, and, sql, desc, asc, gt, lt, lte, inArray } from 'drizzle-orm';
+import { eq, and, or, sql, desc, asc, gt, lt, lte, inArray } from 'drizzle-orm';
 import { requireAuth, requireAuthOrNull } from '../services/auth.js';
 import { assertPlayerAllowedForMarket, isPlayerAllowedForMarket } from '../services/qqWhitelist.js';
 import { AppError } from '../util/errors.js';
 import { parseOffsetCursor, finalizePage } from '../util/pagination.js';
-import { MARKET_CONFIG } from '../constants.js';
+import { MARKET_CONFIG, RARITY_ORDER } from '../constants.js';
 import { gearPublic, gearValue } from './inventory.js';
 import { gearCumulativeUpgradeCost, gearSellValue } from '../services/gearGeneration.js';
 import { nextLevelExp } from './auth.js';
 import { loadPlayerContext } from '../services/playerState.js';
 import { withPlayerLock } from '../services/playerLock.js';
+import { createGearTradeSnapshot, tradeSnapshotGearPublic } from '../services/marketTradeSnapshot.js';
+import { closeMarketOrder, closedGearPublic, createOrderGearSnapshot, legacyOrderGearSnapshot, settleExpiredGearOrders } from '../services/marketOrderLifecycle.js';
 import {
   OFFICIAL_BUYBACK_DISPLAY_QUANTITY,
   ensureOfficialBuybackPlayerId,
@@ -26,6 +28,7 @@ const FEE_BP = MARKET_CONFIG.sellerFeeBasisPoints;
 export async function registerMarketRoutes(app: FastifyInstance) {
   app.get('/api/market/config', async (req, reply) => {
     const player = await requireAuthOrNull(req, reply);
+    await settleExpiredGearOrders();
     let activeOrderCount = 0;
     if (player) {
       const [marketActive, barterActive] = await Promise.all([
@@ -90,7 +93,14 @@ export async function registerMarketRoutes(app: FastifyInstance) {
     const [fishDefs, inv, activeOrders, latestTrades] = await Promise.all([
       db.select().from(schema.fish),
       db.select().from(schema.playerInventoryFish).where(eq(schema.playerInventoryFish.playerId, player.id)),
-      db.select().from(schema.marketOrders).where(eq(schema.marketOrders.status, 'active')),
+      db.select({
+        fishId: schema.marketOrders.fishId,
+        side: schema.marketOrders.side,
+        remainingQuantity: schema.marketOrders.remainingQuantity,
+      }).from(schema.marketOrders).where(and(
+        eq(schema.marketOrders.assetType, 'fish'),
+        eq(schema.marketOrders.status, 'active'),
+      )),
       db.select().from(schema.marketTrades).where(gt(schema.marketTrades.createdAt, new Date(Date.now() - 24 * 3600 * 1000))),
     ]);
     const invMap = new Map(inv.map((i) => [i.fishId, i]));
@@ -175,6 +185,7 @@ export async function registerMarketRoutes(app: FastifyInstance) {
 
   app.post('/api/market/orders', async (req, reply) => {
     const player = await requireAuth(req, reply);
+    await settleExpiredGearOrders();
     const body = z.object({
       assetType: z.enum(['fish', 'gear', 'item']),
       side: z.enum(['sell', 'buy']),
@@ -288,14 +299,14 @@ export async function registerMarketRoutes(app: FastifyInstance) {
         if (!itemType) throw new AppError('VALIDATION_ERROR', '缺少道具类型。');
         const feeBp = ITEM_DEFINITIONS[itemType]?.marketSellerFeeBasisPoints ?? FEE_BP;
         if (itemType === 'relic' || itemType === 'fragment') {
-          const balances = (await db.select().from(schema.players).where(eq(schema.players.id, player.id)))[0];
-          const has = itemType === 'relic' ? balances.relics : balances.fragments;
-          if (has < body.quantity) throw new AppError('INSUFFICIENT_ITEM', '道具数量不足。');
+          // 安全修复：余额校验与扣款必须在同一事务内带条件执行，防止并发挂单把余额扣成负数。
           createdOrderId = await db.transaction(async (tx) => {
-            await tx.update(schema.players).set({
-              relics: itemType === 'relic' ? sql`${schema.players.relics} - ${body.quantity}` : schema.players.relics,
-              fragments: itemType === 'fragment' ? sql`${schema.players.fragments} - ${body.quantity}` : schema.players.fragments,
-            }).where(eq(schema.players.id, player.id));
+            const balanceCol = itemType === 'relic' ? schema.players.relics : schema.players.fragments;
+            const [deducted] = await tx.update(schema.players)
+              .set({ [itemType]: sql`${balanceCol} - ${body.quantity}` } as any)
+              .where(and(eq(schema.players.id, player.id), sql`${balanceCol} >= ${body.quantity}`))
+              .returning({ id: schema.players.id });
+            if (!deducted) throw new AppError('INSUFFICIENT_ITEM', '道具数量不足。');
             const [inserted] = await tx.insert(schema.marketOrders).values({
               ownerId: player.id, assetType: 'item', side: 'sell', status: 'active',
               limitUnitPrice: body.limitUnitPrice, initialQuantity: body.quantity, remainingQuantity: body.quantity,
@@ -304,10 +315,10 @@ export async function registerMarketRoutes(app: FastifyInstance) {
             return inserted.id;
           });
         } else {
-          const counts = await loadMarketItemCounts(player.id);
-          if ((counts[itemType] ?? 0) < body.quantity) throw new AppError('INSUFFICIENT_ITEM', '道具数量不足。');
-          counts[itemType] = (counts[itemType] ?? 0) - body.quantity;
           createdOrderId = await db.transaction(async (tx) => {
+            const counts = await loadMarketItemCounts(player.id, tx);
+            if ((counts[itemType] ?? 0) < body.quantity) throw new AppError('INSUFFICIENT_ITEM', '道具数量不足。');
+            counts[itemType] = (counts[itemType] ?? 0) - body.quantity;
             await saveMarketItemCounts(player.id, counts, tx);
             const [inserted] = await tx.insert(schema.marketOrders).values({
               ownerId: player.id, assetType: 'item', side: 'sell', status: 'active',
@@ -364,6 +375,7 @@ export async function registerMarketRoutes(app: FastifyInstance) {
 
   app.get('/api/market/orders', async (req, reply) => {
     const player = await requireAuth(req, reply);
+    await settleExpiredGearOrders();
     const q = req.query as any;
     const assetType = String(q.assetType ?? 'fish');
     const side = String(q.side ?? 'sell');
@@ -374,7 +386,38 @@ export async function registerMarketRoutes(app: FastifyInstance) {
     if (q.fishId) conds.push(eq(schema.marketOrders.fishId, String(q.fishId)));
     if (q.itemId) conds.push(eq(schema.marketOrders.itemType, String(q.itemId)));
     if (excludeOwn) conds.push(sql`${schema.marketOrders.ownerId} != ${player.id}`);
-    const sort = side === 'buy' ? desc(schema.marketOrders.limitUnitPrice) : asc(schema.marketOrders.limitUnitPrice);
+    if (assetType === 'gear') {
+      if (q.rarities) {
+        const rarityList = String(q.rarities).split(',').map((item: string) => item.trim()).filter(Boolean);
+        if (rarityList.length) conds.push(sql`${schema.marketOrders.gearId} in (select id from gear_items where rarity in (${sql.join(rarityList.map((item: string) => sql`${item}`), sql`, `)}))`);
+      }
+      if (q.slot) conds.push(sql`${schema.marketOrders.gearId} in (select id from gear_items where slot = ${String(q.slot)})`);
+      if (q.stat) conds.push(sql`${schema.marketOrders.gearId} in (select id from gear_items where coalesce((base_stats->>${String(q.stat)})::int, 0) > 0)`);
+      const minPrice = Number(q.minPrice);
+      if (Number.isFinite(minPrice) && minPrice > 0) conds.push(sql`${schema.marketOrders.limitUnitPrice} >= ${Math.floor(minPrice)}`);
+      const maxPrice = Number(q.maxPrice);
+      if (Number.isFinite(maxPrice) && maxPrice > 0) conds.push(sql`${schema.marketOrders.limitUnitPrice} <= ${Math.floor(maxPrice)}`);
+      const minQuality = Number(q.minQuality);
+      if (Number.isFinite(minQuality)) conds.push(sql`${schema.marketOrders.gearId} in (select id from gear_items where quality >= ${Math.floor(minQuality)})`);
+      const minUpgrade = Number(q.minUpgrade);
+      if (Number.isFinite(minUpgrade)) conds.push(sql`${schema.marketOrders.gearId} in (select id from gear_items where upgrade_level >= ${Math.floor(minUpgrade)})`);
+    }
+    let sort: any = side === 'buy' ? desc(schema.marketOrders.limitUnitPrice) : asc(schema.marketOrders.limitUnitPrice);
+    if (assetType === 'gear' && String(q.sort ?? '') === 'rarity') {
+      const rarityIndex = sql`case (select rarity from gear_items gi where gi.id = ${schema.marketOrders.gearId}) ${sql.join(RARITY_ORDER.map((item: string, index: number) => sql`when ${item} then ${index}`), sql` `)} else -1 end`;
+      sort = q.direction === 'asc' ? sql`${rarityIndex} asc, ${schema.marketOrders.limitUnitPrice} asc` : sql`${rarityIndex} desc, ${schema.marketOrders.limitUnitPrice} asc`;
+    } else if (String(q.sort ?? '') === 'createdAt' && (q.direction === 'asc' || q.direction === 'desc')) {
+      sort = q.direction === 'desc' ? desc(schema.marketOrders.createdAt) : asc(schema.marketOrders.createdAt);
+    } else if (String(q.sort ?? '') === 'price' && (q.direction === 'asc' || q.direction === 'desc')) {
+      sort = q.direction === 'desc' ? desc(schema.marketOrders.limitUnitPrice) : asc(schema.marketOrders.limitUnitPrice);
+    } else if (assetType === 'gear' && (q.direction === 'asc' || q.direction === 'desc')) {
+      const gearSortKey = String(q.sort ?? '');
+      const gearField = gearSortKey === 'quality' ? sql`(select quality from gear_items gi where gi.id = ${schema.marketOrders.gearId})`
+        : gearSortKey === 'upgradeLevel' ? sql`(select upgrade_level from gear_items gi where gi.id = ${schema.marketOrders.gearId})`
+        : ['strength', 'intelligence', 'luck', 'endurance'].includes(gearSortKey) ? sql`coalesce((select (base_stats->>${gearSortKey})::int from gear_items gi where gi.id = ${schema.marketOrders.gearId}), 0)`
+        : null;
+      if (gearField) sort = q.direction === 'asc' ? sql`${gearField} asc, ${schema.marketOrders.limitUnitPrice} asc` : sql`${gearField} desc, ${schema.marketOrders.limitUnitPrice} asc`;
+    }
     const rawOrders = await db.select().from(schema.marketOrders).where(and(...conds)).orderBy(sort, asc(schema.marketOrders.id)).limit(limit + 1).offset(offset);
     const { items: orders, nextCursor } = finalizePage(rawOrders, offset, limit);
     return { orders: await orderPublicMany(orders, player.id), nextCursor, serverTime: new Date().toISOString() };
@@ -382,12 +425,18 @@ export async function registerMarketRoutes(app: FastifyInstance) {
 
   app.get('/api/market/me/orders', async (req, reply) => {
     const player = await requireAuth(req, reply);
-    const q = req.query as any;
+    await settleExpiredGearOrders();
+    const q = (req.query ?? {}) as any;
+    const status = z.enum(['active', 'closed', 'filled', 'cancelled', 'expired']).default('active').parse(q.status);
     const limit = Math.min(50, Math.max(1, Number(q.limit ?? 20)));
     const offset = parseOffsetCursor(q.cursor);
     const conds: any[] = [
       eq(schema.marketOrders.ownerId, player.id),
-      eq(schema.marketOrders.status, 'active'),
+      status === 'closed'
+        ? inArray(schema.marketOrders.status, ['filled', 'completed', 'cancelled', 'expired'])
+        : status === 'filled'
+          ? inArray(schema.marketOrders.status, ['filled', 'completed'])
+          : eq(schema.marketOrders.status, status),
     ];
     if (q.assetType && ['fish', 'gear', 'item'].includes(String(q.assetType))) {
       conds.push(eq(schema.marketOrders.assetType, String(q.assetType)));
@@ -405,14 +454,16 @@ export async function registerMarketRoutes(app: FastifyInstance) {
     const q = (req.query ?? {}) as any;
     const limit = Math.min(50, Math.max(1, Number(q.limit ?? 20)));
     const offset = parseOffsetCursor(q.cursor);
-    const conds: any[] = [
-      sql`(${schema.marketTrades.sellerId} = ${player.id} OR ${schema.marketTrades.buyerId} = ${player.id})`,
-    ];
+    const conds: any[] = [];
     if (q.assetType && ['fish', 'gear', 'item'].includes(String(q.assetType))) {
       conds.push(eq(schema.marketTrades.assetType, String(q.assetType)));
     }
+    const onlyMine = q.onlyMine === '1' || q.onlyMine === 'true' || q.onlyMine === true;
+    if (onlyMine) {
+      conds.push(or(eq(schema.marketTrades.buyerId, player.id), eq(schema.marketTrades.sellerId, player.id)));
+    }
     const rawRows = await db.select().from(schema.marketTrades)
-      .where(and(...conds))
+      .where(conds.length ? and(...conds) : undefined)
       .orderBy(desc(schema.marketTrades.createdAt), asc(schema.marketTrades.id))
       .limit(limit + 1)
       .offset(offset);
@@ -448,39 +499,85 @@ export async function registerMarketRoutes(app: FastifyInstance) {
   app.post('/api/market/orders/:orderId/purchase', async (req, reply) => {
     const player = await requireAuth(req, reply);
     await assertPlayerAllowedForMarket(player.id);
+    await settleExpiredGearOrders();
     const orderId = String((req.params as any).orderId);
     const order = (await db.select().from(schema.marketOrders).where(eq(schema.marketOrders.id, orderId)))[0];
     if (!order || order.status !== 'active' || order.side !== 'sell') throw new AppError('ORDER_NOT_FOUND', '订单不存在或不可购买。');
     if (order.ownerId === player.id) throw new AppError('OWN_ORDER', '不能购买自己的订单。');
-    const quantity = Math.max(1, Math.min(order.remainingQuantity, Number((req.body as any)?.quantity ?? order.remainingQuantity)));
-    const total = order.limitUnitPrice * quantity;
-    if (player.gold < total) throw new AppError('INSUFFICIENT_GOLD', '金币不足。');
+    const requested = Math.max(1, Math.floor(Number((req.body as any)?.quantity ?? order.remainingQuantity)));
+    if (!Number.isSafeInteger(requested) || requested < 1) throw new AppError('INVALID_QUANTITY', '购买数量无效。');
     const seller = (await db.select().from(schema.players).where(eq(schema.players.id, order.ownerId)))[0];
     if (!seller) throw new AppError('SELLER_NOT_FOUND', '卖家不存在。');
-    const fee = Math.floor(total * order.feeBasisPoints / 10000);
+
     await db.transaction(async (tx) => {
-      await tx.update(schema.players).set({ gold: sql`${schema.players.gold} - ${total}` }).where(eq(schema.players.id, player.id));
+      // 安全修复：事务内行锁 + 状态/余量条件扣减 + 买家余额守卫，
+      // 防止并发购买同一订单造成重复交付（鱼/道具被复制）或重复收款。
+      const locked = (await tx.select().from(schema.marketOrders).where(eq(schema.marketOrders.id, orderId)).for('update'))[0];
+      if (!locked || locked.status !== 'active' || locked.side !== 'sell') throw new AppError('ORDER_NOT_FOUND', '订单不存在或不可购买。');
+      if (locked.assetType === 'gear' && locked.expiresAt.getTime() <= Date.now()) throw new AppError('ORDER_EXPIRED', '订单已到期，请刷新后重试。', 409);
+      if (locked.ownerId === player.id) throw new AppError('OWN_ORDER', '不能购买自己的订单。');
+      const executionAt = new Date();
+      let assetSnapshot: schema.MarketTradeAssetSnapshot | null = null;
+      if (locked.assetType === 'gear' && !locked.gearId) throw new AppError('GEAR_NOT_FOUND', '订单装备不存在。', 409);
+      const quantity = Math.max(1, Math.min(locked.remainingQuantity, requested));
+      const total = locked.limitUnitPrice * quantity;
+      const fee = Math.floor(total * locked.feeBasisPoints / 10000);
+
+      const [debitedBuyer] = await tx.update(schema.players)
+        .set({ gold: sql`${schema.players.gold} - ${total}` })
+        .where(and(eq(schema.players.id, player.id), sql`${schema.players.gold} >= ${total}`))
+        .returning({ id: schema.players.id });
+      if (!debitedBuyer) throw new AppError('INSUFFICIENT_GOLD', '金币不足。');
+
+      const [decremented] = await tx.update(schema.marketOrders)
+        .set({
+          remainingQuantity: sql`${schema.marketOrders.remainingQuantity} - ${quantity}`,
+          grossFilled: sql`${schema.marketOrders.grossFilled} + ${total}`,
+          feeCharged: sql`${schema.marketOrders.feeCharged} + ${fee}`,
+          updatedAt: executionAt,
+        })
+        .where(and(
+          eq(schema.marketOrders.id, locked.id),
+          eq(schema.marketOrders.status, 'active'),
+          sql`${schema.marketOrders.remainingQuantity} >= ${quantity}`,
+        ))
+        .returning();
+      if (!decremented) throw new AppError('ORDER_NOT_FOUND', '订单不存在或已售罄。');
+      if (decremented.remainingQuantity <= 0) {
+        await tx.update(schema.marketOrders).set({ status: 'filled', filledAt: executionAt, updatedAt: executionAt }).where(eq(schema.marketOrders.id, locked.id));
+      }
+
       await tx.update(schema.players).set({ gold: sql`${schema.players.gold} + ${total - fee}` }).where(eq(schema.players.id, seller.id));
-      if (order.assetType === 'gear' && order.gearId) {
-        await tx.update(schema.gearItems).set({ ownerId: player.id, isMarketListed: false, isEquipped: false }).where(eq(schema.gearItems.id, order.gearId));
-      } else if (order.assetType === 'fish' && order.fishId) {
-        await tx.insert(schema.playerInventoryFish).values({ playerId: player.id, fishId: order.fishId, quantity, totalCaught: 0, lastCaughtAt: new Date() })
+      if (locked.assetType === 'gear' && locked.gearId) {
+        const [transferred] = await tx.update(schema.gearItems)
+          .set({ ownerId: player.id, isMarketListed: false, isEquipped: false, equippedSlot: null })
+          .where(and(eq(schema.gearItems.id, locked.gearId), eq(schema.gearItems.ownerId, locked.ownerId), eq(schema.gearItems.isMarketListed, true)))
+          .returning();
+        if (!transferred) throw new AppError('GEAR_UNAVAILABLE', '订单装备已变化，请刷新后重试。', 409);
+        // UPDATE RETURNING locks and freezes the exact transferred row without
+        // changing the existing player-before-gear lock order in this transaction.
+        assetSnapshot = createGearTradeSnapshot(transferred, executionAt);
+        // Freeze every public field atomically with the transfer, before the
+        // buyer can strengthen, rename, relist or destroy this equipment.
+        await tx.update(schema.marketOrders).set({
+          assetSnapshot: createOrderGearSnapshot(transferred, executionAt),
+        }).where(eq(schema.marketOrders.id, locked.id));
+      } else if (locked.assetType === 'fish' && locked.fishId) {
+        await tx.insert(schema.playerInventoryFish).values({ playerId: player.id, fishId: locked.fishId, quantity, totalCaught: 0, lastCaughtAt: new Date() })
           .onConflictDoUpdate({ target: [schema.playerInventoryFish.playerId, schema.playerInventoryFish.fishId], set: { quantity: sql`${schema.playerInventoryFish.quantity} + ${quantity}` } });
-      } else if (order.assetType === 'item' && order.itemType) {
-        if (order.itemType === 'relic' || order.itemType === 'fragment') {
+      } else if (locked.assetType === 'item' && locked.itemType) {
+        if (locked.itemType === 'relic' || locked.itemType === 'fragment') {
           await tx.update(schema.players).set({
-            relics: order.itemType === 'relic' ? sql`${schema.players.relics} + ${quantity}` : schema.players.relics,
-            fragments: order.itemType === 'fragment' ? sql`${schema.players.fragments} + ${quantity}` : schema.players.fragments,
+            relics: locked.itemType === 'relic' ? sql`${schema.players.relics} + ${quantity}` : schema.players.relics,
+            fragments: locked.itemType === 'fragment' ? sql`${schema.players.fragments} + ${quantity}` : schema.players.fragments,
           }).where(eq(schema.players.id, player.id));
         } else {
           const counts = await loadMarketItemCounts(player.id, tx);
-          counts[order.itemType] = (counts[order.itemType] ?? 0) + quantity;
+          counts[locked.itemType] = (counts[locked.itemType] ?? 0) + quantity;
           await saveMarketItemCounts(player.id, counts, tx);
         }
       }
-      await tx.insert(schema.marketTrades).values({ assetType: order.assetType, fishId: order.fishId, buyerId: player.id, sellerId: seller.id, quantity, unitPrice: order.limitUnitPrice, sellerOrderId: order.id });
-      if (quantity >= order.remainingQuantity) await tx.update(schema.marketOrders).set({ status: 'completed', remainingQuantity: 0, updatedAt: new Date() }).where(eq(schema.marketOrders.id, order.id));
-      else await tx.update(schema.marketOrders).set({ remainingQuantity: sql`${schema.marketOrders.remainingQuantity} - ${quantity}`, updatedAt: new Date() }).where(eq(schema.marketOrders.id, order.id));
+      await tx.insert(schema.marketTrades).values({ assetType: locked.assetType, fishId: locked.fishId, buyerId: player.id, sellerId: seller.id, quantity, unitPrice: locked.limitUnitPrice, sellerOrderId: locked.id, assetSnapshot, createdAt: executionAt });
     });
     const updatedOrder = (await db.select().from(schema.marketOrders).where(eq(schema.marketOrders.id, order.id)))[0] ?? order;
     const orderPub = (await orderPublicMany([updatedOrder], player.id))[0];
@@ -513,13 +610,29 @@ export async function registerMarketRoutes(app: FastifyInstance) {
     const pushOrderBook = async (force = false) => {
       if (closed || !fishId) return;
       try {
-        const [sells, buys] = await Promise.all([
+        const [sells, buys, sideTotals, latestTrades] = await Promise.all([
           db.select().from(schema.marketOrders)
             .where(and(eq(schema.marketOrders.fishId, fishId), eq(schema.marketOrders.side, 'sell'), eq(schema.marketOrders.status, 'active')))
             .orderBy(asc(schema.marketOrders.limitUnitPrice)).limit(200),
           db.select().from(schema.marketOrders)
             .where(and(eq(schema.marketOrders.fishId, fishId), eq(schema.marketOrders.side, 'buy'), eq(schema.marketOrders.status, 'active')))
             .orderBy(desc(schema.marketOrders.limitUnitPrice)).limit(200),
+          db.select({
+            side: schema.marketOrders.side,
+            totalQty: sql<string>`COALESCE(SUM(${schema.marketOrders.remainingQuantity}), 0)::bigint`,
+          })
+            .from(schema.marketOrders)
+            .where(and(eq(schema.marketOrders.assetType, 'fish'), eq(schema.marketOrders.fishId, fishId), eq(schema.marketOrders.status, 'active')))
+            .groupBy(schema.marketOrders.side),
+          db.select({ unitPrice: schema.marketTrades.unitPrice })
+            .from(schema.marketTrades)
+            .where(and(
+              eq(schema.marketTrades.assetType, 'fish'),
+              eq(schema.marketTrades.fishId, fishId),
+              gt(schema.marketTrades.createdAt, new Date(Date.now() - 24 * 3600 * 1000)),
+            ))
+            .orderBy(desc(schema.marketTrades.createdAt))
+            .limit(1),
         ]);
         const groupLevels = (orders: typeof sells) => {
           const grouped = new Map<number, { unitPrice: number; quantity: number; orderCount: number }>();
@@ -533,7 +646,29 @@ export async function registerMarketRoutes(app: FastifyInstance) {
         };
         const buyLevels = mergeOfficialBuybackIntoLevels(fishRow, groupLevels(buys), { limit: 50, includeMyOrderIds: false });
         const sellLevels = groupLevels(sells).slice(0, 50);
-        const sig = JSON.stringify([buyLevels, sellLevels]);
+        let totalSellQty = 0;
+        let totalBuyQty = 0;
+        for (const row of sideTotals) {
+          if (row.side === 'sell') totalSellQty = Number(row.totalQty ?? 0);
+          else if (row.side === 'buy') totalBuyQty = Number(row.totalQty ?? 0);
+        }
+        const officialBuybackUnitPrice = getOfficialFishBuybackPrice(fishRow);
+        const officialBuyQty = officialBuybackUnitPrice !== null ? OFFICIAL_BUYBACK_DISPLAY_QUANTITY : 0;
+        const buyOrderQuantity = totalBuyQty + officialBuyQty;
+        const overview = fishRow && (totalSellQty > 0 || buyOrderQuantity > 0)
+          ? {
+              fishId: fishRow.id,
+              name: fishRow.name,
+              rarity: fishRow.rarity,
+              biomeId: fishRow.biomeId,
+              latestTradeUnitPrice: latestTrades[0]?.unitPrice ?? null,
+              priceChange24hBasisPoints: 0,
+              sellOrderQuantity: totalSellQty,
+              buyOrderQuantity,
+              officialBuybackUnitPrice,
+            }
+          : null;
+        const sig = JSON.stringify([buyLevels, sellLevels, overview]);
         if (!force && sig === lastSig) return;
         lastSig = sig;
         if (closed) return;
@@ -546,6 +681,7 @@ export async function registerMarketRoutes(app: FastifyInstance) {
           sellLevels,
           nextBuyCursor: null,
           nextSellCursor: null,
+          ...(overview ? { overview } : {}),
           occurredAt: new Date().toISOString(),
         };
         reply.raw.write(`event: order-book-updated\ndata: ${JSON.stringify(payload)}\n\n`);
@@ -566,127 +702,204 @@ export async function registerMarketRoutes(app: FastifyInstance) {
 
   app.get('/api/barter/orders', async (req, reply) => {
     const player = await requireAuth(req, reply);
+    await settleExpiredBarterOrders();
     const q = req.query as any;
     const limit = Math.min(30, Math.max(1, Number(q.limit ?? 20)));
-    const offset = q.cursor ? parseOffsetCursor(q.cursor) : (Math.max(1, Number(q.page ?? 1)) - 1) * limit;
-    const conds: any[] = [eq(schema.barterOffers.status, 'active'), sql`${schema.barterOffers.ownerId} != ${player.id}`];
-    if (q.onlyMyTargets === 'true') {
-      // offers where wantFishId is in player's inventory
-      const inv = await db.select().from(schema.playerInventoryFish).where(eq(schema.playerInventoryFish.playerId, player.id));
-      const fishIds = inv.filter((i) => i.quantity > 0).map((i) => i.fishId);
-      if (fishIds.length) conds.push(inArray(schema.barterOffers.wantFishId, fishIds));
-      else return { items: [], nextCursor: null };
+    const offset = q.cursor ? parseOffsetCursor(q.cursor) : 0;
+    const conds: any[] = [
+      eq(schema.barterOffers.status, 'active'),
+      sql`${schema.barterOffers.ownerId} != ${player.id}`,
+      sql`${schema.barterOffers.expiresAt} > now()`,
+    ];
+    if (q.rarity) conds.push(eq(schema.barterOffers.rarity, String(q.rarity)));
+    let rawRows = await db.select().from(schema.barterOffers).where(and(...conds))
+      .orderBy(desc(schema.barterOffers.createdAt), asc(schema.barterOffers.id));
+
+    if (q.canFulfill === 'true' || q.offersMastery === 'true' || q.targetFishId) {
+      const orderIds = rawRows.map((o: any) => o.id);
+      const items = orderIds.length
+        ? await db.select().from(schema.barterItems).where(inArray(schema.barterItems.barterOfferId, orderIds))
+        : [];
+      const itemsByOrder = new Map<string, any[]>();
+      for (const item of items) {
+        const list = itemsByOrder.get(item.barterOfferId) ?? [];
+        list.push(item);
+        itemsByOrder.set(item.barterOfferId, list);
+      }
+      if (q.canFulfill === 'true') {
+        const inv = await db.select().from(schema.playerInventoryFish).where(eq(schema.playerInventoryFish.playerId, player.id));
+        const held = new Set(inv.filter((i: any) => i.quantity > 0).map((i: any) => i.fishId));
+        rawRows = rawRows.filter((o: any) => (itemsByOrder.get(o.id) ?? []).some(
+          (item: any) => item.kind === 'request' && item.remainingQuantity > 0 && held.has(item.fishId),
+        ));
+      }
+      if (q.offersMastery === 'true') {
+        const needed = await incompleteMasteryFishIds(player.id);
+        rawRows = rawRows.filter((o: any) => (itemsByOrder.get(o.id) ?? []).some(
+          (item: any) => item.kind === 'offer' && item.remainingQuantity > 0 && needed.has(item.fishId),
+        ));
+      }
+      if (q.targetFishId) {
+        const target = String(q.targetFishId);
+        rawRows = rawRows.filter((o: any) => (itemsByOrder.get(o.id) ?? []).some(
+          (item: any) => item.kind === 'offer' && item.fishId === target,
+        ));
+      }
     }
-    const rawRows = await db.select().from(schema.barterOffers).where(and(...conds)).orderBy(desc(schema.barterOffers.createdAt), asc(schema.barterOffers.id)).limit(limit + 1).offset(offset);
+
     const { items: rows, nextCursor } = finalizePage(rawRows, offset, limit);
-    return { orders: rows.map(barterPublic), items: rows.map(barterPublic), nextCursor, serverTime: new Date().toISOString() };
+    const orders = await barterOrdersPublic(rows);
+    return { orders, items: orders, nextCursor, serverTime: new Date().toISOString() };
   });
 
   app.post('/api/barter/orders', async (req, reply) => {
     const player = await requireAuth(req, reply);
     await assertPlayerAllowedForMarket(player.id);
     const body = z.object({
-      giveFishId: z.string(),
-      wantFishId: z.string(),
-      quantity: z.number().int().min(1).max(1000).default(1),
+      requests: z.array(z.object({ fishId: z.string(), quantity: z.number().int().min(1).max(10000) })).min(1).max(5),
+      offers: z.array(z.object({ fishId: z.string(), quantity: z.number().int().min(1).max(10000) })).min(1).max(5),
     }).parse(req.body as any);
-    const [giveDef, wantDef] = await Promise.all([
-      db.select().from(schema.fish).where(eq(schema.fish.id, body.giveFishId)),
-      db.select().from(schema.fish).where(eq(schema.fish.id, body.wantFishId)),
-    ]);
-    if (!giveDef[0] || !wantDef[0]) throw new AppError('FISH_NOT_FOUND', '鱼种不存在。');
-    for (const d of [giveDef[0], wantDef[0]]) {
-      const idx = ['common', 'uncommon', 'fine', 'rare', 'epic', 'legendary', 'mythic', 'exotic', 'arcane'].indexOf(d.rarity);
+
+    const requestIds = body.requests.map((r: any) => r.fishId);
+    const offerIds = body.offers.map((r: any) => r.fishId);
+    if (new Set(requestIds).size !== requestIds.length) throw new AppError('BARTER_DUPLICATE', '需求鱼种不能重复。');
+    if (new Set(offerIds).size !== offerIds.length) throw new AppError('BARTER_DUPLICATE', '提供鱼种不能重复。');
+    if (offerIds.some((id: string) => requestIds.includes(id))) throw new AppError('BARTER_DUPLICATE', '需求鱼和提供鱼不能重复。');
+
+    const allIds = [...requestIds, ...offerIds];
+    const fishRows = await db.select().from(schema.fish).where(inArray(schema.fish.id, allIds));
+    const fishMap = new Map(fishRows.map((f: any) => [f.id, f]));
+    for (const id of allIds) {
+      if (!fishMap.get(id)) throw new AppError('FISH_NOT_FOUND', '鱼种不存在。');
+    }
+    for (const id of allIds) {
+      const idx = ['common', 'uncommon', 'fine', 'rare', 'epic', 'legendary', 'mythic', 'exotic', 'arcane'].indexOf(fishMap.get(id)!.rarity);
       if (idx < 6) throw new AppError('RARITY_REQUIRED', '仅限神话、奇异、奥秘鱼进行交换。');
     }
-    if (giveDef[0].rarity !== wantDef[0].rarity) throw new AppError('RARITY_MISMATCH', '只能同稀有度一比一交换。');
-    const inv = (await db.select().from(schema.playerInventoryFish).where(and(
-      eq(schema.playerInventoryFish.playerId, player.id), eq(schema.playerInventoryFish.fishId, body.giveFishId),
-    )))[0];
-    if (!inv || inv.quantity < body.quantity) throw new AppError('INSUFFICIENT_FISH', '鱼获数量不足。');
+    const rarities = new Set(allIds.map((id: string) => fishMap.get(id)!.rarity));
+    if (rarities.size !== 1) throw new AppError('RARITY_MISMATCH', '一个交换单只能包含同一种品质的鱼。');
+    const rarity = [...rarities][0];
 
-    await db.transaction(async (tx) => {
-      await tx.update(schema.playerInventoryFish).set({ quantity: inv.quantity - body.quantity })
-        .where(and(eq(schema.playerInventoryFish.playerId, player.id), eq(schema.playerInventoryFish.fishId, body.giveFishId)));
-      await tx.insert(schema.barterOffers).values({
-        ownerId: player.id, giveFishId: body.giveFishId, wantFishId: body.wantFishId,
-        quantity: body.quantity, expiresAt: new Date(Date.now() + 7 * 24 * 3600 * 1000),
-      });
+    const inv = await db.select().from(schema.playerInventoryFish).where(eq(schema.playerInventoryFish.playerId, player.id));
+    const invMap = new Map(inv.map((i: any) => [i.fishId, i]));
+    for (const offer of body.offers) {
+      const held = Number(invMap.get(offer.fishId)?.quantity ?? 0);
+      if (held < offer.quantity) throw new AppError('INSUFFICIENT_FISH', '鱼获数量不足。');
+    }
+
+    const order = await db.transaction(async (tx) => {
+      for (const offer of body.offers) {
+        await tx.update(schema.playerInventoryFish).set({ quantity: sql`${schema.playerInventoryFish.quantity} - ${offer.quantity}` })
+          .where(and(eq(schema.playerInventoryFish.playerId, player.id), eq(schema.playerInventoryFish.fishId, offer.fishId)));
+      }
+      const [created] = await tx.insert(schema.barterOffers).values({
+        ownerId: player.id, status: 'active', rarity,
+        expiresAt: new Date(Date.now() + 7 * 24 * 3600 * 1000),
+      }).returning();
+      await tx.insert(schema.barterItems).values([
+        ...body.requests.map((r: any) => ({ barterOfferId: created.id, kind: 'request', fishId: r.fishId, quantity: r.quantity, remainingQuantity: r.quantity })),
+        ...body.offers.map((r: any) => ({ barterOfferId: created.id, kind: 'offer', fishId: r.fishId, quantity: r.quantity, remainingQuantity: r.quantity })),
+      ]);
+      return created;
     });
-    return { success: true, player: await marketPlayer(player.id), serverTime: new Date().toISOString() };
-  });
-
-  app.post('/api/barter/orders/:offerId/accept', async (req, reply) => {
-    const player = await requireAuth(req, reply);
-    await assertPlayerAllowedForMarket(player.id);
-    const offerId = String((req.params as any).offerId);
-    const offer = (await db.select().from(schema.barterOffers).where(eq(schema.barterOffers.id, offerId)))[0];
-    if (!offer || offer.status !== 'active') throw new AppError('OFFER_NOT_FOUND', '交换单不存在或已关闭。');
-    if (offer.ownerId === player.id) throw new AppError('SELF_TRADE', '不能交换自己的订单。');
-
-    const [wantInv, giveInv] = await Promise.all([
-      db.select().from(schema.playerInventoryFish).where(and(eq(schema.playerInventoryFish.playerId, player.id), eq(schema.playerInventoryFish.fishId, offer.wantFishId))),
-      db.select().from(schema.playerInventoryFish).where(and(eq(schema.playerInventoryFish.playerId, offer.ownerId), eq(schema.playerInventoryFish.fishId, offer.giveFishId))),
-    ]);
-    if (!wantInv[0] || wantInv[0].quantity < offer.quantity) throw new AppError('INSUFFICIENT_FISH', '你的鱼获数量不足。');
-
-    await db.transaction(async (tx) => {
-      await tx.update(schema.playerInventoryFish).set({ quantity: wantInv[0].quantity - offer.quantity })
-        .where(and(eq(schema.playerInventoryFish.playerId, player.id), eq(schema.playerInventoryFish.fishId, offer.wantFishId)));
-      await tx.insert(schema.playerInventoryFish).values({ playerId: player.id, fishId: offer.giveFishId, quantity: offer.quantity })
-        .onConflictDoUpdate({ target: [schema.playerInventoryFish.playerId, schema.playerInventoryFish.fishId], set: { quantity: sql`${schema.playerInventoryFish.quantity} + ${offer.quantity}` } });
-      // give giver the wanted fish
-      await tx.insert(schema.playerInventoryFish).values({ playerId: offer.ownerId, fishId: offer.wantFishId, quantity: offer.quantity })
-        .onConflictDoUpdate({ target: [schema.playerInventoryFish.playerId, schema.playerInventoryFish.fishId], set: { quantity: sql`${schema.playerInventoryFish.quantity} + ${offer.quantity}` } });
-      await tx.update(schema.barterOffers).set({ status: 'accepted', acceptedAt: new Date() }).where(eq(schema.barterOffers.id, offer.id));
-      await tx.insert(schema.barterTrades).values({
-        offerId: offer.id, giverId: offer.ownerId, receiverId: player.id,
-        giveFishId: offer.giveFishId, wantFishId: offer.wantFishId, quantity: offer.quantity,
-      });
-    });
-    return { success: true, player: await marketPlayer(player.id), serverTime: new Date().toISOString() };
-  });
-
-  app.post('/api/barter/orders/:offerId/cancel', async (req, reply) => {
-    const player = await requireAuth(req, reply);
-    const offerId = String((req.params as any).offerId);
-    const offer = (await db.select().from(schema.barterOffers).where(and(eq(schema.barterOffers.id, offerId), eq(schema.barterOffers.ownerId, player.id))))[0];
-    if (!offer || offer.status !== 'active') throw new AppError('OFFER_NOT_FOUND', '交换单不存在。');
-    await db.transaction(async (tx) => {
-      await tx.update(schema.barterOffers).set({ status: 'cancelled', cancelledAt: new Date() }).where(eq(schema.barterOffers.id, offer.id));
-      await tx.update(schema.playerInventoryFish).set({ quantity: sql`${schema.playerInventoryFish.quantity} + ${offer.quantity}` })
-        .where(and(eq(schema.playerInventoryFish.playerId, player.id), eq(schema.playerInventoryFish.fishId, offer.giveFishId)));
-    });
-    return { success: true, player: await marketPlayer(player.id), serverTime: new Date().toISOString() };
+    const [orderPublic] = await barterOrdersPublic([order]);
+    return { success: true, order: orderPublic, player: await marketPlayer(player.id), serverTime: new Date().toISOString() };
   });
 
   app.post('/api/barter/orders/:offerId/fill', async (req, reply) => {
     const player = await requireAuth(req, reply);
     await assertPlayerAllowedForMarket(player.id);
     const offerId = String((req.params as any).offerId);
-    const offer = (await db.select().from(schema.barterOffers).where(eq(schema.barterOffers.id, offerId)))[0];
-    if (!offer || offer.status !== 'active') throw new AppError('OFFER_NOT_FOUND', '交换单不存在或已关闭。');
-    if (offer.ownerId === player.id) throw new AppError('SELF_TRADE', '不能交换自己的订单。');
-    const inventory = (await db.select().from(schema.playerInventoryFish).where(and(eq(schema.playerInventoryFish.playerId, player.id), eq(schema.playerInventoryFish.fishId, offer.wantFishId))))[0];
-    if (!inventory || inventory.quantity < offer.quantity) throw new AppError('INSUFFICIENT_FISH', '你的鱼获数量不足。');
-    await db.transaction(async (tx) => {
-      await tx.update(schema.playerInventoryFish).set({ quantity: inventory.quantity - offer.quantity }).where(and(eq(schema.playerInventoryFish.playerId, player.id), eq(schema.playerInventoryFish.fishId, offer.wantFishId)));
-      await tx.insert(schema.playerInventoryFish).values({ playerId: player.id, fishId: offer.giveFishId, quantity: offer.quantity }).onConflictDoUpdate({ target: [schema.playerInventoryFish.playerId, schema.playerInventoryFish.fishId], set: { quantity: sql`${schema.playerInventoryFish.quantity} + ${offer.quantity}` } });
-      await tx.insert(schema.playerInventoryFish).values({ playerId: offer.ownerId, fishId: offer.wantFishId, quantity: offer.quantity }).onConflictDoUpdate({ target: [schema.playerInventoryFish.playerId, schema.playerInventoryFish.fishId], set: { quantity: sql`${schema.playerInventoryFish.quantity} + ${offer.quantity}` } });
-      await tx.update(schema.barterOffers).set({ status: 'accepted', acceptedAt: new Date() }).where(eq(schema.barterOffers.id, offer.id));
-      await tx.insert(schema.barterTrades).values({ offerId: offer.id, giverId: offer.ownerId, receiverId: player.id, giveFishId: offer.giveFishId, wantFishId: offer.wantFishId, quantity: offer.quantity });
+    const body = z.object({
+      requestFishId: z.string(),
+      offerFishId: z.string(),
+    }).parse(req.body as any);
+    if (body.requestFishId === body.offerFishId) throw new AppError('BARTER_INVALID', '付出和获得的鱼不能相同。');
+
+    const outcome = await db.transaction(async (tx) => {
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${offerId})::bigint)`);
+      const offer = (await tx.select().from(schema.barterOffers).where(eq(schema.barterOffers.id, offerId)))[0];
+      if (!offer || offer.status !== 'active') throw new AppError('OFFER_NOT_FOUND', '交换单不存在或已关闭。');
+      if (offer.expiresAt.getTime() <= Date.now()) {
+        await returnBarterEscrow(tx, offer);
+        await tx.update(schema.barterOffers).set({ status: 'expired', updatedAt: new Date() })
+          .where(and(eq(schema.barterOffers.id, offer.id), eq(schema.barterOffers.status, 'active')));
+        throw new AppError('OFFER_EXPIRED', '交换单已过期。');
+      }
+      if (offer.ownerId === player.id) throw new AppError('SELF_TRADE', '不能交换自己的订单。');
+
+      const items = await tx.select().from(schema.barterItems).where(eq(schema.barterItems.barterOfferId, offer.id));
+      const reqItem = items.find((i: any) => i.kind === 'request' && i.fishId === body.requestFishId && i.remainingQuantity > 0);
+      const offItem = items.find((i: any) => i.kind === 'offer' && i.fishId === body.offerFishId && i.remainingQuantity > 0);
+      if (!reqItem || !offItem) throw new AppError('OFFER_NOT_FOUND', '该交换选项不存在或已完成。');
+
+      const inventory = (await tx.select().from(schema.playerInventoryFish).where(and(
+        eq(schema.playerInventoryFish.playerId, player.id), eq(schema.playerInventoryFish.fishId, body.requestFishId),
+      )))[0];
+      const held = Number(inventory?.quantity ?? 0);
+      if (held <= 0) throw new AppError('INSUFFICIENT_FISH', '你的鱼获数量不足。');
+      const quantity = Math.min(reqItem.remainingQuantity, offItem.remainingQuantity, held);
+
+      await tx.update(schema.playerInventoryFish).set({ quantity: sql`${schema.playerInventoryFish.quantity} - ${quantity}` })
+        .where(and(eq(schema.playerInventoryFish.playerId, player.id), eq(schema.playerInventoryFish.fishId, body.requestFishId)));
+      await tx.insert(schema.playerInventoryFish).values({ playerId: player.id, fishId: body.offerFishId, quantity })
+        .onConflictDoUpdate({ target: [schema.playerInventoryFish.playerId, schema.playerInventoryFish.fishId], set: { quantity: sql`${schema.playerInventoryFish.quantity} + ${quantity}` } });
+      await tx.insert(schema.playerInventoryFish).values({ playerId: offer.ownerId, fishId: body.requestFishId, quantity })
+        .onConflictDoUpdate({ target: [schema.playerInventoryFish.playerId, schema.playerInventoryFish.fishId], set: { quantity: sql`${schema.playerInventoryFish.quantity} + ${quantity}` } });
+
+      await tx.update(schema.barterItems).set({ remainingQuantity: reqItem.remainingQuantity - quantity }).where(eq(schema.barterItems.id, reqItem.id));
+      await tx.update(schema.barterItems).set({ remainingQuantity: offItem.remainingQuantity - quantity }).where(eq(schema.barterItems.id, offItem.id));
+
+      const nextItems = await tx.select().from(schema.barterItems).where(eq(schema.barterItems.barterOfferId, offer.id));
+      const requestsLeft = nextItems.filter((i: any) => i.kind === 'request').reduce((s: number, i: any) => s + i.remainingQuantity, 0);
+      const offersLeft = nextItems.filter((i: any) => i.kind === 'offer').reduce((s: number, i: any) => s + i.remainingQuantity, 0);
+      let status: string | null = null;
+      let completionReason: string | null = null;
+      if (requestsLeft <= 0) { status = 'filled'; completionReason = 'requests_fulfilled'; }
+      else if (offersLeft <= 0) { status = 'filled'; completionReason = 'offers_exhausted'; }
+      if (status) {
+        await tx.update(schema.barterOffers).set({ status, completionReason, updatedAt: new Date(), acceptedAt: new Date() }).where(eq(schema.barterOffers.id, offer.id));
+      } else {
+        await tx.update(schema.barterOffers).set({ updatedAt: new Date() }).where(eq(schema.barterOffers.id, offer.id));
+      }
+
+      await tx.insert(schema.barterTrades).values({
+        offerId: offer.id, giverId: offer.ownerId, receiverId: player.id,
+        giveFishId: body.offerFishId, wantFishId: body.requestFishId, quantity,
+      });
+
+      return { offer: { ...offer, status: status ?? offer.status, completionReason: completionReason ?? offer.completionReason }, quantity };
     });
-    return { success: true, player: await marketPlayer(player.id), serverTime: new Date().toISOString() };
+
+    const [orderPublic] = await barterOrdersPublic([outcome.offer]);
+    const [reqDef] = await db.select().from(schema.fish).where(eq(schema.fish.id, body.requestFishId));
+    const [offDef] = await db.select().from(schema.fish).where(eq(schema.fish.id, body.offerFishId));
+    const fishPublic = (f: any) => f ? { fishId: f.id, name: f.name, rarity: f.rarity, biomeId: f.biomeId, imagePath: f.imagePath } : null;
+    return {
+      success: true,
+      order: orderPublic,
+      trade: {
+        requestFishId: body.requestFishId,
+        offerFishId: body.offerFishId,
+        quantity: outcome.quantity,
+        requestedFish: fishPublic(reqDef),
+        offeredFish: fishPublic(offDef),
+      },
+      player: await marketPlayer(player.id),
+      serverTime: new Date().toISOString(),
+    };
   });
 
   app.delete('/api/barter/orders/:offerId', async (req, reply) => {
     const player = await requireAuth(req, reply);
     const offerId = String((req.params as any).offerId);
-    const offer = (await db.select().from(schema.barterOffers).where(and(eq(schema.barterOffers.id, offerId), eq(schema.barterOffers.ownerId, player.id))))[0];
-    if (!offer || offer.status !== 'active') throw new AppError('OFFER_NOT_FOUND', '交换单不存在或已关闭。');
     await db.transaction(async (tx) => {
-      await tx.update(schema.playerInventoryFish).set({ quantity: sql`${schema.playerInventoryFish.quantity} + ${offer.quantity}` }).where(and(eq(schema.playerInventoryFish.playerId, player.id), eq(schema.playerInventoryFish.fishId, offer.giveFishId)));
-      await tx.update(schema.barterOffers).set({ status: 'cancelled', cancelledAt: new Date() }).where(eq(schema.barterOffers.id, offer.id));
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${offerId})::bigint)`);
+      const offer = (await tx.select().from(schema.barterOffers).where(and(eq(schema.barterOffers.id, offerId), eq(schema.barterOffers.ownerId, player.id))))[0];
+      if (!offer || offer.status !== 'active') throw new AppError('OFFER_NOT_FOUND', '交换单不存在或已关闭。');
+      await returnBarterEscrow(tx, offer);
+      await tx.update(schema.barterOffers).set({ status: 'cancelled', cancelledAt: new Date(), updatedAt: new Date() })
+        .where(and(eq(schema.barterOffers.id, offer.id), eq(schema.barterOffers.status, 'active')));
     });
     return { success: true, player: await marketPlayer(player.id), serverTime: new Date().toISOString() };
   });
@@ -694,7 +907,15 @@ export async function registerMarketRoutes(app: FastifyInstance) {
   app.get('/api/market/items/:itemId/order-book', async (req, reply) => {
     const player = await requireAuth(req, reply);
     const itemId = String((req.params as any).itemId);
-    const rows = await db.select().from(schema.marketOrders).where(and(eq(schema.marketOrders.assetType, 'item'), eq(schema.marketOrders.itemType, itemId), eq(schema.marketOrders.status, 'active')));
+    const [rows, counts] = await Promise.all([
+      db.select().from(schema.marketOrders).where(and(eq(schema.marketOrders.assetType, 'item'), eq(schema.marketOrders.itemType, itemId), eq(schema.marketOrders.status, 'active'))),
+      itemId === 'relic' || itemId === 'fragment' ? Promise.resolve(null) : loadMarketItemCounts(player.id),
+    ]);
+    const holdingQuantity = itemId === 'relic'
+      ? Math.max(0, Math.floor(Number(player.relics ?? 0)))
+      : itemId === 'fragment'
+        ? Math.max(0, Math.floor(Number(player.fragments ?? 0)))
+        : Math.max(0, Math.floor(Number(counts?.[itemId] ?? 0)));
     const levels = (side: 'buy' | 'sell') => {
       const grouped = new Map<number, { unitPrice: number; quantity: number }>();
       for (const row of rows.filter((item) => item.side === side)) {
@@ -707,7 +928,7 @@ export async function registerMarketRoutes(app: FastifyInstance) {
     return {
       version: Date.now(),
       item: itemDefinition(itemId),
-      holdingQuantity: 0,
+      holdingQuantity,
       buyLevels: levels('buy'),
       sellLevels: levels('sell'),
       nextBuyCursor: null,
@@ -718,28 +939,47 @@ export async function registerMarketRoutes(app: FastifyInstance) {
 
   app.get('/api/barter/me/orders', async (req, reply) => {
     const player = await requireAuth(req, reply);
+    await settleExpiredBarterOrders();
     const q = (req.query ?? {}) as any;
-    const limit = Math.min(50, Math.max(1, Number(q.limit ?? 20)));
+    const limit = Math.min(50, Math.max(1, Number(q.limit ?? 24)));
     const offset = parseOffsetCursor(q.cursor);
+    const statusCond = q.status === 'closed'
+      ? inArray(schema.barterOffers.status, ['filled', 'cancelled', 'expired'])
+      : eq(schema.barterOffers.status, 'active');
     const rawRows = await db.select().from(schema.barterOffers).where(and(
       eq(schema.barterOffers.ownerId, player.id),
-      eq(schema.barterOffers.status, 'active'),
+      statusCond,
     )).orderBy(desc(schema.barterOffers.createdAt), asc(schema.barterOffers.id)).limit(limit + 1).offset(offset);
     const { items: rows, nextCursor } = finalizePage(rawRows, offset, limit);
-    return { orders: rows.map(barterPublic), items: rows.map(barterPublic), nextCursor };
+    const orders = await barterOrdersPublic(rows);
+    return { orders, items: orders, nextCursor, serverTime: new Date().toISOString() };
   });
 
   app.get('/api/barter/me/trades', async (req, reply) => {
     const player = await requireAuth(req, reply);
     const q = (req.query ?? {}) as any;
-    const limit = Math.min(50, Math.max(1, Number(q.limit ?? 20)));
+    const limit = Math.min(50, Math.max(1, Number(q.limit ?? 30)));
     const offset = parseOffsetCursor(q.cursor);
     const rawRows = await db.select().from(schema.barterTrades).where(and(
       sql`(${schema.barterTrades.giverId} = ${player.id} OR ${schema.barterTrades.receiverId} = ${player.id})`,
     )).orderBy(desc(schema.barterTrades.createdAt), asc(schema.barterTrades.id)).limit(limit + 1).offset(offset);
     const { items: rows, nextCursor } = finalizePage(rawRows, offset, limit);
-    const mapped = rows.map((t) => ({ id: t.id, giveFishId: t.giveFishId, wantFishId: t.wantFishId, quantity: t.quantity, createdAt: t.createdAt.toISOString() }));
-    return { trades: mapped, items: mapped, nextCursor };
+    const fishIds = [...new Set(rows.flatMap((t: any) => [t.giveFishId, t.wantFishId]))];
+    const fishRows = fishIds.length ? await db.select().from(schema.fish).where(inArray(schema.fish.id, fishIds)) : [];
+    const fishMap = new Map(fishRows.map((f: any) => [f.id, f]));
+    const fishPublic = (id: string) => {
+      const f = fishMap.get(id);
+      return f ? { fishId: f.id, name: f.name, rarity: f.rarity, biomeId: f.biomeId, imagePath: f.imagePath } : { fishId: id, name: id, rarity: 'mythic', biomeId: 'b_001', imagePath: '' };
+    };
+    const mapped = rows.map((t: any) => ({
+      id: t.id,
+      role: t.giverId === player.id ? 'owner' : 'fulfiller',
+      quantity: t.quantity,
+      requestedFish: fishPublic(t.wantFishId),
+      offeredFish: fishPublic(t.giveFishId),
+      createdAt: t.createdAt.toISOString(),
+    }));
+    return { trades: mapped, items: mapped, nextCursor, serverTime: new Date().toISOString() };
   });
 
   if (process.env.NODE_ENV !== 'test') {
@@ -777,14 +1017,25 @@ async function orderPublicMany(rows: (typeof schema.marketOrders.$inferSelect)[]
   const fishIds = [...new Set(rows.map((row) => row.fishId).filter((id): id is string => !!id))];
   const gearIds = [...new Set(rows.map((row) => row.gearId).filter((id): id is string => !!id))];
   const ownerIds = [...new Set(rows.map((row) => row.ownerId))];
-  const [fishRows, gearRows, owners] = await Promise.all([
+  const gearOrderIds = rows.filter((row) => row.assetType === 'gear' && row.status !== 'active').map((row) => row.id);
+  const [fishRows, gearRows, owners, gearTrades] = await Promise.all([
     fishIds.length ? db.select().from(schema.fish).where(inArray(schema.fish.id, fishIds)) : Promise.resolve([]),
     gearIds.length ? db.select().from(schema.gearItems).where(inArray(schema.gearItems.id, gearIds)) : Promise.resolve([]),
     ownerIds.length ? db.select().from(schema.players).where(inArray(schema.players.id, ownerIds)) : Promise.resolve([]),
+    gearOrderIds.length ? db.select({ orderId: schema.marketTrades.sellerOrderId, snapshot: schema.marketTrades.assetSnapshot })
+      .from(schema.marketTrades).where(and(
+        inArray(schema.marketTrades.sellerOrderId, gearOrderIds),
+        eq(schema.marketTrades.assetType, 'gear'),
+        sql`${schema.marketTrades.assetSnapshot} is not null`,
+      )).orderBy(desc(schema.marketTrades.createdAt), asc(schema.marketTrades.id)) : Promise.resolve([]),
   ]);
   const fishMap = new Map(fishRows.map((fish) => [fish.id, fish]));
   const gearMap = new Map(gearRows.map((gear) => [gear.id, gear]));
   const ownerMap = new Map(owners.map((owner) => [owner.id, owner]));
+  const snapshotMap = new Map<string, schema.MarketTradeAssetSnapshot>();
+  for (const trade of gearTrades) {
+    if (trade.orderId && trade.snapshot && !snapshotMap.has(trade.orderId)) snapshotMap.set(trade.orderId, trade.snapshot);
+  }
   return rows.map((order) => {
     const fish = order.fishId ? fishMap.get(order.fishId) : null;
     const gear = order.gearId ? gearMap.get(order.gearId) : null;
@@ -795,7 +1046,8 @@ async function orderPublicMany(rows: (typeof schema.marketOrders.$inferSelect)[]
       isOwnOrder: order.ownerId === currentPlayerId,
       assetType: order.assetType,
       side: order.side,
-      status: order.status,
+      // Direct purchases historically persisted "completed"; the player UI uses "filled".
+      status: order.status === 'completed' ? 'filled' : order.status,
       limitUnitPrice: order.limitUnitPrice,
       initialQuantity: order.initialQuantity,
       remainingQuantity: order.remainingQuantity,
@@ -806,15 +1058,19 @@ async function orderPublicMany(rows: (typeof schema.marketOrders.$inferSelect)[]
         fishQuantity: order.side === 'sell' && order.assetType === 'fish' ? order.remainingQuantity : 0,
         itemQuantity: order.side === 'sell' && order.assetType === 'item' ? order.remainingQuantity : 0,
         gold: order.escrowGold,
-        isGearLocked: order.assetType === 'gear',
+        isGearLocked: order.assetType === 'gear' && order.status === 'active',
       },
-      asset: fish ? { type: 'fish', fish } : gear ? { type: 'gear', gear: gearPublic(gear) } : item ? { type: 'item', item } : null,
+      asset: order.assetType === 'gear'
+        ? { type: 'gear', gear: order.status === 'active'
+          ? marketHistoryGearPublic(gear, null, order.gearId ?? order.id)
+          : closedGearPublic(order.assetSnapshot ?? legacyOrderGearSnapshot(order, gear, snapshotMap.get(order.id))) }
+        : fish ? { type: 'fish', fish: { ...fish, fishId: fish.id } } : item ? { type: 'item', item } : null,
       createdAt: order.createdAt.toISOString(),
       updatedAt: order.updatedAt.toISOString(),
       expiresAt: order.expiresAt.toISOString(),
-      filledAt: order.filledAt?.toISOString() ?? null,
-      cancelledAt: order.cancelledAt?.toISOString() ?? null,
-      expiredAt: order.status === 'expired' ? order.updatedAt.toISOString() : null,
+      filledAt: ['filled', 'completed'].includes(order.status) ? (order.filledAt ?? order.updatedAt).toISOString() : null,
+      cancelledAt: order.status === 'cancelled' ? (order.cancelledAt ?? order.updatedAt).toISOString() : null,
+      expiredAt: order.status === 'expired' ? order.expiresAt.toISOString() : null,
     };
   });
 }
@@ -865,68 +1121,131 @@ async function marketPlayer(playerId: string) {
 }
 
 async function cancelMarketOrder(orderId: string, playerId: string) {
-  const order = (await db.select().from(schema.marketOrders).where(and(eq(schema.marketOrders.id, orderId), eq(schema.marketOrders.ownerId, playerId))))[0];
-  if (!order || order.status !== 'active') throw new AppError('ORDER_NOT_FOUND', '订单不存在或已完成。');
-
-  const cancelledOrder = await db.transaction(async (tx) => {
-    if (order.assetType === 'fish' && order.fishId) {
-      await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${'market:fish:' + order.fishId})::bigint)`);
-    }
-    const [cancelled] = await tx.update(schema.marketOrders)
-      .set({ status: 'cancelled', cancelledAt: new Date(), updatedAt: new Date() })
-      .where(and(
-        eq(schema.marketOrders.id, order.id),
-        eq(schema.marketOrders.ownerId, playerId),
-        eq(schema.marketOrders.status, 'active'),
-      ))
-      .returning();
-    if (!cancelled) throw new AppError('ORDER_NOT_FOUND', '订单不存在或已完成。');
-
-    if (cancelled.side === 'buy') {
-      const refund = cancelled.escrowGold * (cancelled.remainingQuantity / cancelled.initialQuantity);
-      await tx.update(schema.players).set({ gold: sql`${schema.players.gold} + ${Math.floor(refund)}` }).where(eq(schema.players.id, playerId));
-    } else if (cancelled.assetType === 'fish' && cancelled.fishId) {
-      await tx.update(schema.playerInventoryFish).set({ quantity: sql`${schema.playerInventoryFish.quantity} + ${cancelled.remainingQuantity}` })
-        .where(and(eq(schema.playerInventoryFish.playerId, playerId), eq(schema.playerInventoryFish.fishId, cancelled.fishId)));
-    } else if (cancelled.assetType === 'gear' && cancelled.gearId) {
-      await tx.update(schema.gearItems).set({ isMarketListed: false }).where(eq(schema.gearItems.id, cancelled.gearId));
-    } else if (cancelled.assetType === 'item' && cancelled.itemType) {
-      if (cancelled.itemType === 'relic' || cancelled.itemType === 'fragment') {
-        await tx.update(schema.players).set({
-          relics: cancelled.itemType === 'relic' ? sql`${schema.players.relics} + ${cancelled.remainingQuantity}` : schema.players.relics,
-          fragments: cancelled.itemType === 'fragment' ? sql`${schema.players.fragments} + ${cancelled.remainingQuantity}` : schema.players.fragments,
-        }).where(eq(schema.players.id, playerId));
-      } else {
-        const counts = await loadMarketItemCounts(playerId, tx);
-        counts[cancelled.itemType] = (counts[cancelled.itemType] ?? 0) + cancelled.remainingQuantity;
-        await saveMarketItemCounts(playerId, counts, tx);
-      }
-    }
-    return cancelled;
-  });
+  const cancelledOrder = await closeMarketOrder(orderId, { playerId });
 
   const orderPub = (await orderPublicMany([cancelledOrder], playerId))[0];
   return { success: true, order: orderPub, trades: [], player: await marketPlayer(playerId), serverTime: new Date().toISOString() };
 }
 
 async function tryMatch(assetType: string, targetFishId?: string): Promise<(typeof schema.marketTrades.$inferSelect)[]> {
-  if (assetType === 'fish' && targetFishId) {
-    return matchFishBook(targetFishId);
+  if (assetType === 'fish') {
+    if (targetFishId) {
+      return matchFishBook(targetFishId);
+    }
+    const books = await db.select({ fishId: schema.marketOrders.fishId })
+      .from(schema.marketOrders)
+      .where(and(eq(schema.marketOrders.assetType, 'fish'), eq(schema.marketOrders.status, 'active'), sql`${schema.marketOrders.fishId} is not null`))
+      .groupBy(schema.marketOrders.fishId);
+    const allTrades: (typeof schema.marketTrades.$inferSelect)[] = [];
+    for (const b of books) {
+      if (!b.fishId) continue;
+      const trades = await matchFishBook(b.fishId);
+      allTrades.push(...trades);
+    }
+    return allTrades;
+  } else if (assetType === 'item') {
+    const books = await db.select({ itemType: schema.marketOrders.itemType })
+      .from(schema.marketOrders)
+      .where(and(eq(schema.marketOrders.assetType, 'item'), eq(schema.marketOrders.status, 'active'), sql`${schema.marketOrders.itemType} is not null`))
+      .groupBy(schema.marketOrders.itemType)
+      .limit(20);
+    for (const b of books) {
+      if (!b.itemType) continue;
+      await matchItemBook(b.itemType);
+    }
   }
-  const books = await db.select({ fishId: schema.marketOrders.fishId })
-    .from(schema.marketOrders)
-    .where(and(eq(schema.marketOrders.assetType, assetType), eq(schema.marketOrders.status, 'active'), sql`${schema.marketOrders.fishId} is not null`))
-    .groupBy(schema.marketOrders.fishId);
-  const allTrades: (typeof schema.marketTrades.$inferSelect)[] = [];
-  for (const b of books) {
-    if (!b.fishId) continue;
-    const trades = await matchFishBook(b.fishId);
-    allTrades.push(...trades);
-  }
-  return allTrades;
+  return [];
 }
 
-async function matchFishBook(fishId: string): Promise<(typeof schema.marketTrades.$inferSelect)[]> {
+async function matchItemBook(itemType: string) {
+  for (let i = 0; i < 50; i++) {
+    const [buys, sells] = await Promise.all([
+      db.select().from(schema.marketOrders).where(and(
+        eq(schema.marketOrders.assetType, 'item'), eq(schema.marketOrders.itemType, itemType), eq(schema.marketOrders.side, 'buy'), eq(schema.marketOrders.status, 'active'),
+      )).orderBy(desc(schema.marketOrders.limitUnitPrice), asc(schema.marketOrders.createdAt)).limit(50),
+      db.select().from(schema.marketOrders).where(and(
+        eq(schema.marketOrders.assetType, 'item'), eq(schema.marketOrders.itemType, itemType), eq(schema.marketOrders.side, 'sell'), eq(schema.marketOrders.status, 'active'),
+      )).orderBy(asc(schema.marketOrders.limitUnitPrice), asc(schema.marketOrders.createdAt)).limit(50),
+    ]);
+    let buy: typeof buys[number] | undefined;
+    let sell: typeof sells[number] | undefined;
+    for (const b of buys) {
+      const s = sells.find((candidate) => candidate.ownerId !== b.ownerId && candidate.limitUnitPrice <= b.limitUnitPrice);
+      if (s) {
+        buy = b;
+        sell = s;
+        break;
+      }
+    }
+    if (!buy || !sell) break;
+
+    const matched = await db.transaction(async (tx) => {
+      // 安全修复：行锁 + 状态/余量条件更新，防止并发撮合把同一订单双重交付/双重收款
+      const [buyRow] = await tx.select().from(schema.marketOrders).where(eq(schema.marketOrders.id, buy!.id)).for('update');
+      const [sellRow] = await tx.select().from(schema.marketOrders).where(eq(schema.marketOrders.id, sell!.id)).for('update');
+      if (!buyRow || !sellRow || buyRow.status !== 'active' || sellRow.status !== 'active' || buyRow.remainingQuantity <= 0 || sellRow.remainingQuantity <= 0) {
+        return false;
+      }
+      const price = sellRow.createdAt <= buyRow.createdAt ? sellRow.limitUnitPrice : buyRow.limitUnitPrice;
+      const qty = Math.min(buyRow.remainingQuantity, sellRow.remainingQuantity);
+      const gross = qty * price;
+      const buyRefund = Math.max(0, (buyRow.limitUnitPrice - price) * qty);
+      const feeBp = sellRow.feeBasisPoints ?? ITEM_DEFINITIONS[itemType]?.marketSellerFeeBasisPoints ?? FEE_BP;
+      const fee = Math.floor((gross * feeBp) / 10_000);
+      const sellerNet = Math.max(0, gross - fee);
+
+      const [sellFilled] = await tx.update(schema.marketOrders).set({
+        remainingQuantity: sql`${schema.marketOrders.remainingQuantity} - ${qty}`,
+        grossFilled: sellRow.grossFilled + gross,
+        feeCharged: sellRow.feeCharged + fee,
+        status: sellRow.remainingQuantity - qty <= 0 ? 'filled' : 'active',
+        filledAt: sellRow.remainingQuantity - qty <= 0 ? new Date() : undefined,
+        updatedAt: new Date(),
+      }).where(and(
+        eq(schema.marketOrders.id, sellRow.id),
+        eq(schema.marketOrders.status, 'active'),
+        sql`${schema.marketOrders.remainingQuantity} >= ${qty}`,
+      )).returning();
+      if (!sellFilled) return false;
+      const [buyFilled] = await tx.update(schema.marketOrders).set({
+        remainingQuantity: sql`${schema.marketOrders.remainingQuantity} - ${qty}`,
+        grossFilled: buyRow.grossFilled + gross,
+        status: buyRow.remainingQuantity - qty <= 0 ? 'filled' : 'active',
+        filledAt: buyRow.remainingQuantity - qty <= 0 ? new Date() : undefined,
+        updatedAt: new Date(),
+      }).where(and(
+        eq(schema.marketOrders.id, buyRow.id),
+        eq(schema.marketOrders.status, 'active'),
+        sql`${schema.marketOrders.remainingQuantity} >= ${qty}`,
+      )).returning();
+      if (!buyFilled) return false;
+
+      await tx.update(schema.players).set({ gold: sql`${schema.players.gold} + ${sellerNet}` }).where(eq(schema.players.id, sellRow.ownerId));
+      if (buyRefund > 0) {
+        await tx.update(schema.players).set({ gold: sql`${schema.players.gold} + ${buyRefund}` }).where(eq(schema.players.id, buyRow.ownerId));
+      }
+      if (itemType === 'relic' || itemType === 'fragment') {
+        await tx.update(schema.players).set({
+          relics: itemType === 'relic' ? sql`${schema.players.relics} + ${qty}` : schema.players.relics,
+          fragments: itemType === 'fragment' ? sql`${schema.players.fragments} + ${qty}` : schema.players.fragments,
+        }).where(eq(schema.players.id, buyRow.ownerId));
+      } else {
+        const counts = await loadMarketItemCounts(buyRow.ownerId, tx);
+        counts[itemType] = (counts[itemType] ?? 0) + qty;
+        await saveMarketItemCounts(buyRow.ownerId, counts, tx);
+      }
+      await tx.insert(schema.marketTrades).values({
+        assetType: 'item', fishId: null, unitPrice: price, quantity: qty,
+        sellerId: sellRow.ownerId, buyerId: buyRow.ownerId,
+        sellerOrderId: sellRow.id, buyerOrderId: buyRow.id,
+      });
+      return true;
+    });
+    if (!matched) break;
+  }
+}
+
+export async function matchFishBook(fishId: string): Promise<(typeof schema.marketTrades.$inferSelect)[]> {
   const fishRow = (await db.select().from(schema.fish).where(eq(schema.fish.id, fishId)))[0];
   if (!fishRow) return [];
 
@@ -1013,13 +1332,21 @@ async function matchFishBook(fishId: string): Promise<(typeof schema.marketTrade
 
     // Phase 2: Official Buyback settles remaining qualifying sell orders at 3x standard price
     if (officialPrice !== null && officialBuyerId) {
-      const qualifyingSells = await tx.select().from(schema.marketOrders).where(and(
-        eq(schema.marketOrders.assetType, 'fish'),
-        eq(schema.marketOrders.fishId, fishId),
-        eq(schema.marketOrders.side, 'sell'),
-        eq(schema.marketOrders.status, 'active'),
-        lte(schema.marketOrders.limitUnitPrice, officialPrice),
-      )).orderBy(asc(schema.marketOrders.limitUnitPrice), asc(schema.marketOrders.createdAt));
+      const qualifyingSells = (await tx
+        .select({ order: schema.marketOrders })
+        .from(schema.marketOrders)
+        .innerJoin(schema.players, eq(schema.marketOrders.ownerId, schema.players.id))
+        .innerJoin(schema.accounts, eq(schema.players.accountId, schema.accounts.id))
+        .where(and(
+          eq(schema.marketOrders.assetType, 'fish'),
+          eq(schema.marketOrders.fishId, fishId),
+          eq(schema.marketOrders.side, 'sell'),
+          eq(schema.marketOrders.status, 'active'),
+          lte(schema.marketOrders.limitUnitPrice, officialPrice),
+          sql`LOWER(${schema.accounts.email}) NOT LIKE '%@bot.reelax.local'`,
+        ))
+        .orderBy(asc(schema.marketOrders.limitUnitPrice), asc(schema.marketOrders.createdAt)))
+        .map((row) => row.order);
 
       for (const sell of qualifyingSells) {
         if (sell.ownerId === officialBuyerId) continue;
@@ -1063,12 +1390,15 @@ export async function sweepOfficialFishBuyback(): Promise<number> {
     .select({ fishId: schema.marketOrders.fishId })
     .from(schema.marketOrders)
     .innerJoin(schema.fish, eq(schema.marketOrders.fishId, schema.fish.id))
+    .innerJoin(schema.players, eq(schema.marketOrders.ownerId, schema.players.id))
+    .innerJoin(schema.accounts, eq(schema.players.accountId, schema.accounts.id))
     .where(and(
       eq(schema.marketOrders.assetType, 'fish'),
       eq(schema.marketOrders.side, 'sell'),
       eq(schema.marketOrders.status, 'active'),
       inArray(schema.fish.rarity, ['exotic', 'arcane']),
       sql`${schema.marketOrders.limitUnitPrice} <= ${schema.fish.sellPrice} * 3`,
+      sql`LOWER(${schema.accounts.email}) NOT LIKE '%@bot.reelax.local'`,
     ));
 
   const fishIds = [...new Set(candidates.map((c) => c.fishId).filter((id): id is string => Boolean(id)))];
@@ -1105,6 +1435,29 @@ function orderPublic(o: typeof schema.marketOrders.$inferSelect) {
   };
 }
 
+function marketHistoryGearPublic(
+  gear: typeof schema.gearItems.$inferSelect | null | undefined,
+  snapshot: schema.MarketTradeAssetSnapshot | null | undefined,
+  fallbackId: string,
+) {
+  const emptyStats = { strength: 0, intelligence: 0, luck: 0, endurance: 0 };
+  const currentPublicGear = gear ? gearPublic(gear) : {
+    id: fallbackId,
+    name: '历史装备（原始资料缺失）', rarity: 'unknown', slot: 'head', quality: null, upgradeLevel: null,
+    equippedSlot: null, isLocked: false, limitBreakPercent: 0, qualityStars: 0,
+    baseStats: { ...emptyStats }, effectiveStats: { ...emptyStats }, stats: { ...emptyStats },
+    nextUpgradeStats: null, nextLimitBreakStats: null, upgradeCost: null, limitBreakCost: null,
+    reforgeCost: null, slotRerollCost: null, specialAffixes: [], sellValue: 0,
+    acquiredAt: null, marketOrderId: null,
+  };
+  const historicalGear = tradeSnapshotGearPublic(snapshot);
+  // Old restored snapshots can lack affixes; new executions freeze an explicit array.
+  if (historicalGear && snapshot?.gear.specialAffixes == null) {
+    historicalGear.specialAffixes = currentPublicGear.specialAffixes;
+  }
+  return { ...currentPublicGear, ...(historicalGear ?? {}) };
+}
+
 async function tradePublicMany(rows: (typeof schema.marketTrades.$inferSelect)[], currentPlayerId: string) {
   if (!rows.length) return [];
   const fishIds = [...new Set(rows.map((r) => r.fishId).filter((id): id is string => !!id))];
@@ -1127,6 +1480,7 @@ async function tradePublicMany(rows: (typeof schema.marketTrades.$inferSelect)[]
 
   return rows.map((t) => {
     const order = t.sellerOrderId ? orderMap.get(t.sellerOrderId) : null;
+    const seller = playerMap.get(t.sellerId);
     const buyer = playerMap.get(t.buyerId);
     const gross = Number(t.unitPrice) * Number(t.quantity);
     const feeBp = order?.feeBasisPoints ?? FEE_BP;
@@ -1139,15 +1493,7 @@ async function tradePublicMany(rows: (typeof schema.marketTrades.$inferSelect)[]
       const gear = order?.gearId ? gearMap.get(order.gearId) : null;
       asset = {
         type: 'gear',
-        gear: gear ? gearPublic(gear) : {
-          id: order?.gearId ?? t.id,
-          name: '已成交装备',
-          rarity: 'common',
-          slot: 'head',
-          quality: 0,
-          upgradeLevel: 0,
-          specialAffixes: [],
-        },
+        gear: marketHistoryGearPublic(gear, t.assetSnapshot, order?.gearId ?? t.id),
       };
     } else if (t.assetType === 'item') {
       const itemId = order?.itemType ?? 'relic';
@@ -1173,6 +1519,11 @@ async function tradePublicMany(rows: (typeof schema.marketTrades.$inferSelect)[]
       sellerProceeds,
       sellerId: t.sellerId,
       buyerId: t.buyerId,
+      isMine: t.buyerId === currentPlayerId || t.sellerId === currentPlayerId,
+      seller: {
+        publicId: seller?.publicId ?? 0,
+        nickname: seller?.nickname ?? '未知玩家',
+      },
       buyer: {
         publicId: buyer?.publicId ?? 0,
         nickname: buyer?.nickname ?? '未知玩家',
@@ -1183,15 +1534,86 @@ async function tradePublicMany(rows: (typeof schema.marketTrades.$inferSelect)[]
   });
 }
 
-function barterPublic(o: typeof schema.barterOffers.$inferSelect) {
-  return {
-    id: o.id,
-    ownerId: o.ownerId,
-    giveFishId: o.giveFishId,
-    wantFishId: o.wantFishId,
-    quantity: o.quantity,
-    status: o.status,
-    createdAt: o.createdAt.toISOString(),
-    expiresAt: o.expiresAt.toISOString(),
+async function barterOrdersPublic(orders: any[]): Promise<any[]> {
+  if (!orders.length) return [];
+  const orderIds = orders.map((o) => o.id);
+  const [items, fishRows, ownerRows] = await Promise.all([
+    db.select().from(schema.barterItems).where(inArray(schema.barterItems.barterOfferId, orderIds)),
+    db.select().from(schema.fish),
+    db.select({ id: schema.players.id, nickname: schema.players.nickname }).from(schema.players)
+      .where(inArray(schema.players.id, orders.map((o) => o.ownerId))),
+  ]);
+  const fishMap = new Map(fishRows.map((f: any) => [f.id, f]));
+  const ownerMap = new Map(ownerRows.map((p: any) => [p.id, p.nickname]));
+  const itemsByOrder = new Map<string, any[]>();
+  for (const item of items) {
+    const list = itemsByOrder.get(item.barterOfferId) ?? [];
+    list.push(item);
+    itemsByOrder.set(item.barterOfferId, list);
+  }
+  const fishPublic = (id: string) => {
+    const f = fishMap.get(id);
+    return f ? { fishId: f.id, name: f.name, rarity: f.rarity, biomeId: f.biomeId, imagePath: f.imagePath } : { fishId: id, name: id, rarity: 'mythic', biomeId: 'b_001', imagePath: '' };
   };
+  return orders.map((o: any) => {
+    const list = itemsByOrder.get(o.id) ?? [];
+    const build = (kind: string) => list.filter((i: any) => i.kind === kind).map((i: any) => ({
+      id: i.id,
+      fish: fishPublic(i.fishId),
+      quantity: i.quantity,
+      initialQuantity: i.quantity,
+      remainingQuantity: i.remainingQuantity,
+    }));
+    return {
+      id: o.id,
+      ownerId: o.ownerId,
+      ownerNickname: ownerMap.get(o.ownerId) ?? '未知钓手',
+      rarity: o.rarity ?? 'mythic',
+      status: o.status,
+      completionReason: o.completionReason ?? null,
+      createdAt: o.createdAt.toISOString(),
+      updatedAt: (o.updatedAt ?? o.createdAt).toISOString(),
+      expiresAt: o.expiresAt.toISOString(),
+      requests: build('request'),
+      offers: build('offer'),
+    };
+  });
+}
+
+async function returnBarterEscrow(tx: any, order: any) {
+  const items = await tx.select().from(schema.barterItems).where(eq(schema.barterItems.barterOfferId, order.id));
+  for (const item of items) {
+    if (item.kind !== 'offer' || item.remainingQuantity <= 0) continue;
+    await tx.insert(schema.playerInventoryFish).values({ playerId: order.ownerId, fishId: item.fishId, quantity: item.remainingQuantity })
+      .onConflictDoUpdate({ target: [schema.playerInventoryFish.playerId, schema.playerInventoryFish.fishId], set: { quantity: sql`${schema.playerInventoryFish.quantity} + ${item.remainingQuantity}` } });
+  }
+}
+
+async function settleExpiredBarterOrders() {
+  const expired = await db.select().from(schema.barterOffers).where(and(
+    eq(schema.barterOffers.status, 'active'),
+    sql`${schema.barterOffers.expiresAt} <= now()`,
+  ));
+  for (const order of expired) {
+    await db.transaction(async (tx) => {
+      await returnBarterEscrow(tx, order);
+      await tx.update(schema.barterOffers).set({ status: 'expired', updatedAt: new Date() })
+        .where(and(eq(schema.barterOffers.id, order.id), eq(schema.barterOffers.status, 'active')));
+    });
+  }
+}
+
+async function incompleteMasteryFishIds(playerId: string): Promise<Set<string>> {
+  const [targets, progressRows] = await Promise.all([
+    db.select().from(schema.masteryTargets),
+    db.select().from(schema.playerMasteryProgress).where(eq(schema.playerMasteryProgress.playerId, playerId)),
+  ]);
+  const progressMap = new Map(progressRows.map((row: any) => [row.targetId, row]));
+  const needed = new Set<string>();
+  for (const target of targets) {
+    const progress = progressMap.get(target.id);
+    if ((progress?.completedLevel ?? 0) >= Number(target.maxLevel ?? 1)) continue;
+    needed.add(target.fishId);
+  }
+  return needed;
 }

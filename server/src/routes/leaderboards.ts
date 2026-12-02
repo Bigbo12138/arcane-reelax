@@ -8,6 +8,7 @@ import { RARITY_ORDER, LEVEL_EXP_FORMULA } from '../constants.js';
 import { loadPlayerContext } from '../services/playerState.js';
 import { SYSTEM_ACCOUNT_EMAIL_DOMAIN } from '../services/officialFishBuyback.js';
 import { chinaDate } from './auth.js';
+import { loadLeaderboardExcluded } from '../services/leaderboardExclusion.js';
 
 const nonSystemPlayerCond = sql`NOT EXISTS (SELECT 1 FROM accounts a WHERE a.id = ${schema.players.accountId} AND a.email LIKE ${'%' + SYSTEM_ACCOUNT_EMAIL_DOMAIN})`;
 
@@ -86,6 +87,9 @@ export async function registerLeaderboardsRoutes(app: FastifyInstance) {
       entries = await computeLeaderboard(category, Math.max(limit * 3, 200));
     }
 
+    const excludedIds = await loadLeaderboardExcluded();
+    if (excludedIds.size > 0) entries = entries.filter((e) => !excludedIds.has(e.playerId));
+
     const [players, avatars, titles, guildMembers, guilds] = await Promise.all([
       db.select().from(schema.players),
       db.select().from(schema.avatars),
@@ -113,7 +117,7 @@ export async function registerLeaderboardsRoutes(app: FastifyInstance) {
         nickname: p.nickname,
         guildTag: guildTagByPlayer.get(pid) ?? null,
         level: p.level,
-        avatar: avatar ? { id: avatar.id, name: avatar.name, imagePath: avatar.imagePath, isActive: true } : { id: 'moonfall-scout', name: '溪谷巡游者', imagePath: '/fish/b_001_common_01.webp', isActive: true },
+        avatar: avatar ? { id: avatar.id, name: avatar.name, imagePath: avatar.imagePath, isActive: true } : { id: p.avatarId || 'moonfall-scout', name: p.avatarId || 'moonfall-scout', imagePath: `/api/avatars/${p.avatarId || 'moonfall-scout'}/image`, isActive: true },
         equippedTitle: title ? {
           id: title.id,
           name: title.name,
@@ -348,30 +352,72 @@ export async function computeLeaderboard(category: string, limit: number): Promi
   throw new AppError('INVALID_CATEGORY', '未知的排行榜分类。', 400);
 }
 
+let rankingsBoardsCache: {
+  builtAt: number;
+  rankedAt: string;
+  weatherCategories: string[];
+  rarityCategories: string[];
+  boards: Map<string, Array<{ playerId: string; value: number }>>;
+} | null = null;
+let rankingsBoardsInflight: Promise<{
+  builtAt: number;
+  rankedAt: string;
+  weatherCategories: string[];
+  rarityCategories: string[];
+  boards: Map<string, Array<{ playerId: string; value: number }>>;
+}> | null = null;
+
+async function getCachedRankingsBoards() {
+  const now = Date.now();
+  if (rankingsBoardsCache && now - rankingsBoardsCache.builtAt < 60_000) {
+    return rankingsBoardsCache;
+  }
+  if (rankingsBoardsInflight) {
+    return rankingsBoardsInflight;
+  }
+  rankingsBoardsInflight = (async () => {
+    const weatherDefs = await db.select().from(schema.weather).orderBy(asc(schema.weather.orderIndex));
+    const weatherCategories = weatherDefs.map((w) => `weather:${w.id}`);
+    const rarityCategories = RARITY_ORDER.map((r) => `rarity:${r}`);
+    const allCategories = [
+      ...PLAYER_STAT_CATEGORIES,
+      ...ATTRIBUTE_CATEGORIES,
+      ...FISHING_STAT_CATEGORIES,
+      ...weatherCategories,
+      ...rarityCategories,
+    ];
+    const boards = new Map<string, Array<{ playerId: string; value: number }>>();
+    await Promise.all(
+      allCategories.map(async (cat) => {
+        const entries = await computeLeaderboard(cat, 1000);
+        boards.set(cat, entries);
+      }),
+    );
+    const built = {
+      builtAt: Date.now(),
+      rankedAt: new Date().toISOString(),
+      weatherCategories,
+      rarityCategories,
+      boards,
+    };
+    rankingsBoardsCache = built;
+    return built;
+  })();
+  try {
+    return await rankingsBoardsInflight;
+  } finally {
+    rankingsBoardsInflight = null;
+  }
+}
+
 export async function computePlayerRankings(playerId: string) {
-  const [player, weatherDefs] = await Promise.all([
+  const [player, cached] = await Promise.all([
     db.select().from(schema.players).where(eq(schema.players.id, playerId)).then((r) => r[0]),
-    db.select().from(schema.weather).orderBy(asc(schema.weather.orderIndex)),
+    getCachedRankingsBoards(),
   ]);
   if (!player) throw new AppError('PLAYER_NOT_FOUND', '玩家不存在。', 404);
 
-  const weatherCategories = weatherDefs.map((w) => `weather:${w.id}`);
-  const rarityCategories = RARITY_ORDER.map((r) => `rarity:${r}`);
-  const allCategories = [
-    ...PLAYER_STAT_CATEGORIES,
-    ...ATTRIBUTE_CATEGORIES,
-    ...FISHING_STAT_CATEGORIES,
-    ...weatherCategories,
-    ...rarityCategories,
-  ];
-
-  const boards = new Map<string, Array<{ playerId: string; value: number }>>();
-  await Promise.all(
-    allCategories.map(async (cat) => {
-      const entries = await computeLeaderboard(cat, 1000);
-      boards.set(cat, entries);
-    }),
-  );
+  const { weatherCategories, rarityCategories, boards } = cached;
 
   const metricFor = (category: string) => {
     const list = boards.get(category) ?? [];
