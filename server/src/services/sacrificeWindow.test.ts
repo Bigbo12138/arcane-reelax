@@ -136,3 +136,31 @@ describe('round 2 window (14:00 + delay)', () => {
     expect(roundWindowExpired(atChinaHour(11), DAY, 1, 1, delay)).toBe(true);
   });
 });
+
+describe('manually opened round (opensAt anchor)', () => {
+  // 后台在 15:00 手动开第一轮（计划窗口 10:00–11:00 早已结束）。
+  // 应以 opensAt 为起点重新计一个窗口（15:00–16:00），否则捐赠会误报「窗口期已结束」。
+  const opensAt = atChinaHour(15);
+
+  it('re-anchors the window to opensAt when opened after the scheduled window', () => {
+    const b = roundWindowBounds(DAY, 1, 1, 0, opensAt);
+    expect(b.startAt.toISOString()).toBe('2026-12-04T07:00:00.000Z'); // 15:00 北京
+    expect(b.endAt.toISOString()).toBe('2026-12-04T08:00:00.000Z'); // 16:00 北京
+  });
+
+  it('accepts donations inside the re-anchored window and rejects after it', () => {
+    expect(roundWindowExpired(atChinaHour(15, 30), DAY, 1, 1, 0, opensAt)).toBe(false);
+    expect(roundWindowExpired(atChinaHour(16), DAY, 1, 1, 0, opensAt)).toBe(true);
+    // 负向对照：不带 opensAt（旧逻辑）会因计划窗口 11:00 结束而误判已结束
+    expect(roundWindowExpired(atChinaHour(15, 30), DAY, 1, 1, 0)).toBe(true);
+  });
+
+  it('auto rounds opened within the scheduled window keep the original window', () => {
+    // 自动轮在 10:05 开启（仍在 10:00–11:00 内），窗口仍按 10:00–11:00，不因 opensAt 顺延
+    const autoOpens = atChinaHour(10, 5);
+    const b = roundWindowBounds(DAY, 1, 1, 0, autoOpens);
+    expect(b.endAt.toISOString()).toBe('2026-12-04T03:00:00.000Z'); // 11:00 北京
+    expect(roundWindowExpired(atChinaHour(10, 30), DAY, 1, 1, 0, autoOpens)).toBe(false);
+    expect(roundWindowExpired(atChinaHour(11), DAY, 1, 1, 0, autoOpens)).toBe(true);
+  });
+});

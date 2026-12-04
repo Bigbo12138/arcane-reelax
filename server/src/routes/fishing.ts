@@ -7,7 +7,8 @@ import { AppError } from '../util/errors.js';
 import { loadPlayerContext, levelMultiplier, FullPlayerContext } from '../services/playerState.js';
 import { ensureQuestsTx, activePeriodKeys } from '../services/quests.js';
 import { getWeatherForBiome } from '../services/weather.js';
-import { RARITY_ORDER, LEVEL_EXP_FORMULA, statPointsPerLevel } from '../constants.js';
+import { RARITY_ORDER, LEVEL_EXP_FORMULA, statPointsPerLevel, guildNumericId } from '../constants.js';
+import { serverNow, getTestClockOffsetMs } from '../services/testClock.js';
 import { chinaDate } from './auth.js';
 import { randomUUID } from 'node:crypto';
 import { syncAchievementProgress } from '../services/achievements.js';
@@ -366,6 +367,7 @@ function buildSnapshot(
       gildedGoldMaxBonus: bonus.gildedGoldMaxBonus,
       guild: ctx.guild ? normalizeGuildEffect({
         id: ctx.guild.id, name: ctx.guild.name, tag: ctx.guild.tag, taxRatePercent: ctx.guild.taxRatePercent,
+        nameStyle: { mode: ctx.guild.nameStyleMode, colors: ctx.guild.nameStyleColors ?? [], angle: ctx.guild.nameStyleAngle },
         experienceBonusBasisPoints: expTotemLevel * 100,
         biomeBoostExperienceBasisPoints: activeBiomeBoost ? 5000 : 0,
         biomeBoostEndsAt: activeBiomeBoost?.endsAt ? new Date(activeBiomeBoost.endsAt).toISOString() : null,
@@ -1389,7 +1391,7 @@ function rollCastInMemory(
     biomeName: b.name,
     mode,
     weatherId,
-    caughtAt: castTime.toISOString(),
+    caughtAt: new Date(castTime.getTime() + getTestClockOffsetMs()).toISOString(),
   };
 }
 
@@ -1831,7 +1833,7 @@ async function scoreTournamentCatchesTx(tx: any, playerId: string, results: any[
   if (!fishResults.length) return;
   if (await isLeaderboardExcluded(playerId)) return;
 
-  const now = new Date();
+  const now = serverNow();
   const [activeTournaments, guildMember, compArtifacts, compBuffs] = await Promise.all([
     tx.select().from(schema.tournaments).where(and(
       eq(schema.tournaments.status, 'active'),
@@ -2644,6 +2646,7 @@ export async function buildFishingState(playerId: string, run: any, settlementOv
           name: g.name,
           tag: g.tag,
           taxRatePercent: g.taxRatePercent,
+          nameStyle: { mode: g.nameStyleMode, colors: g.nameStyleColors ?? [], angle: g.nameStyleAngle },
           experienceBonusBasisPoints: expTotemBp,
           biomeBoostExperienceBasisPoints: activeBoostForRun ? Number(activeBoostForRun.experienceBonusBasisPoints ?? 5000) : 0,
           biomeBoostEndsAt: activeBoostForRun?.endsAt ?? null,
@@ -2667,14 +2670,14 @@ export async function buildFishingState(playerId: string, run: any, settlementOv
             };
         liveEffects = {
           ...liveEffects,
-          guild: {
+          guild: normalizeGuildEffect({
             ...baseGuild,
             experienceBonusBasisPoints: expTotemBp,
             biomeBoostExperienceBasisPoints: activeBoostForRun ? Number(activeBoostForRun.experienceBonusBasisPoints ?? 5000) : 0,
             biomeBoostEndsAt: activeBoostForRun?.endsAt ?? null,
             trophyStatBonus: liveTrophyBonus,
             statBonus: liveGuildStatBonus,
-          },
+          }),
         };
       }
     } else if (liveEffects?.guild) {
@@ -2769,8 +2772,16 @@ function normalizeGuildEffect(g: any) {
   if (!g || typeof g !== 'object') return null;
   const trophy = num(g.trophyStatBonus);
   const sb = g.statBonus && typeof g.statBonus === 'object' ? g.statBonus : {};
+  const nameStyle = g.nameStyle && typeof g.nameStyle === 'object' ? g.nameStyle : { mode: 'default', colors: [] };
   return {
     ...g,
+    // 前端钓鱼页「公会加成」条读取这些字段：公会链接 /guilds/:publicId、名称、简称、税率、名称样式。
+    // 缺失 guildPublicId 会导致点击跳转 /guilds/undefined。
+    guildPublicId: g.id ? guildNumericId(String(g.id)) : g.guildPublicId,
+    guildName: g.name ?? g.guildName,
+    guildTag: g.tag ?? g.guildTag,
+    guildNameStyle: nameStyle,
+    taxRate: num(g.taxRatePercent ?? g.taxRate),
     experienceBonusBasisPoints: num(g.experienceBonusBasisPoints),
     biomeBoostExperienceBasisPoints: num(g.biomeBoostExperienceBasisPoints),
     biomeBoostEndsAt: g.biomeBoostEndsAt ?? null,

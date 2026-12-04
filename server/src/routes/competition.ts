@@ -10,6 +10,7 @@ import { requireAuth } from '../services/auth.js';
 import { AppError } from '../util/errors.js';
 import { parseOffsetCursor, paginateSlice, finalizePage } from '../util/pagination.js';
 import { chinaDate } from './auth.js';
+import { serverNow } from '../services/testClock.js';
 import { withPlayerLock } from '../services/playerLock.js';
 import { ensureNextMasteryTarget, recomputePlayerBiomeMastery } from '../services/mastery.js';
 import { invalidateArcaneSurgeWeatherCache } from '../services/weather.js';
@@ -167,10 +168,10 @@ const weeklyOverviewAggCache = new Map<string, { expiresAt: number; rows: Weekly
 export async function registerCompetitionRoutes(app: FastifyInstance) {
   app.get('/api/tournaments/overview', async (req, reply) => {
     const player = await requireAuth(req, reply);
-    const now = new Date();
+    const now = serverNow();
     const [current, upcoming, registrations, biomes, fish, playerBiomes, reincRows] = await Promise.all([
       db.select().from(schema.tournaments).where(sql`${schema.tournaments.type} = 'personal' AND ${schema.tournaments.status} = 'active'`).orderBy(desc(schema.tournaments.startAt)).limit(1),
-      db.select().from(schema.tournaments).where(sql`${schema.tournaments.type} = 'personal' AND ${schema.tournaments.status} = 'scheduled' AND ${schema.tournaments.startAt} > now()`).orderBy(asc(schema.tournaments.startAt)).limit(8),
+      db.select().from(schema.tournaments).where(sql`${schema.tournaments.type} = 'personal' AND ${schema.tournaments.status} = 'scheduled' AND ${schema.tournaments.startAt} > ${now}`).orderBy(asc(schema.tournaments.startAt)).limit(8),
       db.select().from(schema.tournamentRegistrations).where(eq(schema.tournamentRegistrations.playerId, player.id)),
       db.select().from(schema.biomes),
       db.select().from(schema.fish),
@@ -202,7 +203,7 @@ export async function registerCompetitionRoutes(app: FastifyInstance) {
     const player = await requireAuth(req, reply);
     if (await isLeaderboardExcluded(player.id)) throw new AppError('COMPETITION_EXCLUDED', '你已被取消比赛资格。');
     const [candidates, biomes, allBiomes, allFish, reincRows] = await Promise.all([
-      db.select().from(schema.tournaments).where(sql`${schema.tournaments.type} = 'personal' AND (${schema.tournaments.status} = 'active' OR (${schema.tournaments.status} = 'scheduled' AND ${schema.tournaments.startAt} > now()))`).orderBy(asc(schema.tournaments.startAt)).limit(10),
+      db.select().from(schema.tournaments).where(sql`${schema.tournaments.type} = 'personal' AND (${schema.tournaments.status} = 'active' OR (${schema.tournaments.status} = 'scheduled' AND ${schema.tournaments.startAt} > ${serverNow()}))`).orderBy(asc(schema.tournaments.startAt)).limit(10),
       db.select().from(schema.playerBiomes).where(eq(schema.playerBiomes.playerId, player.id)),
       db.select().from(schema.biomes),
       db.select().from(schema.fish),
@@ -236,7 +237,7 @@ export async function registerCompetitionRoutes(app: FastifyInstance) {
     const player = await requireAuth(req, reply);
     const [current, upcoming, guilds, allBiomes, allFish] = await Promise.all([
       db.select().from(schema.tournaments).where(sql`${schema.tournaments.type} = 'guild' AND ${schema.tournaments.status} = 'active'`).orderBy(desc(schema.tournaments.startAt)).limit(1),
-      db.select().from(schema.tournaments).where(sql`${schema.tournaments.type} = 'guild' AND ${schema.tournaments.status} = 'scheduled' AND ${schema.tournaments.startAt} > now()`).orderBy(asc(schema.tournaments.startAt)).limit(8),
+      db.select().from(schema.tournaments).where(sql`${schema.tournaments.type} = 'guild' AND ${schema.tournaments.status} = 'scheduled' AND ${schema.tournaments.startAt} > ${serverNow()}`).orderBy(asc(schema.tournaments.startAt)).limit(8),
       db.select().from(schema.guildMembers).where(eq(schema.guildMembers.playerId, player.id)),
       db.select().from(schema.biomes),
       db.select().from(schema.fish),
@@ -529,7 +530,7 @@ export async function registerCompetitionRoutes(app: FastifyInstance) {
 
   app.get('/api/weekly-tournaments/overview', async (req, reply) => {
     const player = await requireAuth(req, reply);
-    const now = new Date();
+    const now = serverNow();
     const cycleSequence = currentWeeklyCycleSequence(now);
     const { startAt: weekStart, endAt: weekEnd } = weeklyCycleWindow(cycleSequence);
     const group = await assignWeeklyTournamentGroupTx(db, cycleSequence, player.id);
@@ -1243,7 +1244,7 @@ export async function registerCompetitionRoutes(app: FastifyInstance) {
       }
 
       const lockedRoundRes = await tx.execute(sql`
-        SELECT id, day_date, round_number, cycle_ordinal, resource_type, target, progress, status, completed_at
+        SELECT id, day_date, round_number, cycle_ordinal, resource_type, target, progress, status, completed_at, opens_at
         FROM "arcane_sacrifice_rounds"
         WHERE day_date = ${today} AND status = 'open'
         ORDER BY round_number ASC
@@ -1264,7 +1265,7 @@ export async function registerCompetitionRoutes(app: FastifyInstance) {
         .where(eq(schema.arcaneSacrificeRounds.dayDate, today))
         .orderBy(asc(schema.arcaneSacrificeRounds.roundNumber));
       const extensionMs = extensionFromRounds(todayRoundRows);
-      if (roundWindowExpired(new Date(), today, Number(roundRow.round_number), sacrificeWindowHours, extensionMs)) {
+      if (roundWindowExpired(serverNow(), today, Number(roundRow.round_number), sacrificeWindowHours, extensionMs, roundRow.opens_at ? new Date(roundRow.opens_at) : null)) {
         throw new AppError('ROUND_CLOSED', '奥术献祭窗口期已结束。');
       }
 
@@ -1359,7 +1360,7 @@ export async function registerCompetitionRoutes(app: FastifyInstance) {
         roundCompleted = true;
         // 达标立即触发奥秘涌流（4h）；轮次保持 open，窗口期内可继续溢出捐赠，
         // 溢出按「溢出/目标」百分比等比延长涌流。奖励在窗口结束时统一结算。
-        const completedAt = updatedRound.completedAt ?? new Date();
+        const completedAt = updatedRound.completedAt ?? serverNow();
         await tx.update(schema.arcaneSacrificeRounds).set({
           completedAt,
           effectEndsAt: surgeEndsAtForProgress(completedAt, Number(updatedRound.target), Number(updatedRound.progress)),
@@ -1645,7 +1646,8 @@ export async function registerCompetitionRoutes(app: FastifyInstance) {
       const now = new Date();
 
       for (const rawCode of parsed.codes) {
-        const code = rawCode.trim();
+        // 兑换码统一大写存储，输入小写自动转换（如 moyu666 → MOYU666）
+        const code = rawCode.trim().toUpperCase();
         if (seenInBatch.has(code)) {
           invalidCount += 1;
           redemptions.push({
@@ -2169,7 +2171,7 @@ async function buildSacrificeOverview(playerId: string) {
   const current = rounds.find((r) => r.status === 'open') ?? null;
   const nextTypes = ['fish', 'gold', 'relic'];
   // 涌流展示与 weather.ts 一致：取 effectEndsAt 最晚且仍在生效的轮次（达标后立即生效，溢出会延长）
-  const nowDate = new Date();
+  const nowDate = serverNow();
   const surge = rounds
     .filter((r) => r.effectEndsAt && r.effectEndsAt > nowDate)
     .sort((a, b) => b.effectEndsAt!.getTime() - a.effectEndsAt!.getTime())[0];
@@ -2282,7 +2284,7 @@ async function buildSacrificeOverview(playerId: string) {
       effectEndsAt: current.effectEndsAt?.toISOString() ?? null,
     } : null,
     nextResourceType,
-    surge: surge && surge.effectEndsAt && surge.effectEndsAt > new Date()
+    surge: surge && surge.effectEndsAt && surge.effectEndsAt > serverNow()
       ? { isActive: true, startedAt: surge.completedAt?.toISOString(), endsAt: surge.effectEndsAt.toISOString(), nextBoundaryAt: surge.effectEndsAt.toISOString() }
       : { isActive: false, startedAt: null, endsAt: null, nextBoundaryAt: null },
     todayContributions: todayContrib,
@@ -2339,13 +2341,13 @@ async function sacrificeLeaderboard(today: string, currentPlayerId: string) {
 }
 
 function dayStart(): Date {
-  const now = new Date();
+  const now = serverNow();
   const china = new Date(now.getTime() + 8 * 3600 * 1000);
   return new Date(Date.UTC(china.getUTCFullYear(), china.getUTCMonth(), china.getUTCDate(), 0, 0, 0) - 8 * 3600 * 1000);
 }
 
 function nextChinaMidnight(): Date {
-  const now = new Date();
+  const now = serverNow();
   const china = new Date(now.getTime() + 8 * 3600 * 1000);
   return new Date(Date.UTC(china.getUTCFullYear(), china.getUTCMonth(), china.getUTCDate() + 1, 0, 0, 0) - 8 * 3600 * 1000);
 }
@@ -2377,7 +2379,7 @@ const WEEKLY_MASTERY_PRODUCTS = [
 const RARITY_NAMES: Record<string, string> = { common: '普通', uncommon: '罕见', fine: '精良', rare: '稀有', epic: '史诗', legendary: '传说', mythic: '神话', exotic: '奇异', arcane: '奥秘' };
 
 function weeklyShopWindow() {
-  const now = new Date();
+  const now = serverNow();
   const china = new Date(now.getTime() + 8 * 3600_000);
   const day = (china.getUTCDay() + 6) % 7;
   const mondayUtc = Date.UTC(china.getUTCFullYear(), china.getUTCMonth(), china.getUTCDate() - day) - 8 * 3600_000;

@@ -3,12 +3,13 @@ import { db } from '../db/client.js';
 import * as schema from '../db/schema.js';
 import { lockPlayersTx } from './playerLock.js';
 import { currentWeeklyCycleSequence } from './tournamentScoring.js';
+import { serverNow } from './testClock.js';
 import {
   buildWeeklyRewardPlan, WEEKLY_MEDAL_DEFINITIONS, weeklyRewardTotals,
   type WeeklyRewardGrant,
 } from './weeklyTournamentRewards.js';
 
-export async function loadEndedWeeklyRewardPlan(now = new Date()): Promise<WeeklyRewardGrant[]> {
+export async function loadEndedWeeklyRewardPlan(now = serverNow()): Promise<WeeklyRewardGrant[]> {
   const currentCycle = currentWeeklyCycleSequence(now);
   // Group assignments are small; settled weeks never rescan millions of catch events.
   const pending = await db.execute(sql`
@@ -40,7 +41,7 @@ export async function loadEndedWeeklyRewardPlan(now = new Date()): Promise<Weekl
   })));
 }
 
-export async function finalizeEndedWeeklyTournaments(now = new Date()) {
+export async function finalizeEndedWeeklyTournaments(now = serverNow()) {
   const grants = await loadEndedWeeklyRewardPlan(now);
   const cycles = [...new Set(grants.map((grant) => grant.cycleSequence))];
   const completed = [];

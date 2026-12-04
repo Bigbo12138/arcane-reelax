@@ -2,6 +2,7 @@ import { isLeaderboardExcluded } from './leaderboardExclusion.js';
 import { and, asc, eq, sql } from 'drizzle-orm';
 import * as schema from '../db/schema.js';
 import { RARITY_ORDER } from '../constants.js';
+import { serverNow } from './testClock.js';
 
 export const TOURNAMENT_RARITY_POINTS: Record<string, number> = {
   common: 1,
@@ -295,19 +296,21 @@ export interface WeeklyGroupCount {
  * 周赛分组选择（只影响新加入的玩家，不改动已有分组）：
  * - 真人：优先进入「已有真人且未满」的组（真人越多越优先），让真人极易同组；
  *   没有这样的组时新开一组（哪怕存在未满的纯人机组）。
- * - 人机：只进入「无真人且未满」的组，避免稀释真人组；没有时新开一组。
+ * - 人机：真人不足时补位——优先填满「有真人且未满」的组（真人越多越优先）；
+ *   其次进入未满的纯人机组；都没有时新开一组。
  */
 export function pickWeeklyGroupForPlayer(isBot: boolean, groupCounts: WeeklyGroupCount[]): number {
   const sorted = [...groupCounts].sort((a, b) => a.groupPublicId - b.groupPublicId);
   const open = sorted.filter((g) => g.cnt < WEEKLY_GROUP_MAX_SIZE);
   const nextGroupId = sorted.length > 0 ? sorted[sorted.length - 1]!.groupPublicId + 1 : 1;
-  if (isBot) {
-    const pureBotGroup = open.find((g) => g.realCnt === 0);
-    return pureBotGroup ? pureBotGroup.groupPublicId : nextGroupId;
-  }
   const realGroups = open
     .filter((g) => g.realCnt > 0)
     .sort((a, b) => b.realCnt - a.realCnt || a.groupPublicId - b.groupPublicId);
+  if (isBot) {
+    if (realGroups.length > 0) return realGroups[0]!.groupPublicId;
+    const pureBotGroup = open.find((g) => g.realCnt === 0);
+    return pureBotGroup ? pureBotGroup.groupPublicId : nextGroupId;
+  }
   return realGroups.length > 0 ? realGroups[0]!.groupPublicId : nextGroupId;
 }
 
@@ -361,7 +364,7 @@ const WEEK_MS = 7 * 86400_000;
 // 1970-01-05 00:00:00 UTC+8 was a Monday
 const MONDAY_EPOCH_OFFSET_MS = 4 * 86400_000;
 
-export function currentWeeklyCycleSequence(now = new Date()): number {
+export function currentWeeklyCycleSequence(now = serverNow()): number {
   return Math.floor((now.getTime() + CHINA_OFFSET_MS - MONDAY_EPOCH_OFFSET_MS) / WEEK_MS);
 }
 
@@ -387,7 +390,7 @@ export async function recordWeeklyTournamentScoresTx(tx: any, playerId: string, 
   if (!fishCatches.length) return;
   if (await isLeaderboardExcluded(playerId)) return;
 
-  const now = new Date();
+  const now = serverNow();
   const cycleSequence = currentWeeklyCycleSequence(now);
   const groupRow = await assignWeeklyTournamentGroupTx(tx, cycleSequence, playerId);
 

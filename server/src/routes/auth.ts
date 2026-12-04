@@ -7,6 +7,7 @@ import { eq, sql } from 'drizzle-orm';
 import { AppError } from '../util/errors.js';
 import { SESSION_COOKIE, requireAuth, requireAuthOrNull } from '../services/auth.js';
 import { USER_AGREEMENT_VERSION } from '../constants.js';
+import { serverNow } from '../services/testClock.js';
 import { loadPlayerContext } from '../services/playerState.js';
 import { normalizeReincarnationRound } from '../services/reincarnationDisplay.js';
 import { sendVerificationCode } from '../services/mail.js';
@@ -325,7 +326,7 @@ export async function registerAuthRoutes(app: FastifyInstance) {
   });
 }
 
-export function chinaDate(d = new Date()): string {
+export function chinaDate(d = serverNow()): string {
   const p = (n: number) => String(n).padStart(2, '0');
   const china = new Date(d.getTime() + 8 * 60 * 60 * 1000);
   return `${china.getUTCFullYear()}-${p(china.getUTCMonth() + 1)}-${p(china.getUTCDate())}`;

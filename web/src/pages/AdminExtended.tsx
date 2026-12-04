@@ -398,7 +398,8 @@ export function AdminBotsTab({ toast }: { toast: Toast }) {
   const [page, setPage] = useState(1);
   const [busy, setBusy] = useState(false);
   const [cfgDifficulty, setCfgDifficulty] = useState('1');
-  const [cfgMarket, setCfgMarket] = useState('1');
+  const [cfgMarketMin, setCfgMarketMin] = useState('1');
+  const [cfgMarketMax, setCfgMarketMax] = useState('1');
   const [cfgDonation, setCfgDonation] = useState('1');
   const [cfgLoaded, setCfgLoaded] = useState(false);
 
@@ -411,7 +412,8 @@ export function AdminBotsTab({ toast }: { toast: Toast }) {
     const cfg = overview?.status?.config;
     if (cfg && !cfgLoaded) {
       setCfgDifficulty(String(cfg.difficulty ?? 1));
-      setCfgMarket(String(cfg.marketSellMultiplier ?? 1));
+      setCfgMarketMin(String(cfg.marketSellMultiplierMin ?? cfg.marketSellMultiplier ?? 1));
+      setCfgMarketMax(String(cfg.marketSellMultiplierMax ?? cfg.marketSellMultiplier ?? 1));
       setCfgDonation(String(cfg.donationRatePercent ?? 1));
       setCfgLoaded(true);
     }
@@ -419,14 +421,17 @@ export function AdminBotsTab({ toast }: { toast: Toast }) {
 
   const saveBotConfig = async () => {
     const difficulty = Number(cfgDifficulty);
-    const marketSellMultiplier = Number(cfgMarket);
+    const marketSellMultiplierMin = Number(cfgMarketMin);
+    const marketSellMultiplierMax = Number(cfgMarketMax);
     const donationRatePercent = Number(cfgDonation);
     if (!Number.isFinite(difficulty) || difficulty < 0.1 || difficulty > 5) { toast('难度倍率需在 0.1–5 之间'); return; }
-    if (!Number.isFinite(marketSellMultiplier) || marketSellMultiplier < 0.1 || marketSellMultiplier > 10) { toast('市场售卖倍率需在 0.1–10 之间'); return; }
+    if (!Number.isFinite(marketSellMultiplierMin) || marketSellMultiplierMin < 0.1 || marketSellMultiplierMin > 10) { toast('市场售卖倍率下限需在 0.1–10 之间'); return; }
+    if (!Number.isFinite(marketSellMultiplierMax) || marketSellMultiplierMax < 0.1 || marketSellMultiplierMax > 10) { toast('市场售卖倍率上限需在 0.1–10 之间'); return; }
+    if (marketSellMultiplierMin > marketSellMultiplierMax) { toast('市场售卖倍率下限不能大于上限'); return; }
     if (!Number.isFinite(donationRatePercent) || donationRatePercent < 0 || donationRatePercent > 100) { toast('捐赠倍率需在 0–100 之间'); return; }
     setBusy(true);
     try {
-      await apiPost('/api/admin/bots/config', { difficulty, marketSellMultiplier, donationRatePercent });
+      await apiPost('/api/admin/bots/config', { difficulty, marketSellMultiplierMin, marketSellMultiplierMax, donationRatePercent });
       toast('人机参数已保存');
       await loadOverview();
     } catch (e: any) { toast(`保存失败：${e.message}`); }
@@ -538,13 +543,14 @@ export function AdminBotsTab({ toast }: { toast: Toast }) {
             <h3>人机参数</h3>
             <div className="admin-toolbar">
               <label>难度倍率（0.1–5）<input style={{ width: 90 }} value={cfgDifficulty} onChange={(e) => setCfgDifficulty(e.target.value)} /></label>
-              <label>市场售卖倍率（0.1–10）<input style={{ width: 90 }} value={cfgMarket} onChange={(e) => setCfgMarket(e.target.value)} /></label>
+              <label>市场售卖倍率下限（0.1–10）<input style={{ width: 90 }} value={cfgMarketMin} onChange={(e) => setCfgMarketMin(e.target.value)} /></label>
+              <label>市场售卖倍率上限（0.1–10）<input style={{ width: 90 }} value={cfgMarketMax} onChange={(e) => setCfgMarketMax(e.target.value)} /></label>
               <label>捐赠倍率（%，0–100）<input style={{ width: 90 }} value={cfgDonation} onChange={(e) => setCfgDonation(e.target.value)} /></label>
               <button className="primary-button" type="button" disabled={busy} onClick={saveBotConfig}>保存参数</button>
             </div>
             <p className="muted" style={{ fontSize: 12, marginTop: 8 }}>
               难度倍率：缩放人机目标等级与成长上限（1 = 跟随真人主流水平，越大人机越强，下次成长同步生效）。
-              市场售卖倍率：人机挂单价 = 鱼基础售价 × 稀有度倍率 × 该值。
+              市场售卖倍率：人机每次挂单在「下限–上限」范围内随机取倍率，挂单价 = 鱼基础售价 × 稀有度倍率 × 该值（上下限相同即固定倍率）。
               捐赠倍率：奥术献祭窗口期内，人机尽可能捐满本轮目标，至少捐出资产的该百分比（默认 1%）；资产不足则不捐。鱼获轮消耗人机在市场挂单的鱼。
             </p>
           </section>

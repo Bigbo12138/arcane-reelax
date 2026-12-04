@@ -60,17 +60,25 @@ export function extensionFromRounds(rounds: Array<{ completedAt: Date | null; ef
   return first ? surgeExtensionMs(first.completedAt, first.effectEndsAt) : 0;
 }
 
-/** 按轮次取窗口边界：第一轮 10:00 起；第二轮 14:00 + 第一轮涌流顺延期 起；时长相同 */
-export function roundWindowBounds(dayDate: string, roundNumber: number, windowHours: number, extensionMs = 0): { startAt: Date; endAt: Date } {
+/** 按轮次取窗口边界：第一轮 10:00 起；第二轮 14:00 + 第一轮涌流顺延期 起；时长相同。
+ *  若轮次实际开启时间（opensAt）晚于计划窗口结束（后台手动开轮），则以 opensAt 为起点重新计一个窗口。 */
+export function roundWindowBounds(dayDate: string, roundNumber: number, windowHours: number, extensionMs = 0, opensAt?: Date | null): { startAt: Date; endAt: Date } {
   const hours = sanitizeSacrificeWindowHours(windowHours);
-  if (roundNumber <= 1) return sacrificeWindowBounds(dayDate, hours);
-  const [y, m, d] = dayDate.split('-').map(Number);
-  const startMs = Date.UTC(y!, (m ?? 1) - 1, d ?? 1, SACRIFICE_ROUND2_START_HOUR_CHINA - 8, 0, 0) + Math.max(0, extensionMs);
-  return { startAt: new Date(startMs), endAt: new Date(startMs + hours * 3600_000) };
+  const scheduled = roundNumber <= 1
+    ? sacrificeWindowBounds(dayDate, hours)
+    : (() => {
+      const [y, m, d] = dayDate.split('-').map(Number);
+      const startMs = Date.UTC(y!, (m ?? 1) - 1, d ?? 1, SACRIFICE_ROUND2_START_HOUR_CHINA - 8, 0, 0) + Math.max(0, extensionMs);
+      return { startAt: new Date(startMs), endAt: new Date(startMs + hours * 3600_000) };
+    })();
+  if (opensAt && opensAt.getTime() > scheduled.endAt.getTime()) {
+    return { startAt: opensAt, endAt: new Date(opensAt.getTime() + hours * 3600_000) };
+  }
+  return scheduled;
 }
 
-export function roundWindowExpired(now: Date, dayDate: string, roundNumber: number, windowHours: number, extensionMs = 0): boolean {
-  return now >= roundWindowBounds(dayDate, roundNumber, windowHours, extensionMs).endAt;
+export function roundWindowExpired(now: Date, dayDate: string, roundNumber: number, windowHours: number, extensionMs = 0, opensAt?: Date | null): boolean {
+  return now >= roundWindowBounds(dayDate, roundNumber, windowHours, extensionMs, opensAt).endAt;
 }
 
 export function canOpenRound(now: Date, dayDate: string, roundNumber: number, windowHours: number, extensionMs = 0): boolean {

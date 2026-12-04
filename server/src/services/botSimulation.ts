@@ -6,6 +6,7 @@ import { rollFishingCategory, rollFishingRarity, rollFishQuantity, ensurePlayerP
 import { ONLINE_GEAR_TEMPLATES, qualityStarsFor, rollGearStats } from './gearGeneration.js';
 import { levelMultiplier } from './playerState.js';
 import { GUILD_TOP_MEMBERS_CAP, PERSONAL_UPPER_GROUP_IDS, personalGroupForPlayer, recordWeeklyTournamentScoresTx, resolveGroupConfigs } from './tournamentScoring.js';
+import { serverNow } from './testClock.js';
 import { getWeatherForBiome } from './weather.js';
 import { listBotCaughtFishOnMarket } from './botFishMarket.js';
 import { loadBotConfig, updateBotConfig } from './botConfig.js';
@@ -192,7 +193,7 @@ const BUILD_RATIOS: Record<BuildProfile, { strength: number; intelligence: numbe
   endurance: { strength: 0.18, intelligence: 0.30, luck: 0.22, endurance: 0.30 },
 };
 
-function chinaDate(d = new Date()): string {
+function chinaDate(d = serverNow()): string {
   const p = (n: number) => String(n).padStart(2, '0');
   const china = new Date(d.getTime() + 8 * 3600 * 1000);
   return `${china.getUTCFullYear()}-${p(china.getUTCMonth() + 1)}-${p(china.getUTCDate())}`;
@@ -715,12 +716,12 @@ async function syncBotPopulation(initialBootstrap = false, difficulty = 1): Prom
 }
 
 async function registerBotsForCompetitions(botMap: Map<string, BotRuntimeEntry>) {
-  const now = new Date();
+  const now = serverNow();
   const botPlayerIds = [...botMap.values()].map((b) => b.playerId);
   if (!botPlayerIds.length) return;
 
   const [tournaments, botPlayers, botBiomes, botReincs] = await Promise.all([
-    db.select().from(schema.tournaments).where(sql`${schema.tournaments.status} IN ('active', 'scheduled') AND ${schema.tournaments.endAt} > now()`),
+    db.select().from(schema.tournaments).where(sql`${schema.tournaments.status} IN ('active', 'scheduled') AND ${schema.tournaments.endAt} > ${now}`),
     db.select({ id: schema.players.id, level: schema.players.level }).from(schema.players).where(inArray(schema.players.id, botPlayerIds)),
     db.select({ playerId: schema.playerBiomes.playerId, biomeId: schema.playerBiomes.biomeId, isUnlocked: schema.playerBiomes.isUnlocked })
       .from(schema.playerBiomes)
@@ -811,13 +812,13 @@ async function registerBotsForCompetitions(botMap: Map<string, BotRuntimeEntry>)
 let rollingCursor = 0;
 
 async function simulateBotFishingTick(botMap: Map<string, BotRuntimeEntry>) {
-  const now = new Date();
+  const now = serverNow();
   const today = chinaDate(now);
   const allBots = [...botMap.values()];
   if (!allBots.length) return;
 
   const [activeTournaments, allBiomes, allFish, allBaits] = await Promise.all([
-    db.select().from(schema.tournaments).where(and(eq(schema.tournaments.status, 'active'), sql`${schema.tournaments.endAt} > now()`)),
+    db.select().from(schema.tournaments).where(and(eq(schema.tournaments.status, 'active'), sql`${schema.tournaments.endAt} > ${now}`)),
     db.select().from(schema.biomes).orderBy(asc(schema.biomes.orderIndex)),
     db.select().from(schema.fish),
     db.select().from(schema.baits),

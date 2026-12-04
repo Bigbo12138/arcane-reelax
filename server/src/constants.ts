@@ -82,6 +82,11 @@ export const GUILD_CONFIG = {
 
 export const GUILD_TOTEM_TYPES = ['strength', 'luck', 'experience', 'members', 'treasure'];
 
+/** 由公会 UUID 派生的稳定数字公开 ID（公会主页路由 /guilds/:publicId 使用） */
+export function guildNumericId(id: string): number {
+  return 10000 + (parseInt(id.replace(/-/g, '').slice(0, 8), 16) % 80000);
+}
+
 export const EXCHANGE_LIMITS = {
   goldToRelicDailyMax: 10000,
   goldToRelicInitialPrice: 7467,

@@ -5,11 +5,12 @@ import { loadBotConfig } from './botConfig.js';
 import { loadSacrificeWindowHours, extensionFromRounds, roundWindowExpired, surgeEndsAtForProgress } from './sacrificeWindow.js';
 import { ARCANE_SACRIFICE_FISH_POINTS, planFishContribution } from './routeAssistantSacrifice.js';
 import { invalidateArcaneSurgeWeatherCache } from './weather.js';
+import { serverNow } from './testClock.js';
 
 const ALLOWED_FISH_RARITIES = Object.keys(ARCANE_SACRIFICE_FISH_POINTS);
 const ASSET_CHANGED_SENTINEL = 'BOT_SACRIFICE_ASSET_CHANGED';
 
-function chinaDate(d = new Date()): string {
+function chinaDate(d = serverNow()): string {
   const p = (n: number) => String(n).padStart(2, '0');
   const china = new Date(d.getTime() + 8 * 3600 * 1000);
   return `${china.getUTCFullYear()}-${p(china.getUTCMonth() + 1)}-${p(china.getUTCDate())}`;
@@ -52,7 +53,7 @@ export async function runBotSacrificeDonations(botPlayerIds: string[]): Promise<
   const cfg = await loadBotConfig();
   if (!cfg.enabled || cfg.donationRatePercent <= 0 || botPlayerIds.length === 0) return empty;
 
-  const now = new Date();
+  const now = serverNow();
   const today = chinaDate(now);
   const windowHours = await loadSacrificeWindowHours();
 
@@ -64,7 +65,7 @@ export async function runBotSacrificeDonations(botPlayerIds: string[]): Promise<
     try {
       const outcome = await db.transaction<DonationOutcome>(async (tx) => {
         const lockedRoundRes = await tx.execute(sql`
-          SELECT id, resource_type, target, progress, round_number, completed_at
+          SELECT id, resource_type, target, progress, round_number, completed_at, opens_at
           FROM "arcane_sacrifice_rounds"
           WHERE day_date = ${today} AND status = 'open'
           ORDER BY round_number ASC
@@ -81,7 +82,7 @@ export async function runBotSacrificeDonations(botPlayerIds: string[]): Promise<
         }).from(schema.arcaneSacrificeRounds)
           .where(eq(schema.arcaneSacrificeRounds.dayDate, today))
           .orderBy(schema.arcaneSacrificeRounds.roundNumber);
-        if (roundWindowExpired(now, today, Number(round.round_number), windowHours, extensionFromRounds(todayRounds))) {
+        if (roundWindowExpired(now, today, Number(round.round_number), windowHours, extensionFromRounds(todayRounds), round.opens_at ? new Date(round.opens_at) : null)) {
           return { stop: true as const };
         }
         const remaining = Number(round.target) - Number(round.progress);
@@ -201,7 +202,7 @@ export async function runBotSacrificeDonations(botPlayerIds: string[]): Promise<
         if (updatedRound && Number(updatedRound.progress) >= Number(updatedRound.target)) {
           completed = true;
           // 达标立即触发涌流；保持 open 供窗口期内溢出捐赠，溢出按百分比延长涌流
-          const completedAt = updatedRound.completedAt ?? new Date();
+          const completedAt = updatedRound.completedAt ?? serverNow();
           await tx.update(schema.arcaneSacrificeRounds).set({
             completedAt,
             effectEndsAt: surgeEndsAtForProgress(completedAt, Number(updatedRound.target), Number(updatedRound.progress)),

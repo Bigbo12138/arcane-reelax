@@ -16,10 +16,11 @@ import { startBotSimulation } from './botSimulation.js';
 import { canOpenRound, extensionFromRounds, loadSacrificeWindowHours, roundWindowBounds } from './sacrificeWindow.js';
 import { settleArcaneRound } from '../routes/competition.js';
 import { invalidateArcaneSurgeWeatherCache } from './weather.js';
+import { serverNow } from './testClock.js';
 
 // Scheduled jobs: leaderboard snapshots, tournament finalization, event rotation.
 
-function chinaDate(d = new Date()): string {
+function chinaDate(d = serverNow()): string {
   const p = (n: number) => String(n).padStart(2, '0');
   const china = new Date(d.getTime() + 8 * 3600 * 1000);
   return `${china.getUTCFullYear()}-${p(china.getUTCMonth() + 1)}-${p(china.getUTCDate())}`;
@@ -178,9 +179,10 @@ async function rebalancePersonalTournamentGroups(
 }
 
 async function activateDueTournaments() {
+  const now = serverNow();
   const activated = await db.update(schema.tournaments)
     .set({ status: 'active' })
-    .where(sql`${schema.tournaments.status} = 'scheduled' AND ${schema.tournaments.startAt} <= now() AND ${schema.tournaments.endAt} > now()`)
+    .where(sql`${schema.tournaments.status} = 'scheduled' AND ${schema.tournaments.startAt} <= ${now} AND ${schema.tournaments.endAt} > ${now}`)
     .returning({ id: schema.tournaments.id, type: schema.tournaments.type, groupConfigs: schema.tournaments.groupConfigs });
   for (const t of activated) {
     if (t.type === 'personal') {
@@ -190,9 +192,10 @@ async function activateDueTournaments() {
 }
 
 async function cancelMissedTournaments() {
+  const now = serverNow();
   const canceled = await db.update(schema.tournaments)
     .set({ status: 'canceled' })
-    .where(sql`${schema.tournaments.status} = 'scheduled' AND ${schema.tournaments.endAt} <= now()`)
+    .where(sql`${schema.tournaments.status} = 'scheduled' AND ${schema.tournaments.endAt} <= ${now}`)
     .returning({ id: schema.tournaments.id, type: schema.tournaments.type });
   for (const t of canceled) {
     console.log('[job] tournament window missed while offline, canceled:', t.type, t.id);
@@ -200,7 +203,7 @@ async function cancelMissedTournaments() {
 }
 
 async function generateScheduledTournaments() {
-  const now = new Date();
+  const now = serverNow();
   await activateDueTournaments();
 
   const [allTournaments, biomes, fish, unlockedBiomeRows] = await Promise.all([
@@ -325,7 +328,8 @@ export function personalTournamentRewardForRank(rank: number, score = 10) {
 }
 
 async function finalizeEndedTournaments() {
-  const ended = await db.select().from(schema.tournaments).where(sql`${schema.tournaments.status} = 'active' AND ${schema.tournaments.endAt} <= now()`);
+  const now = serverNow();
+  const ended = await db.select().from(schema.tournaments).where(sql`${schema.tournaments.status} = 'active' AND ${schema.tournaments.endAt} <= ${now}`);
   for (const t of ended) {
     const regs = await db.select().from(schema.tournamentRegistrations).where(eq(schema.tournamentRegistrations.tournamentId, t.id));
     const settleTx = async (tx: any) => {
@@ -512,7 +516,7 @@ async function finalizeEndedTournaments() {
 }
 
 async function rotateEvents() {
-  const now = new Date();
+  const now = serverNow();
   const today = chinaDate(now);
   const windowHours = await loadSacrificeWindowHours();
   await db.update(schema.arcaneSacrificeRounds)
@@ -528,7 +532,7 @@ async function rotateEvents() {
   const finalizedIds = new Set<string>();
   for (const r of rounds) {
     if (r.status !== 'open') continue;
-    const { endAt } = roundWindowBounds(today, r.roundNumber, windowHours, extensionMs);
+    const { endAt } = roundWindowBounds(today, r.roundNumber, windowHours, extensionMs, r.opensAt);
     if (now < endAt) continue;
     const reached = Boolean(r.completedAt) || Number(r.progress) >= Number(r.target);
     const [finalized] = await db.update(schema.arcaneSacrificeRounds)
@@ -601,4 +605,20 @@ export function startScheduledJobs() {
   setInterval(tournamentTick, 60 * 1000);
   setTimeout(run, 12000);
   setTimeout(tournamentTick, 15000);
+}
+
+/**
+ * 测试模式：立即执行一次比赛/献祭时间检查（激活到期比赛、结算已结束比赛、轮换献祭窗口）。
+ * includeScheduleRefresh=true 时同时重排未来日程并结算周赛，用于「快进 X 天」后刷新后续比赛。
+ * 复用既有任务逻辑，不新增常驻轮询。
+ */
+export async function runTestClockTick(includeScheduleRefresh = false): Promise<void> {
+  await activateDueTournaments();
+  await finalizeEndedTournaments();
+  await cancelMissedTournaments();
+  await rotateEvents();
+  if (includeScheduleRefresh) {
+    await generateScheduledTournaments();
+    await finalizeEndedWeeklyTournaments();
+  }
 }

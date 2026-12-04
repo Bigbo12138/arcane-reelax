@@ -29,14 +29,24 @@ describe('pickWeeklyGroupForPlayer', () => {
     expect(pickWeeklyGroupForPlayer(false, counts)).toBe(2);
   });
 
-  it('bot joins the first open pure-bot group', () => {
+  it('bot fills the real-player group with room first (真人不足就塞人机)', () => {
     const counts = [g(1, 10, 0), g(2, 3, 0), g(3, 1, 1)];
+    expect(pickWeeklyGroupForPlayer(true, counts)).toBe(3);
+  });
+
+  it('bot fills a real-player group instead of opening a fresh one (真人不足补位)', () => {
+    const counts = [g(1, 10, 0), g(2, 2, 2)];
     expect(pickWeeklyGroupForPlayer(true, counts)).toBe(2);
   });
 
-  it('bot never dilutes a real-player group with room (旧机制会误入 2 组)', () => {
-    const counts = [g(1, 10, 0), g(2, 2, 2)];
-    expect(pickWeeklyGroupForPlayer(true, counts)).toBe(3);
+  it('bot prefers the real-player group with the most real players', () => {
+    const counts = [g(1, 2, 1), g(2, 5, 4)];
+    expect(pickWeeklyGroupForPlayer(true, counts)).toBe(2);
+  });
+
+  it('bot joins a pure-bot group when no real-player group has room', () => {
+    const counts = [g(1, 10, 10), g(2, 3, 0)];
+    expect(pickWeeklyGroupForPlayer(true, counts)).toBe(2);
   });
 
   it('all groups full → new group after the last', () => {

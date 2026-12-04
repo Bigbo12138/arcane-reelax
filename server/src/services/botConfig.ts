@@ -6,8 +6,9 @@ export interface BotConfig {
   enabled: boolean;
   /** 难度倍率：缩放人机目标等级与成长上限（相对真人主流水平），1 = 原有行为 */
   difficulty: number;
-  /** 市场售卖倍率：人机挂单价格 = 鱼基础售价 × 稀有度倍率 × 该倍率 */
-  marketSellMultiplier: number;
+  /** 市场售卖倍率范围：人机每次挂单在 [min, max] 内随机取倍率；挂单价 = 鱼基础售价 × 稀有度倍率 × 该倍率 */
+  marketSellMultiplierMin: number;
+  marketSellMultiplierMax: number;
   /** 捐赠倍率（百分比）：奥术献祭时人机至少捐出资产的该百分比，尽可能捐满目标；资产不足则不捐 */
   donationRatePercent: number;
 }
@@ -15,7 +16,8 @@ export interface BotConfig {
 export const DEFAULT_BOT_CONFIG: BotConfig = {
   enabled: true,
   difficulty: 1,
-  marketSellMultiplier: 1,
+  marketSellMultiplierMin: 1,
+  marketSellMultiplierMax: 1,
   donationRatePercent: 1,
 };
 
@@ -33,12 +35,26 @@ function clampNumber(raw: unknown, min: number, max: number, fallback: number): 
 
 export function sanitizeBotConfig(raw: unknown): BotConfig {
   const obj = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
+  // 兼容旧配置：单一 marketSellMultiplier 视为 min = max
+  const legacy = obj.marketSellMultiplier;
+  const { min, max } = BOT_CONFIG_LIMITS.marketSellMultiplier;
+  let lo = clampNumber(obj.marketSellMultiplierMin ?? legacy, min, max, DEFAULT_BOT_CONFIG.marketSellMultiplierMin);
+  let hi = clampNumber(obj.marketSellMultiplierMax ?? legacy, min, max, DEFAULT_BOT_CONFIG.marketSellMultiplierMax);
+  if (lo > hi) [lo, hi] = [hi, lo];
   return {
     enabled: typeof obj.enabled === 'boolean' ? obj.enabled : DEFAULT_BOT_CONFIG.enabled,
     difficulty: clampNumber(obj.difficulty, BOT_CONFIG_LIMITS.difficulty.min, BOT_CONFIG_LIMITS.difficulty.max, DEFAULT_BOT_CONFIG.difficulty),
-    marketSellMultiplier: clampNumber(obj.marketSellMultiplier, BOT_CONFIG_LIMITS.marketSellMultiplier.min, BOT_CONFIG_LIMITS.marketSellMultiplier.max, DEFAULT_BOT_CONFIG.marketSellMultiplier),
+    marketSellMultiplierMin: lo,
+    marketSellMultiplierMax: hi,
     donationRatePercent: clampNumber(obj.donationRatePercent, BOT_CONFIG_LIMITS.donationRatePercent.min, BOT_CONFIG_LIMITS.donationRatePercent.max, DEFAULT_BOT_CONFIG.donationRatePercent),
   };
+}
+
+/** 在配置的售卖倍率范围内随机取一个倍率（每次挂单独立随机） */
+export function pickMarketSellMultiplier(cfg: Pick<BotConfig, 'marketSellMultiplierMin' | 'marketSellMultiplierMax'>, rng: () => number = Math.random): number {
+  const lo = Math.min(cfg.marketSellMultiplierMin, cfg.marketSellMultiplierMax);
+  const hi = Math.max(cfg.marketSellMultiplierMin, cfg.marketSellMultiplierMax);
+  return lo + Math.min(1, Math.max(0, rng())) * (hi - lo);
 }
 
 export async function loadBotConfig(): Promise<BotConfig> {

@@ -38,6 +38,7 @@ import { registerAdminRoutes } from './routes/admin.js';
 import { registerLighthouseRoutes } from './routes/lighthouse.js';
 import { registerWorldBossRoutes } from './routes/worldBoss.js';
 import { startScheduledJobs } from './services/jobs.js';
+import { initTestClock } from './services/testClock.js';
 import { db } from './db/client.js';
 import * as schema from './db/schema.js';
 import { eq, sql } from 'drizzle-orm';
@@ -252,6 +253,7 @@ export async function buildServer() {
   await registerLighthouseRoutes(app);
   await registerWorldBossRoutes(app);
 
+  await initTestClock();
   startScheduledJobs();
 
   app.setNotFoundHandler((req, reply) => {

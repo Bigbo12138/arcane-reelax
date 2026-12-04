@@ -7,7 +7,7 @@ import { eq, and, sql, desc, asc, inArray } from 'drizzle-orm';
 import { requireAuth } from '../services/auth.js';
 import { AppError } from '../util/errors.js';
 import { parseOffsetCursor, paginateSlice, finalizePage } from '../util/pagination.js';
-import { GUILD_CONFIG } from '../constants.js';
+import { GUILD_CONFIG, guildNumericId } from '../constants.js';
 import { randomUUID } from 'node:crypto';
 import { withPlayersLock } from '../services/playerLock.js';
 import { settleAllRunsTx, buildFishingState, summarizeSettlement, startFishingRunTx } from './fishing.js';
@@ -2384,10 +2384,6 @@ function totemPublic(t: typeof schema.guildTotems.$inferSelect) {
     boostEndsAt: t.boostEndsAt?.toISOString() ?? null,
     isActive: !!t.activatedUntil && t.activatedUntil > new Date(),
   };
-}
-
-function guildNumericId(id: string) {
-  return 10000 + (parseInt(id.replace(/-/g, '').slice(0, 8), 16) % 80000);
 }
 
 async function logGuildActivity(conn: any, guildId: string, type: string, options: { actorId?: string | null; targetId?: string | null; data?: Record<string, unknown> } = {}) {

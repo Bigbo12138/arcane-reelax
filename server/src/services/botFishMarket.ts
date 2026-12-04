@@ -3,7 +3,7 @@ import { db } from '../db/client.js';
 import * as schema from '../db/schema.js';
 import { MARKET_CONFIG } from '../constants.js';
 import { matchFishBook } from '../routes/market.js';
-import { loadBotConfig } from './botConfig.js';
+import { loadBotConfig, pickMarketSellMultiplier } from './botConfig.js';
 
 export const BOT_EMAIL_SUFFIX = '@bot.reelax.local';
 
@@ -45,7 +45,7 @@ export async function listBotCaughtFishOnMarket(
 ): Promise<{ listedSpecies: number; listedQuantity: number }> {
   let listedSpecies = 0;
   let listedQuantity = 0;
-  const { marketSellMultiplier } = await loadBotConfig();
+  const botCfg = await loadBotConfig();
 
   for (const [fishId, entry] of entries) {
     const quantity = Math.floor(Number(entry.quantity ?? 0));
@@ -53,7 +53,7 @@ export async function listBotCaughtFishOnMarket(
     const fish = fishById.get(fishId);
     if (!fish || !Number.isFinite(fish.sellPrice) || fish.sellPrice <= 0) continue;
 
-    const unitPrice = getBotFishListingUnitPrice(fish, marketSellMultiplier);
+    const unitPrice = getBotFishListingUnitPrice(fish, pickMarketSellMultiplier(botCfg));
     const now = new Date();
     const expiresAt = new Date(now.getTime() + MARKET_CONFIG.orderDurationSeconds * 1000);
 

@@ -24,6 +24,8 @@ import { loadCheckInRewards, updateCheckInRewards, DEFAULT_CHECKIN_REWARDS, CHEC
 import { INVENTORY_ITEMS } from '../constants.js';
 import { settleArcaneRound } from './competition.js';
 import { invalidateArcaneSurgeWeatherCache } from '../services/weather.js';
+import { getTestClockState, setTestClockTo, skipTestClockDays, resetTestClock } from '../services/testClock.js';
+import { runTestClockTick } from '../services/jobs.js';
 
 // Admin auth: HMAC-signed, expiring session cookie. Set credentials in .env.
 const ADMIN_COOKIE = 'arcane-reelax-admin';
@@ -645,6 +647,48 @@ export async function registerAdminRoutes(app: FastifyInstance) {
     return { success: true, hours, todayWindow: { startAt: bounds.startAt.toISOString(), endAt: bounds.endAt.toISOString() } };
   });
 
+  // ============ test clock（测试模式：设定服务器时间 / 快进天数） ============
+  app.get('/api/admin/test-clock', async (req, reply) => {
+    await requireAdmin(req, reply);
+    return getTestClockState();
+  });
+
+  // 把服务器时间设定到「今天（可加 dayOffset 天）的指定北京时间时刻」，并立即触发比赛激活/结算/刷新
+  app.post('/api/admin/test-clock/set-time', async (req, reply) => {
+    await requireAdmin(req, reply);
+    const body = z.object({
+      hour: z.number().int().min(0).max(23),
+      minute: z.number().int().min(0).max(59).default(0),
+      dayOffset: z.number().int().min(-30).max(30).default(0),
+    }).parse(req.body as any);
+    const real = new Date();
+    const china = new Date(real.getTime() + 8 * 3600_000);
+    const targetMs = Date.UTC(china.getUTCFullYear(), china.getUTCMonth(), china.getUTCDate() + body.dayOffset, body.hour - 8, body.minute, 0);
+    const offsetMs = await setTestClockTo(new Date(targetMs));
+    await runTestClockTick(true);
+    await audit(ADMIN_USERNAME, 'test-clock.set-time', 'system', 'test-clock', { ...body, offsetMs });
+    return { success: true, ...getTestClockState() };
+  });
+
+  // 快进（或回退）X 天，并立即结算当前比赛、刷新后续日程
+  app.post('/api/admin/test-clock/skip-days', async (req, reply) => {
+    await requireAdmin(req, reply);
+    const body = z.object({ days: z.number().min(-60).max(60) }).parse(req.body as any);
+    const offsetMs = await skipTestClockDays(body.days);
+    await runTestClockTick(true);
+    await audit(ADMIN_USERNAME, 'test-clock.skip-days', 'system', 'test-clock', { days: body.days, offsetMs });
+    return { success: true, ...getTestClockState() };
+  });
+
+  // 复位到真实时间
+  app.post('/api/admin/test-clock/reset', async (req, reply) => {
+    await requireAdmin(req, reply);
+    const offsetMs = await resetTestClock();
+    await runTestClockTick(true);
+    await audit(ADMIN_USERNAME, 'test-clock.reset', 'system', 'test-clock', { offsetMs });
+    return { success: true, ...getTestClockState() };
+  });
+
   // ============ daily check-in rewards ============
   app.get('/api/admin/daily-check-in', async (req, reply) => {
     await requireAdmin(req, reply);
@@ -1031,7 +1075,8 @@ export async function registerAdminRoutes(app: FastifyInstance) {
     await requireAdmin(req, reply);
     const body = z.object({
       difficulty: z.number().min(BOT_CONFIG_LIMITS.difficulty.min).max(BOT_CONFIG_LIMITS.difficulty.max).optional(),
-      marketSellMultiplier: z.number().min(BOT_CONFIG_LIMITS.marketSellMultiplier.min).max(BOT_CONFIG_LIMITS.marketSellMultiplier.max).optional(),
+      marketSellMultiplierMin: z.number().min(BOT_CONFIG_LIMITS.marketSellMultiplier.min).max(BOT_CONFIG_LIMITS.marketSellMultiplier.max).optional(),
+      marketSellMultiplierMax: z.number().min(BOT_CONFIG_LIMITS.marketSellMultiplier.min).max(BOT_CONFIG_LIMITS.marketSellMultiplier.max).optional(),
       donationRatePercent: z.number().min(BOT_CONFIG_LIMITS.donationRatePercent.min).max(BOT_CONFIG_LIMITS.donationRatePercent.max).optional(),
     }).parse(req.body as any);
     const config = await updateBotConfig(body);

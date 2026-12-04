@@ -1,5 +1,6 @@
 import { and, eq, gt } from 'drizzle-orm';
 import * as schema from '../db/schema.js';
+import { serverNow } from './testClock.js';
 
 export type QuestPeriod = 'daily' | 'weekly' | 'monthly';
 
@@ -79,7 +80,7 @@ export interface QuestGenerationOptions {
   excludeWeatherTasks?: boolean;
 }
 
-export function periodInfoFor(period: string, now = new Date()) {
+export function periodInfoFor(period: string, now = serverNow()) {
   const china = new Date(now.getTime() + 8 * 60 * 60 * 1000);
   const p = (n: number) => String(n).padStart(2, '0');
   const today = `${china.getUTCFullYear()}-${p(china.getUTCMonth() + 1)}-${p(china.getUTCDate())}`;
@@ -105,7 +106,7 @@ export function periodInfoFor(period: string, now = new Date()) {
   };
 }
 
-export function activePeriodKeys(now = new Date()): Record<QuestPeriod, string> {
+export function activePeriodKeys(now = serverNow()): Record<QuestPeriod, string> {
   return {
     daily: periodInfoFor('daily', now).key,
     weekly: periodInfoFor('weekly', now).key,
@@ -125,7 +126,7 @@ export function questSignature(q: {
 }
 
 /** Returns true when global arcane_surge is currently active (sacrifice surge or active admin override). */
-export async function isArcaneSurgeActive(conn: any, now = new Date()): Promise<boolean> {
+export async function isArcaneSurgeActive(conn: any, now = serverNow()): Promise<boolean> {
   const [rounds, overrideRows] = await Promise.all([
     conn.select({ id: schema.arcaneSacrificeRounds.id })
       .from(schema.arcaneSacrificeRounds)
@@ -416,7 +417,7 @@ export function pickDistinctQuests(
   return picked;
 }
 
-export async function ensureQuestsTx(tx: any, playerId: string, now = new Date()) {
+export async function ensureQuestsTx(tx: any, playerId: string, now = serverNow()) {
   const [playerBiomes, excludeWeatherTasks] = await Promise.all([
     tx.select().from(schema.playerBiomes).where(eq(schema.playerBiomes.playerId, playerId)),
     isArcaneSurgeActive(tx, now),
