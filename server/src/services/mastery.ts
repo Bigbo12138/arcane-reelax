@@ -112,29 +112,66 @@ export interface ActiveMasteryTargetInput {
   levelIndex: number;
 }
 
+/** 单稀有度最多可领先地图最低等级的级数；达到后进入等待态，需先推进最低档 */
+export const MAX_RARITY_LEAD = 3;
+
 /**
- * 选出每个「地图 × 稀有度」当前正在进行的专精目标（第一个未完成的目标行）。
- * 每个目标行代表 1 级：completedLevel ≥ 1 即完成，应跳到下一 levelIndex 的目标。
- * 与 progression.buildMasteryState 的 activeTarget 判定一致——不能用 target.maxLevel
+ * 统计地图内各稀有度已完成级数与地图等级（9 个稀有度完成数的最小值）。
+ * 与 progression.buildMasteryState / contributeMastery 的口径一致。
+ */
+export function biomeMasteryCounts(
+  biomeTargets: ActiveMasteryTargetInput[],
+  completedLevelByTargetId: Map<string, number>,
+): { biomeLevel: number; completedByRarity: Map<string, number> } {
+  const completedByRarity = new Map<string, number>();
+  for (const rarity of MASTERY_RARITIES) {
+    completedByRarity.set(
+      rarity,
+      biomeTargets.filter((t) => t.rarity === rarity && (completedLevelByTargetId.get(t.id) ?? 0) >= 1).length,
+    );
+  }
+  const biomeLevel = Math.min(...MASTERY_RARITIES.map((r) => completedByRarity.get(r) ?? 0));
+  return { biomeLevel, completedByRarity };
+}
+
+/**
+ * 选出周赛商店专精商品的显示目标（每个「地图 × 稀有度」一条）：
+ * - 正常：第一个未完成的目标（可继续兑换）；
+ * - 等待态（该稀有度已完成级数 ≥ 地图最低等级 + MAX_RARITY_LEAD）：返回最后一个已完成的目标，
+ *   商店显示「该图最后一次兑换的鱼（还需 0）」并禁止继续兑换，等待最低档推进。
+ * 每个目标行代表 1 级：completedLevel ≥ 1 即完成。不能用 target.maxLevel
  * （种子行默认 5）判断完成，否则已完成目标会以「还需 0 条」滞留显示、不刷新到下一级。
  */
-export function selectActiveMasteryTargets<T extends ActiveMasteryTargetInput>(
+export function selectShopMasteryTargets<T extends ActiveMasteryTargetInput>(
   targets: T[],
   completedLevelByTargetId: Map<string, number>,
-): T[] {
-  const sorted = [...targets].sort(
-    (a, b) => a.biomeId.localeCompare(b.biomeId) || a.levelIndex - b.levelIndex,
-  );
-  const seen = new Set<string>();
-  const active: T[] = [];
-  for (const target of sorted) {
-    const key = `${target.biomeId}:${target.rarity}`;
-    if (seen.has(key)) continue;
-    if ((completedLevelByTargetId.get(target.id) ?? 0) >= 1) continue;
-    seen.add(key);
-    active.push(target);
+): Array<{ target: T; isWaiting: boolean }> {
+  const byBiome = new Map<string, T[]>();
+  for (const target of targets) {
+    const list = byBiome.get(target.biomeId);
+    if (list) list.push(target);
+    else byBiome.set(target.biomeId, [target]);
   }
-  return active;
+  const result: Array<{ target: T; isWaiting: boolean }> = [];
+  for (const biomeId of [...byBiome.keys()].sort()) {
+    const biomeTargets = byBiome.get(biomeId)!;
+    const { biomeLevel, completedByRarity } = biomeMasteryCounts(biomeTargets, completedLevelByTargetId);
+    for (const rarity of MASTERY_RARITIES) {
+      const sorted = biomeTargets
+        .filter((t) => t.rarity === rarity)
+        .sort((a, b) => a.levelIndex - b.levelIndex);
+      if (!sorted.length) continue;
+      const completedCount = completedByRarity.get(rarity) ?? 0;
+      if (completedCount >= biomeLevel + MAX_RARITY_LEAD) {
+        const lastCompleted = [...sorted].reverse().find((t) => (completedLevelByTargetId.get(t.id) ?? 0) >= 1);
+        if (lastCompleted) result.push({ target: lastCompleted, isWaiting: true });
+      } else {
+        const active = sorted.find((t) => (completedLevelByTargetId.get(t.id) ?? 0) < 1);
+        if (active) result.push({ target: active, isWaiting: false });
+      }
+    }
+  }
+  return result;
 }
 
 /**

@@ -1,9 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import {
   MASTERY_RARITIES,
+  MAX_RARITY_LEAD,
   computeMasteryRequiredQuantity,
   computeCurrentStageMasteryFishIds,
-  selectActiveMasteryTargets,
+  biomeMasteryCounts,
+  selectShopMasteryTargets,
   type MasteryLockTargetInput,
 } from './mastery.js';
 
@@ -88,37 +90,95 @@ describe('computeCurrentStageMasteryFishIds', () => {
   });
 });
 
-describe('selectActiveMasteryTargets', () => {
+describe('biomeMasteryCounts', () => {
   const row = (biomeId: string, rarity: string, levelIndex: number) => ({
     id: `${biomeId}_${rarity}_lv${levelIndex}`, biomeId, rarity, levelIndex,
   });
+
+  it('biomeLevel is the min completed count across all 9 rarities (missing rarity counts as 0)', () => {
+    const targets = [row('b_001', 'common', 0), row('b_001', 'common', 1), row('b_001', 'uncommon', 0)];
+    const completed = new Map([['b_001_common_lv0', 1], ['b_001_common_lv1', 1], ['b_001_uncommon_lv0', 1]]);
+    const { biomeLevel, completedByRarity } = biomeMasteryCounts(targets, completed);
+    expect(biomeLevel).toBe(0); // 其余 7 个稀有度没有目标行 → 0
+    expect(completedByRarity.get('common')).toBe(2);
+    expect(completedByRarity.get('uncommon')).toBe(1);
+    expect(completedByRarity.get('arcane')).toBe(0);
+  });
+});
+
+describe('selectShopMasteryTargets', () => {
+  const row = (biomeId: string, rarity: string, levelIndex: number) => ({
+    id: `${biomeId}_${rarity}_lv${levelIndex}`, biomeId, rarity, levelIndex,
+  });
+  const ids = (entries: Array<{ target: { id: string }; isWaiting: boolean }>) => entries.map((e) => e.target.id);
 
   it('advances past a completed target even when its maxLevel is 5 (周赛商店「还需0条」回归)', () => {
     // 种子行 maxLevel 默认 5，但每行只代表 1 级；completedLevel=1 即完成，必须跳到 lv1
     const targets = [row('b_001', 'common', 0), row('b_001', 'common', 1), row('b_001', 'common', 2)];
     const completed = new Map([['b_001_common_lv0', 1]]);
-    const active = selectActiveMasteryTargets(targets, completed);
-    expect(active.map((t) => t.id)).toEqual(['b_001_common_lv1']);
+    const entries = selectShopMasteryTargets(targets, completed);
+    expect(ids(entries)).toEqual(['b_001_common_lv1']);
+    expect(entries[0].isWaiting).toBe(false);
   });
 
   it('keeps the first incomplete target when nothing is completed', () => {
     const targets = [row('b_001', 'common', 0), row('b_001', 'common', 1)];
-    expect(selectActiveMasteryTargets(targets, new Map()).map((t) => t.id)).toEqual(['b_001_common_lv0']);
+    expect(ids(selectShopMasteryTargets(targets, new Map()))).toEqual(['b_001_common_lv0']);
   });
 
-  it('selects one active target per biome × rarity and sorts unsorted input', () => {
+  it('selects one target per biome × rarity and sorts unsorted input', () => {
     const targets = [
       row('b_002', 'rare', 1), row('b_001', 'common', 1),
       row('b_001', 'common', 0), row('b_002', 'rare', 0),
     ];
     const completed = new Map([['b_001_common_lv0', 1], ['b_002_rare_lv0', 1]]);
-    const active = selectActiveMasteryTargets(targets, completed);
-    expect(active.map((t) => t.id)).toEqual(['b_001_common_lv1', 'b_002_rare_lv1']);
+    expect(ids(selectShopMasteryTargets(targets, completed))).toEqual(['b_001_common_lv1', 'b_002_rare_lv1']);
   });
 
-  it('drops a biome × rarity whose every target is completed', () => {
+  it('drops a biome × rarity whose every target is completed (below the lead cap)', () => {
     const targets = [row('b_001', 'common', 0), row('b_001', 'common', 1)];
     const completed = new Map([['b_001_common_lv0', 1], ['b_001_common_lv1', 1]]);
-    expect(selectActiveMasteryTargets(targets, completed)).toEqual([]);
+    expect(selectShopMasteryTargets(targets, completed)).toEqual([]);
+  });
+
+  it('lead of 2 still shows the next incomplete target (not waiting)', () => {
+    const targets = [0, 1, 2, 3].map((lv) => row('b_001', 'common', lv));
+    const completed = new Map([['b_001_common_lv0', 1], ['b_001_common_lv1', 1]]);
+    const entries = selectShopMasteryTargets(targets, completed);
+    expect(ids(entries)).toEqual(['b_001_common_lv2']);
+    expect(entries[0].isWaiting).toBe(false);
+  });
+
+  it('lead of exactly 3 enters waiting: shows the LAST completed fish, not the next target', () => {
+    // 地图最低等级 0（其余稀有度未完成），common 完成 lv0..lv2 → 领先 3 级 → 等待
+    const targets = [0, 1, 2, 3].map((lv) => row('b_001', 'common', lv));
+    const completed = new Map([['b_001_common_lv0', 1], ['b_001_common_lv1', 1], ['b_001_common_lv2', 1]]);
+    const entries = selectShopMasteryTargets(targets, completed);
+    expect(ids(entries)).toEqual(['b_001_common_lv2']); // 最后一次兑换的鱼（还需0）
+    expect(entries[0].isWaiting).toBe(true);
+  });
+
+  it('waiting resolves once the lowest tier advances (biomeLevel rises)', () => {
+    // 9 个稀有度都完成 lv0 → biomeLevel=1；common 完成 lv0..lv2（3 级）→ 3 < 1+3 → 恢复可兑换 lv3
+    const targets = [
+      ...[0, 1, 2, 3].map((lv) => row('b_001', 'common', lv)),
+      ...MASTERY_RARITIES.filter((r) => r !== 'common').flatMap((r) => [row('b_001', r, 0), row('b_001', r, 1)]),
+    ];
+    const completed = new Map<string, number>([
+      ['b_001_common_lv0', 1], ['b_001_common_lv1', 1], ['b_001_common_lv2', 1],
+      ...MASTERY_RARITIES.filter((r) => r !== 'common').map((r) => [`b_001_${r}_lv0`, 1] as [string, number]),
+    ]);
+    const entries = selectShopMasteryTargets(targets, completed);
+    const common = entries.find((e) => e.target.rarity === 'common')!;
+    expect(common.target.id).toBe('b_001_common_lv3');
+    expect(common.isWaiting).toBe(false);
+    // 其余稀有度各完成 1 级 = biomeLevel，显示 lv1 活跃目标
+    const uncommon = entries.find((e) => e.target.rarity === 'uncommon')!;
+    expect(uncommon.target.id).toBe('b_001_uncommon_lv1');
+    expect(uncommon.isWaiting).toBe(false);
+  });
+
+  it('lead cap constant matches the mastery page rule (3)', () => {
+    expect(MAX_RARITY_LEAD).toBe(3);
   });
 });

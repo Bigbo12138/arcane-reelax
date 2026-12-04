@@ -12,7 +12,7 @@ import { parseOffsetCursor, paginateSlice, finalizePage } from '../util/paginati
 import { chinaDate } from './auth.js';
 import { serverNow } from '../services/testClock.js';
 import { withPlayerLock } from '../services/playerLock.js';
-import { ensureNextMasteryTarget, recomputePlayerBiomeMastery, selectActiveMasteryTargets } from '../services/mastery.js';
+import { ensureNextMasteryTarget, recomputePlayerBiomeMastery, selectShopMasteryTargets, biomeMasteryCounts, MAX_RARITY_LEAD } from '../services/mastery.js';
 import { invalidateArcaneSurgeWeatherCache } from '../services/weather.js';
 import { ARCANE_SACRIFICE_FISH_POINTS, contributionCapacity } from '../services/routeAssistantSacrifice.js';
 import { loadSacrificeWindowHours, extensionFromRounds, roundWindowExpired, roundWindowBounds, surgeEndsAtForProgress } from '../services/sacrificeWindow.js';
@@ -698,6 +698,28 @@ export async function registerCompetitionRoutes(app: FastifyInstance) {
     const product = state.products.find((item) => item.id === body.productId);
     if (!product) throw new AppError('PRODUCT_NOT_FOUND', '周赛商店商品不存在。');
     if (product.availability === 'owned') throw new AppError('ALREADY_OWNED', '已经拥有该商品。');
+    // 专精兑换门槛（与专精页 MASTERY_WAITING 一致）：单稀有度最多领先地图最低等级 3 级，
+    // 等待最低档推进时禁止继续兑换。必须在消耗兑换券/扣积分之前校验。
+    let masteryGate: { biomeId: string; rarity: string; targets: any[]; progressMap: Map<string, any> } | null = null;
+    if (product.productType === 'mastery') {
+      const gateBiomeId = body.biomeId ?? player.currentBiomeId;
+      const gateRarity = String(product.rarity ?? 'common');
+      const biomeTargets = await db.select().from(schema.masteryTargets).where(eq(schema.masteryTargets.biomeId, gateBiomeId));
+      const gateProgressRows = await db.select().from(schema.playerMasteryProgress).where(eq(schema.playerMasteryProgress.playerId, player.id));
+      const gateProgressMap = new Map(gateProgressRows.map((row) => [row.targetId, row]));
+      const gateCompletedMap = new Map(gateProgressRows.map((row) => [row.targetId, Number(row.completedLevel ?? 0)]));
+      const { biomeLevel, completedByRarity } = biomeMasteryCounts(biomeTargets, gateCompletedMap);
+      const completedLevel = completedByRarity.get(gateRarity) ?? 0;
+      if (completedLevel >= biomeLevel + MAX_RARITY_LEAD) {
+        throw new AppError('MASTERY_WAITING', `该稀有度已领先当前地图最低等级（Lv ${biomeLevel}）3 级，请先推进其他稀有度。`);
+      }
+      masteryGate = {
+        biomeId: gateBiomeId,
+        rarity: gateRarity,
+        targets: biomeTargets.filter((t) => t.rarity === gateRarity).sort((a, b) => a.levelIndex - b.levelIndex),
+        progressMap: gateProgressMap,
+      };
+    }
     // 兑换券仅作用于专精商品：免积分、不扣每周次数，消耗 1 张对应稀有度券
     const useVoucher = Boolean(body.useVoucher) && product.productType === 'mastery';
     if (useVoucher) {
@@ -733,12 +755,8 @@ export async function registerCompetitionRoutes(app: FastifyInstance) {
     } else if (product.productType === 'fragments') {
       rewardQuantity = Number(product.rewardQuantity ?? 0);
       await db.update(schema.players).set({ fragments: sql`${schema.players.fragments} + ${rewardQuantity}` }).where(eq(schema.players.id, player.id));
-    } else if (product.productType === 'mastery') {
-      const biomeId = body.biomeId ?? player.currentBiomeId;
-      const rarity = String(product.rarity ?? 'common');
-      const targets = await db.select().from(schema.masteryTargets).where(and(eq(schema.masteryTargets.biomeId, biomeId), eq(schema.masteryTargets.rarity, rarity))).orderBy(asc(schema.masteryTargets.levelIndex));
-      const progressRows = await db.select().from(schema.playerMasteryProgress).where(eq(schema.playerMasteryProgress.playerId, player.id));
-      const progressMap = new Map(progressRows.map((row) => [row.targetId, row]));
+    } else if (product.productType === 'mastery' && masteryGate) {
+      const { biomeId, rarity, targets, progressMap } = masteryGate;
       let target = targets.find((item) => (progressMap.get(item.id)?.completedLevel ?? 0) < 1) ?? null;
       if (!target) {
         target = await ensureNextMasteryTarget(db, biomeId, rarity, targets.length);
@@ -2493,20 +2511,23 @@ async function weeklyShopState(playerId: string) {
     });
   }
   const completedLevelMap = new Map(progressRows.map((row) => [row.targetId, Number(row.completedLevel ?? 0)]));
-  const activeTargets = selectActiveMasteryTargets(targets, completedLevelMap);
+  const shopTargets = selectShopMasteryTargets(targets, completedLevelMap);
   const masteryTargets: any[] = [];
-  for (const target of activeTargets) {
+  for (const { target, isWaiting } of shopTargets) {
     const fish = fishMap.get(target.fishId);
     if (!fish) continue;
     const progress = progressMap.get(target.id);
-    const contributedQuantity = Number(progress?.contributedQuantity ?? 0);
     const requiredQuantity = Number(target.requiredQuantity);
+    // 等待态（领先最低档 3 级）：显示该图最后一次兑换的鱼，还需 0，不可继续往下兑换
+    const contributedQuantity = isWaiting ? requiredQuantity : Number(progress?.contributedQuantity ?? 0);
     masteryTargets.push({
       biomeId: target.biomeId, biomeName: biomeMap.get(target.biomeId)?.name ?? target.biomeId,
       rarity: target.rarity, rarityName: RARITY_NAMES[target.rarity] ?? target.rarity,
       targetLevel: Number(target.levelIndex ?? 0) + 1,
       fish: { id: fish.id, name: fish.name, imagePath: fish.imagePath },
-      requiredQuantity, contributedQuantity, remainingQuantity: Math.max(0, requiredQuantity - contributedQuantity),
+      requiredQuantity, contributedQuantity,
+      remainingQuantity: isWaiting ? 0 : Math.max(0, requiredQuantity - contributedQuantity),
+      isWaiting,
     });
   }
   const previousEnd = new Date(Date.parse(window.resetsAt) - 7 * 86400_000).toISOString();
