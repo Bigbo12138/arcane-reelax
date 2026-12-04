@@ -7,7 +7,7 @@ import { AppError } from '../util/errors.js';
 import { loadPlayerContext, levelMultiplier, FullPlayerContext } from '../services/playerState.js';
 import { ensureQuestsTx, activePeriodKeys } from '../services/quests.js';
 import { getWeatherForBiome } from '../services/weather.js';
-import { RARITY_ORDER, LEVEL_EXP_FORMULA } from '../constants.js';
+import { RARITY_ORDER, LEVEL_EXP_FORMULA, statPointsPerLevel } from '../constants.js';
 import { chinaDate } from './auth.js';
 import { randomUUID } from 'node:crypto';
 import { syncAchievementProgress } from '../services/achievements.js';
@@ -1616,7 +1616,12 @@ async function applyCastRewardsTx(tx: any, playerId: string, results: any[]) {
   if (newLevel >= MAX_PLAYER_LEVEL) {
     newExp = 0;
   }
-  const unspentDelta = levelUps * 3;
+  // 转生后（round ≥ 1）每级 2 点属性，未转生每级 3 点
+  const reincRow = (await tx.select({ round: schema.playerReincarnations.round })
+    .from(schema.playerReincarnations)
+    .where(eq(schema.playerReincarnations.playerId, playerId))
+    .limit(1))[0];
+  const unspentDelta = levelUps * statPointsPerLevel(Number(reincRow?.round ?? 0));
 
   const today = chinaDate();
   const todayRow = (await tx.select().from(schema.dailyHarvest).where(and(

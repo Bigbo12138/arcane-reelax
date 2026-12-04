@@ -48,6 +48,13 @@ export const LEVEL_EXP_FORMULA = (level: number) => Math.floor(100 + 29.0908424 
 export const STAT_COST_PER_POINT = 10000; // gold per stat point
 export const STAT_RESET_COST = 10000;
 
+// 升级获得的属性点：未转生每级 3 点，转生后（round ≥ 1）每级 2 点
+export const STAT_POINTS_PER_LEVEL = 3;
+export const STAT_POINTS_PER_LEVEL_REINCARNATED = 2;
+export function statPointsPerLevel(reincarnationRound: number): number {
+  return Number(reincarnationRound) > 0 ? STAT_POINTS_PER_LEVEL_REINCARNATED : STAT_POINTS_PER_LEVEL;
+}
+
 export const MASTERY_XP_PER_LEVEL = 1000;
 
 export const QUEST_REROLL_COST = 100000;

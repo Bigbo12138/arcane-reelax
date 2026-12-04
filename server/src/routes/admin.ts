@@ -12,7 +12,7 @@ import { loadQqWhitelist, saveQqWhitelist } from '../services/qqWhitelist.js';
 import { getBotSystemStatus, runBotBootstrapAndTick, setBotSimulationEnabled } from '../services/botSimulation.js';
 import { createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import argon2 from 'argon2';
-import { RARITY_ORDER } from '../constants.js';
+import { RARITY_ORDER, statPointsPerLevel } from '../constants.js';
 import { loadLeaderboardExcluded, setLeaderboardExcluded, purgePlayerCompetitionData } from '../services/leaderboardExclusion.js';
 import { playerProbabilityKey, ensurePlayerProbabilityOverrides, FISH_RARITY_WEIGHTS, FISHING_CATEGORY_WEIGHTS } from '../config/fishingProbability.js';
 import { adminFishGrantInput, grantFishToPlayer } from '../services/adminFishGrant.js';
@@ -346,7 +346,11 @@ export async function registerAdminRoutes(app: FastifyInstance) {
     const body = z.object({ level: z.number().int().min(1).max(100000) }).parse(req.body as any);
     const p = (await db.select().from(schema.players).where(eq(schema.players.id, playerId)))[0];
     if (!p) throw new AppError('PLAYER_NOT_FOUND', '玩家不存在。');
-    const statPointsGranted = (body.level - p.level) * 3;
+    const reincRow = (await db.select({ round: schema.playerReincarnations.round })
+      .from(schema.playerReincarnations)
+      .where(eq(schema.playerReincarnations.playerId, playerId))
+      .limit(1))[0];
+    const statPointsGranted = (body.level - p.level) * statPointsPerLevel(Number(reincRow?.round ?? 0));
     await db.update(schema.players).set({
       level: body.level,
       experience: 0,
