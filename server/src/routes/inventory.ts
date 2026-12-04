@@ -10,7 +10,7 @@ import { withPlayerLock } from '../services/playerLock.js';
 import { buildSession } from './auth.js';
 import { AppError } from '../util/errors.js';
 import { parseOffsetCursor, finalizePage } from '../util/pagination.js';
-import { ARCANE_CHEST_HARD_PITY, RARITY_ORDER } from '../constants.js';
+import { ARCANE_CHEST_HARD_PITY, RARITY_ORDER, INVENTORY_ITEMS } from '../constants.js';
 import { randomUUID } from 'node:crypto';
 import { gearSellValue, gearStatsAtLevel, gearUpgradeCost, gearStatBudget, qualityStarsFor, rollGearStats } from '../services/gearGeneration.js';
 import { reincarnationTalentEffects } from '../services/reincarnationTalents.js';
@@ -912,14 +912,6 @@ export function salvageRelics(g: typeof schema.gearItems.$inferSelect): number {
   const rarityBase: Record<string, number> = { common: 5, uncommon: 10, fine: 20, rare: 40, epic: 80, legendary: 160, mythic: 320, exotic: 640, arcane: 1280 };
   return Math.floor((rarityBase[g.rarity] ?? 5) * (1 + g.upgradeLevel * 0.5));
 }
-
-const INVENTORY_ITEMS = [
-  { itemId: 'furnace_carbon', name: '炉岩碳', description: '用于魔法石升阶与单槽重随。永烬炉海与回环岁海的神器掉落事件分别产出 10 / 12 份，可在道具市场交易。', definitionVersion: 'v2', imagePath: '/items/furnace-carbon.webp', category: 'material', marketSellerFeeBasisPoints: 1500, openReward: null },
-  { itemId: 'legendary_gear_crystal', name: '传说结晶', description: '分解同档装备获得，用于装备破限与魔法石培养，可在道具市场交易。', definitionVersion: 'v1', imagePath: '/items/legendary-gear-crystal.webp', category: 'material', marketSellerFeeBasisPoints: 1500, openReward: null },
-  { itemId: 'mythic_gear_crystal', name: '神话结晶', description: '分解同档装备获得，用于装备破限与魔法石培养，可在道具市场交易。', definitionVersion: 'v1', imagePath: '/items/mythic-gear-crystal.webp', category: 'material', marketSellerFeeBasisPoints: 1500, openReward: null },
-  { itemId: 'exotic_gear_crystal', name: '奇异结晶', description: '分解同档装备获得，用于装备破限与魔法石培养，可在道具市场交易。', definitionVersion: 'v1', imagePath: '/items/exotic-gear-crystal.webp', category: 'material', marketSellerFeeBasisPoints: 1500, openReward: null },
-  { itemId: 'relic_fragment_gift_box', name: '遗物碎片礼盒', description: '开启后固定获得 800 遗物和 80 奥秘碎片。', definitionVersion: 'v2', imagePath: '/items/relic-fragment-gift-box.webp', category: 'consumable', marketSellerFeeBasisPoints: 1800, openReward: { relics: 800, fragments: 80 } },
-];
 
 async function loadItemCounts(playerId: string, conn: any = db): Promise<Record<string, number>> {
   const row = (await conn.select().from(schema.globalSettings).where(eq(schema.globalSettings.key, `player-items:${playerId}`)))[0];

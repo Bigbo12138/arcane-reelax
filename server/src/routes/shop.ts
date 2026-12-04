@@ -13,6 +13,7 @@ import { loadPlayerContext } from '../services/playerState.js';
 import { withPlayerLock } from '../services/playerLock.js';
 import { computePurchasedConvenienceWindow, loadLighthouseLitUntil, resolveConvenienceEntitlementStatus } from '../services/lighthouseConvenience.js';
 import { buildDailyCheckInLeaderboard, type DailyCheckInLeaderboardEntry } from '../services/dailyCheckInLeaderboard.js';
+import { loadCheckInRewards, grantCheckInReward } from '../services/dailyCheckInConfig.js';
 import {
   planFishContribution,
   targetContributionForSetting,
@@ -960,15 +961,7 @@ export async function registerShopRoutes(app: FastifyInstance) {
     const last = rows[0];
     if (last?.date === today) throw new AppError('ALREADY_CHECKED_IN', '今日已签到。');
 
-    const rewards = [
-      { gold: 100000, relics: 50, fragments: 0, chest: null },
-      { gold: 100000, relics: 0, fragments: 10, chest: null },
-      { gold: 0, relics: 0, fragments: 0, chest: { definitionId: 'magic_gear_chest', name: '魔法宝箱', quantity: 1 } },
-      { gold: 0, relics: 200, fragments: 0, chest: null },
-      { gold: 0, relics: 0, fragments: 0, chest: { definitionId: 'mysterious_gear_chest', name: '神话宝箱', quantity: 1 } },
-      { gold: 0, relics: 0, fragments: 25, chest: null },
-      { gold: 0, relics: 0, fragments: 0, chest: { definitionId: 'arcane_gear_chest', name: '奥术宝箱', quantity: 1 } },
-    ];
+    const rewards = await loadCheckInRewards(tx);
     let cycleIndex = 1;
     if (last) {
       const lastDate = new Date(`${last.date}T00:00:00+08:00`);
@@ -981,17 +974,7 @@ export async function registerShopRoutes(app: FastifyInstance) {
       playerId: player.id, date: today, cycleIndex, rewardDay: cycleIndex,
     }).returning())[0];
 
-    let chestBalance: any = null;
-    if (reward.chest) {
-      await tx.insert(schema.playerChests).values({ playerId: player.id, chestId: reward.chest.definitionId, quantity: reward.chest.quantity })
-        .onConflictDoUpdate({ target: [schema.playerChests.playerId, schema.playerChests.chestId], set: { quantity: sql`${schema.playerChests.quantity} + ${reward.chest.quantity}` } });
-      chestBalance = (await tx.select().from(schema.playerChests).where(and(eq(schema.playerChests.playerId, player.id), eq(schema.playerChests.chestId, reward.chest.definitionId))))[0];
-    }
-    await tx.update(schema.players).set({
-      gold: sql`${schema.players.gold} + ${reward.gold}`,
-      relics: sql`${schema.players.relics} + ${reward.relics}`,
-      fragments: sql`${schema.players.fragments} + ${reward.fragments}`,
-    }).where(eq(schema.players.id, player.id));
+    const chestBalance = await grantCheckInReward(tx, player.id, reward);
     return { claim, chestBalance };
     });
 
@@ -1283,15 +1266,7 @@ async function dailyCheckInState(playerId: string) {
       cycleIndex = last.cycleIndex + 1;
     }
   }
-  const rewards = [
-    { dayIndex: 1, gold: 100000, relics: 50, fragments: 0, chest: null },
-    { dayIndex: 2, gold: 100000, relics: 0, fragments: 10, chest: null },
-    { dayIndex: 3, gold: 0, relics: 0, fragments: 0, chest: { definitionId: 'magic_gear_chest', name: '魔法宝箱', quantity: 1 } },
-    { dayIndex: 4, gold: 0, relics: 200, fragments: 0, chest: null },
-    { dayIndex: 5, gold: 0, relics: 0, fragments: 0, chest: { definitionId: 'mysterious_gear_chest', name: '神话宝箱', quantity: 1 } },
-    { dayIndex: 6, gold: 0, relics: 0, fragments: 25, chest: null },
-    { dayIndex: 7, gold: 0, relics: 0, fragments: 0, chest: { definitionId: 'arcane_gear_chest', name: '奥术宝箱', quantity: 1 } },
-  ].map((reward) => ({ ...reward, status: checkedToday && reward.dayIndex === rewardDay ? 'claimed' : last && reward.dayIndex <= last.rewardDay ? 'claimed' : 'locked' }));
+  const rewards = (await loadCheckInRewards()).map((reward) => ({ ...reward, status: checkedToday && reward.dayIndex === rewardDay ? 'claimed' : last && reward.dayIndex <= last.rewardDay ? 'claimed' : 'locked' }));
   return {
     currentStreak: checkedToday ? cycleIndex : last ? last.cycleIndex : 0,
     longestStreak: rows.length,

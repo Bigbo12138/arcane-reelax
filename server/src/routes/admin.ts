@@ -20,6 +20,8 @@ import { extendConvenienceEntitlementsForLighthouseTx } from '../services/lighth
 import { getAdminPlayerInspector, updateAdminPlayerAttributes, updateAdminPlayerGear } from '../services/adminPlayerInspector.js';
 import { updateBotConfig, BOT_CONFIG_LIMITS } from '../services/botConfig.js';
 import { loadSacrificeWindowHours, updateSacrificeWindowHours, sacrificeWindowBounds, extensionFromRounds, roundWindowBounds, SACRIFICE_START_HOUR_CHINA, SACRIFICE_ROUND2_START_HOUR_CHINA, SACRIFICE_WINDOW_HOURS_LIMITS } from '../services/sacrificeWindow.js';
+import { loadCheckInRewards, updateCheckInRewards, DEFAULT_CHECKIN_REWARDS, CHECKIN_REWARD_LIMITS } from '../services/dailyCheckInConfig.js';
+import { INVENTORY_ITEMS } from '../constants.js';
 import { settleArcaneRound } from './competition.js';
 import { invalidateArcaneSurgeWeatherCache } from '../services/weather.js';
 
@@ -641,6 +643,30 @@ export async function registerAdminRoutes(app: FastifyInstance) {
     await audit(ADMIN_USERNAME, 'events.sacrifice.window', 'event', 'arcane_sacrifice', { hours });
     const bounds = sacrificeWindowBounds(chinaDate(), hours);
     return { success: true, hours, todayWindow: { startAt: bounds.startAt.toISOString(), endAt: bounds.endAt.toISOString() } };
+  });
+
+  // ============ daily check-in rewards ============
+  app.get('/api/admin/daily-check-in', async (req, reply) => {
+    await requireAdmin(req, reply);
+    const [rewards, chests] = await Promise.all([
+      loadCheckInRewards(),
+      db.select({ id: schema.chests.id, name: schema.chests.name }).from(schema.chests),
+    ]);
+    return {
+      rewards,
+      defaults: DEFAULT_CHECKIN_REWARDS,
+      limits: CHECKIN_REWARD_LIMITS,
+      chests,
+      items: INVENTORY_ITEMS.map((item) => ({ id: item.itemId, name: item.name })),
+    };
+  });
+
+  app.post('/api/admin/daily-check-in', async (req, reply) => {
+    await requireAdmin(req, reply);
+    const body = z.object({ rewards: z.array(z.unknown()).length(7) }).parse(req.body as any);
+    const config = await updateCheckInRewards(body.rewards);
+    await audit(ADMIN_USERNAME, 'dailyCheckIn.update', 'event', 'daily_check_in', { rewards: config });
+    return { success: true, rewards: await loadCheckInRewards() };
   });
 
   // ============ weather / content control ============

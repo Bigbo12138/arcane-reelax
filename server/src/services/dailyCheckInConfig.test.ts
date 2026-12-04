@@ -1,0 +1,267 @@
+import { describe, it, expect, vi, beforeEach } from 'vitest';
+import * as schema from '../db/schema.js';
+
+// 脚本化假 DB：覆盖签到奖励配置的读取/保存与单日发放流程
+const h = vi.hoisted(() => ({
+  state: {
+    settingsRows: [] as Array<{ key: string; value: unknown }>,
+    chests: [] as Array<{ id: string; name: string }>,
+    fish: [] as Array<{ id: string; name: string; rarity: string; sellPrice: number }>,
+    playerChests: [] as Array<{ chestId: string; quantity: number }>,
+    inventory: [] as Array<{ quantity: number }>,
+    titanTiers: [] as any[],
+    inventoryAfter: 1,
+    inserts: [] as Array<{ table: any; values: any }>,
+    updates: [] as Array<{ table: any; setValues: any }>,
+    deletes: [] as Array<{ table: any }>,
+  },
+}));
+
+vi.mock('../db/client.js', () => {
+  // 递归提取 drizzle SQL 表达式中绑定的 Param 值（eq / and 均适用）
+  const paramsOf = (expr: any): any[] => {
+    const out: any[] = [];
+    const walk = (node: any) => {
+      if (!node || typeof node !== 'object') return;
+      if (node.constructor?.name === 'Param') { out.push(node.value); return; }
+      if (Array.isArray(node.queryChunks)) node.queryChunks.forEach(walk);
+    };
+    walk(expr);
+    return out;
+  };
+  const resolve = (c: any): any => {
+    const s = h.state;
+    if (c.op === 'select') {
+      const params = paramsOf(c.whereExpr);
+      if (c.table === schema.globalSettings) return s.settingsRows.filter((row) => !params.length || row.key === params[0]);
+      if (c.table === schema.chests) return s.chests;
+      if (c.table === schema.fish) return s.fish.filter((row) => !params.length || row.id === params[0]);
+      if (c.table === schema.playerChests) return s.playerChests.filter((row) => params.length < 2 || row.chestId === params[1]);
+      if (c.table === schema.playerInventoryFish) return s.inventory;
+      if (c.table === schema.playerInventoryFishTitanValues) return s.titanTiers;
+      return [];
+    }
+    if (c.op === 'insert') {
+      s.inserts.push({ table: c.table, values: c.insertValues });
+      if (c.table === schema.playerInventoryFish && c.returningFields) return [{ quantity: s.inventoryAfter }];
+      return undefined;
+    }
+    if (c.op === 'update') {
+      s.updates.push({ table: c.table, setValues: c.setValues });
+      return undefined;
+    }
+    if (c.op === 'delete') {
+      s.deletes.push({ table: c.table });
+      return undefined;
+    }
+    return undefined;
+  };
+  const makeChain = (op: string, table?: any) => {
+    const c: any = { op, table };
+    c.from = (t: any) => { c.table = t; return c; };
+    c.where = (expr: any) => { c.whereExpr = expr; return c; };
+    c.orderBy = () => c;
+    c.limit = () => c;
+    c.for = () => c;
+    c.set = (v: any) => { c.setValues = v; return c; };
+    c.values = (v: any) => { c.insertValues = v; return c; };
+    c.returning = (f: any) => { c.returningFields = f ?? {}; return c; };
+    c.onConflictDoNothing = () => c;
+    c.onConflictDoUpdate = () => c;
+    c.then = (onFulfilled: any) => Promise.resolve(resolve(c)).then(onFulfilled);
+    return c;
+  };
+  const db: any = {
+    select: () => makeChain('select'),
+    insert: (t: any) => makeChain('insert', t),
+    update: (t: any) => makeChain('update', t),
+    delete: (t: any) => makeChain('delete', t),
+  };
+  return { db, pool: {} };
+});
+
+import {
+  sanitizeCheckInRewards, loadCheckInRewards, updateCheckInRewards, grantCheckInReward,
+  DEFAULT_CHECKIN_REWARDS, CHECKIN_REWARD_LIMITS, type CheckInRewardConfig,
+} from './dailyCheckInConfig.js';
+import { AppError } from '../util/errors.js';
+import { db as fakeDb } from '../db/client.js';
+
+const CHESTS = [
+  { id: 'magic_gear_chest', name: '魔法宝箱' },
+  { id: 'mysterious_gear_chest', name: '神话宝箱' },
+  { id: 'arcane_gear_chest', name: '奥术宝箱' },
+];
+const FISH = [
+  { id: 'moon_koi', name: '月光锦鲤', rarity: 'common', sellPrice: 100 },
+  { id: 'titan_bass', name: '泰坦鲈鱼', rarity: 'legendary', sellPrice: 5000 },
+];
+
+function day(overrides: Partial<CheckInRewardConfig> = {}): CheckInRewardConfig {
+  return { gold: 0, relics: 0, fragments: 0, statPoints: 0, chest: null, item: null, fish: null, ...overrides };
+}
+
+/** 提取 sql`${column} + ${amount}` 中绑定的增量数值（drizzle 将数值包装为 boxed Number） */
+function plusAmount(expr: any): unknown {
+  const chunks = expr?.queryChunks ?? [];
+  const boxed = chunks.find((chunk: any) => chunk?.constructor?.name === 'Number');
+  return boxed === undefined ? undefined : Number(boxed);
+}
+
+beforeEach(() => {
+  h.state.settingsRows = [];
+  h.state.chests = CHESTS;
+  h.state.fish = FISH;
+  h.state.playerChests = [];
+  h.state.inventory = [];
+  h.state.titanTiers = [];
+  h.state.inventoryAfter = 1;
+  h.state.inserts = [];
+  h.state.updates = [];
+  h.state.deletes = [];
+});
+
+describe('sanitizeCheckInRewards', () => {
+  it('falls back to defaults for non-array or wrong day count', () => {
+    expect(sanitizeCheckInRewards(null)).toEqual(DEFAULT_CHECKIN_REWARDS);
+    expect(sanitizeCheckInRewards([day()])).toEqual(DEFAULT_CHECKIN_REWARDS);
+    expect(sanitizeCheckInRewards(Array.from({ length: 8 }, () => day()))).toEqual(DEFAULT_CHECKIN_REWARDS);
+  });
+
+  it('fallback is a deep copy: mutating it does not pollute defaults', () => {
+    const result = sanitizeCheckInRewards(undefined);
+    result[2].chest!.quantity = 999;
+    expect(DEFAULT_CHECKIN_REWARDS[2].chest!.quantity).toBe(1);
+  });
+
+  it('clamps currencies and stat points to limits, floors fractions', () => {
+    const raw = Array.from({ length: 7 }, () => ({
+      gold: 200_000_000, relics: -5, fragments: 10.9, statPoints: 99_999,
+    }));
+    const result = sanitizeCheckInRewards(raw);
+    expect(result[0]).toMatchObject({
+      gold: CHECKIN_REWARD_LIMITS.gold.max, relics: 0, fragments: 10, statPoints: CHECKIN_REWARD_LIMITS.statPoints.max,
+    });
+  });
+
+  it('normalizes chest/item/fish refs: empty id → null, quantity clamped with min 1', () => {
+    const raw = Array.from({ length: 7 }, () => ({
+      chest: { definitionId: '  magic_gear_chest  ', quantity: 0 },
+      item: { itemId: '', quantity: 5 },
+      fish: { fishId: 'moon_koi', quantity: 999_999 },
+    }));
+    const result = sanitizeCheckInRewards(raw);
+    expect(result[0].chest).toEqual({ definitionId: 'magic_gear_chest', quantity: 1 });
+    expect(result[0].item).toBeNull();
+    expect(result[0].fish).toEqual({ fishId: 'moon_koi', quantity: CHECKIN_REWARD_LIMITS.fishQuantity.max });
+  });
+});
+
+describe('loadCheckInRewards', () => {
+  it('no saved config → defaults with resolved chest names', async () => {
+    const rewards = await loadCheckInRewards();
+    expect(rewards).toHaveLength(7);
+    expect(rewards[0]).toMatchObject({ dayIndex: 1, gold: 100000, relics: 50 });
+    expect(rewards[2].chest).toEqual({ definitionId: 'magic_gear_chest', name: '魔法宝箱', quantity: 1 });
+    expect(rewards[6].chest?.name).toBe('奥术宝箱');
+  });
+
+  it('saved config drives rewards: fish/item/statPoints resolved with names', async () => {
+    const config = Array.from({ length: 7 }, () => day());
+    config[0] = day({ gold: 5, statPoints: 2, item: { itemId: 'furnace_carbon', quantity: 3 }, fish: { fishId: 'moon_koi', quantity: 4 } });
+    h.state.settingsRows = [{ key: 'dailyCheckIn.rewards', value: { rewards: config } }];
+    const rewards = await loadCheckInRewards();
+    expect(rewards[0]).toMatchObject({
+      gold: 5, statPoints: 2,
+      item: { itemId: 'furnace_carbon', name: '炉岩碳', quantity: 3 },
+      fish: { fishId: 'moon_koi', name: '月光锦鲤', quantity: 4 },
+    });
+    expect(rewards[1].gold).toBe(0);
+  });
+
+  it('deleted chest/fish content is nulled while currencies survive', async () => {
+    const config = Array.from({ length: 7 }, () => day());
+    config[0] = day({ gold: 7, chest: { definitionId: 'removed_chest', quantity: 1 }, fish: { fishId: 'removed_fish', quantity: 2 } });
+    h.state.settingsRows = [{ key: 'dailyCheckIn.rewards', value: { rewards: config } }];
+    const rewards = await loadCheckInRewards();
+    expect(rewards[0].gold).toBe(7);
+    expect(rewards[0].chest).toBeNull();
+    expect(rewards[0].fish).toBeNull();
+  });
+});
+
+describe('updateCheckInRewards', () => {
+  it('rejects unknown chest / item / fish ids', async () => {
+    const badChest = Array.from({ length: 7 }, () => day({ chest: { definitionId: 'nope', quantity: 1 } }));
+    await expect(updateCheckInRewards(badChest)).rejects.toMatchObject({ code: 'INVALID_CHECKIN_REWARD' });
+    const badItem = Array.from({ length: 7 }, () => day({ item: { itemId: 'nope', quantity: 1 } }));
+    await expect(updateCheckInRewards(badItem)).rejects.toMatchObject({ code: 'INVALID_CHECKIN_REWARD' });
+    const badFish = Array.from({ length: 7 }, () => day({ fish: { fishId: 'nope', quantity: 1 } }));
+    await expect(updateCheckInRewards(badFish)).rejects.toMatchObject({ code: 'INVALID_CHECKIN_REWARD' });
+    expect(h.state.inserts).toHaveLength(0);
+  });
+
+  it('valid config is sanitized and upserted into globalSettings', async () => {
+    const config = Array.from({ length: 7 }, () => day({ gold: 1.5 }));
+    config[3] = day({ chest: { definitionId: 'arcane_gear_chest', quantity: 2 }, fish: { fishId: 'moon_koi', quantity: 1 } });
+    const saved = await updateCheckInRewards(config);
+    expect(saved[0].gold).toBe(1);
+    const upsert = h.state.inserts.find((entry) => entry.table === schema.globalSettings);
+    expect(upsert?.values.key).toBe('dailyCheckIn.rewards');
+    expect(upsert?.values.value.rewards[3].chest).toEqual({ definitionId: 'arcane_gear_chest', quantity: 2 });
+    expect(typeof upsert?.values.value.updatedAt).toBe('string');
+  });
+});
+
+describe('grantCheckInReward', () => {
+  it('credits gold/relics/fragments/statPoints to the player', async () => {
+    await grantCheckInReward(fakeDb as any, 'p1', day({ gold: 100, relics: 5, fragments: 2, statPoints: 3 }));
+    const update = h.state.updates.find((entry) => entry.table === schema.players);
+    expect(plusAmount(update?.setValues.gold)).toBe(100);
+    expect(plusAmount(update?.setValues.relics)).toBe(5);
+    expect(plusAmount(update?.setValues.fragments)).toBe(2);
+    expect(plusAmount(update?.setValues.unspentStatPoints)).toBe(3);
+  });
+
+  it('chest grant upserts playerChests and returns the balance', async () => {
+    h.state.playerChests = [{ chestId: 'magic_gear_chest', quantity: 4 }];
+    const balance = await grantCheckInReward(fakeDb as any, 'p1', day({ chest: { definitionId: 'magic_gear_chest', quantity: 2 } }));
+    const insert = h.state.inserts.find((entry) => entry.table === schema.playerChests);
+    expect(insert?.values).toMatchObject({ playerId: 'p1', chestId: 'magic_gear_chest', quantity: 2 });
+    expect(balance).toEqual({ chestId: 'magic_gear_chest', quantity: 4 });
+  });
+
+  it('item grant merges into the existing player-items map', async () => {
+    h.state.settingsRows = [{ key: 'player-items:p1', value: { furnace_carbon: 10, legendary_gear_crystal: 1 } }];
+    await grantCheckInReward(fakeDb as any, 'p1', day({ item: { itemId: 'furnace_carbon', quantity: 5 } }));
+    const upsert = h.state.inserts.find((entry) => entry.table === schema.globalSettings);
+    expect(upsert?.values.key).toBe('player-items:p1');
+    expect(upsert?.values.value).toEqual({ furnace_carbon: 15, legendary_gear_crystal: 1 });
+  });
+
+  it('fish grant is an inventory transfer: totalCaught stays 0', async () => {
+    h.state.inventoryAfter = 6;
+    await grantCheckInReward(fakeDb as any, 'p1', day({ fish: { fishId: 'moon_koi', quantity: 6 } }));
+    const insert = h.state.inserts.find((entry) => entry.table === schema.playerInventoryFish);
+    expect(insert?.values).toMatchObject({ playerId: 'p1', fishId: 'moon_koi', quantity: 6, totalCaught: 0 });
+  });
+
+  it('titan fish grant reconciles tiers before the inventory upsert', async () => {
+    h.state.inventory = [{ quantity: 0 }];
+    h.state.titanTiers = [];
+    await grantCheckInReward(fakeDb as any, 'p1', day({ fish: { fishId: 'titan_bass', quantity: 1 } }));
+    expect(h.state.deletes.some((entry) => entry.table === schema.playerInventoryFishTitanValues)).toBe(true);
+    expect(h.state.inserts.some((entry) => entry.table === schema.playerInventoryFish)).toBe(true);
+  });
+
+  it('rejects when the fish no longer exists', async () => {
+    await expect(grantCheckInReward(fakeDb as any, 'p1', day({ fish: { fishId: 'ghost', quantity: 1 } })))
+      .rejects.toMatchObject({ code: 'FISH_NOT_FOUND' });
+  });
+
+  it('rejects when inventory would exceed the safe integer limit', async () => {
+    h.state.inventoryAfter = Number.MAX_SAFE_INTEGER + 10;
+    await expect(grantCheckInReward(fakeDb as any, 'p1', day({ fish: { fishId: 'moon_koi', quantity: 1 } })))
+      .rejects.toBeInstanceOf(AppError);
+  });
+});

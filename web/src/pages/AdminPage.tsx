@@ -774,6 +774,20 @@ function AdminCdkTab({ cdks, toast, onChanged }: { cdks: any[]; toast: (s: strin
   );
 }
 
+type CheckInDayForm = {
+  gold: string; relics: string; fragments: string; statPoints: string;
+  chestId: string; chestQty: string; itemId: string; itemQty: string; fishId: string; fishQty: string;
+};
+
+function checkInRewardToForm(reward: any): CheckInDayForm {
+  return {
+    gold: String(reward.gold ?? 0), relics: String(reward.relics ?? 0), fragments: String(reward.fragments ?? 0), statPoints: String(reward.statPoints ?? 0),
+    chestId: reward.chest?.definitionId ?? '', chestQty: String(reward.chest?.quantity ?? 1),
+    itemId: reward.item?.itemId ?? '', itemQty: String(reward.item?.quantity ?? 1),
+    fishId: reward.fish?.fishId ?? '', fishQty: String(reward.fish?.quantity ?? 1),
+  };
+}
+
 function AdminEventsTab({ toast, onChanged }: { toast: (s: string) => void; onChanged: () => void }) {
   const [resourceType, setResourceType] = useState('fish');
   const [target, setTarget] = useState('1000000');
@@ -787,6 +801,12 @@ function AdminEventsTab({ toast, onChanged }: { toast: (s: string) => void; onCh
   const [broadcastMin, setBroadcastMin] = useState('30');
   const [windowHours, setWindowHours] = useState('1');
   const [windowInfo, setWindowInfo] = useState<any>(null);
+  const [checkInForm, setCheckInForm] = useState<CheckInDayForm[] | null>(null);
+  const [checkInCatalogs, setCheckInCatalogs] = useState<{ chests: any[]; items: any[]; fish: any[] }>({ chests: [], items: [], fish: [] });
+  const [checkInLimits, setCheckInLimits] = useState<any>(null);
+  const [checkInDefaults, setCheckInDefaults] = useState<any[] | null>(null);
+  const [checkInSaving, setCheckInSaving] = useState(false);
+  const [fishNeedle, setFishNeedle] = useState('');
 
   const loadBuffs = async () => {
     const r = await apiGet<any>('/api/admin/global-buffs').catch(() => null);
@@ -796,7 +816,17 @@ function AdminEventsTab({ toast, onChanged }: { toast: (s: string) => void; onCh
     const r = await apiGet<any>('/api/admin/events/sacrifice/window').catch(() => null);
     if (r) { setWindowHours(String(r.hours)); setWindowInfo(r); }
   };
-  useEffect(() => { loadBuffs(); loadSacrificeWindow(); }, []);
+  const loadCheckIn = async () => {
+    const r = await apiGet<any>('/api/admin/daily-check-in').catch(() => null);
+    if (!r) return;
+    setCheckInLimits(r.limits);
+    setCheckInDefaults(r.defaults ?? null);
+    setCheckInCatalogs((prev) => ({ ...prev, chests: r.chests ?? [], items: r.items ?? [] }));
+    setCheckInForm((r.rewards ?? []).map(checkInRewardToForm));
+    const content = await apiGet<any>('/api/admin/content/overview').catch(() => null);
+    if (content?.fish) setCheckInCatalogs((prev) => ({ ...prev, fish: content.fish }));
+  };
+  useEffect(() => { loadBuffs(); loadSacrificeWindow(); loadCheckIn(); }, []);
 
   const saveSacrificeWindow = async () => {
     const hours = Number(windowHours);
@@ -807,6 +837,49 @@ function AdminEventsTab({ toast, onChanged }: { toast: (s: string) => void; onCh
       toast(`奥术献祭窗口期已设为 ${hours} 小时`);
     } catch (e: any) { toast(`设置失败：${e.message}`); }
   };
+
+  const updateCheckInDay = (index: number, patch: Partial<CheckInDayForm>) => {
+    setCheckInForm((prev) => prev ? prev.map((day, i) => (i === index ? { ...day, ...patch } : day)) : prev);
+  };
+
+  const saveCheckIn = async () => {
+    if (!checkInForm || !checkInLimits) return;
+    const intIn = (v: string, min: number, max: number) => { const n = Number(v); return Number.isInteger(n) && n >= min && n <= max; };
+    const rewards: any[] = [];
+    for (let i = 0; i < checkInForm.length; i++) {
+      const day = checkInForm[i];
+      const label = `第 ${i + 1} 天`;
+      if (!intIn(day.gold, checkInLimits.gold.min, checkInLimits.gold.max)) { toast(`${label}金币需为 ${checkInLimits.gold.min}–${checkInLimits.gold.max} 的整数`); return; }
+      if (!intIn(day.relics, checkInLimits.relics.min, checkInLimits.relics.max)) { toast(`${label}遗物需为 ${checkInLimits.relics.min}–${checkInLimits.relics.max} 的整数`); return; }
+      if (!intIn(day.fragments, checkInLimits.fragments.min, checkInLimits.fragments.max)) { toast(`${label}碎片需为 ${checkInLimits.fragments.min}–${checkInLimits.fragments.max} 的整数`); return; }
+      if (!intIn(day.statPoints, checkInLimits.statPoints.min, checkInLimits.statPoints.max)) { toast(`${label}属性点需为 ${checkInLimits.statPoints.min}–${checkInLimits.statPoints.max} 的整数`); return; }
+      if (day.chestId && !intIn(day.chestQty, checkInLimits.chestQuantity.min, checkInLimits.chestQuantity.max)) { toast(`${label}宝箱数量需为 ${checkInLimits.chestQuantity.min}–${checkInLimits.chestQuantity.max} 的整数`); return; }
+      if (day.itemId && !intIn(day.itemQty, checkInLimits.itemQuantity.min, checkInLimits.itemQuantity.max)) { toast(`${label}材料数量需为 ${checkInLimits.itemQuantity.min}–${checkInLimits.itemQuantity.max} 的整数`); return; }
+      if (day.fishId && !intIn(day.fishQty, checkInLimits.fishQuantity.min, checkInLimits.fishQuantity.max)) { toast(`${label}鱼数量需为 ${checkInLimits.fishQuantity.min}–${checkInLimits.fishQuantity.max} 的整数`); return; }
+      rewards.push({
+        gold: Number(day.gold), relics: Number(day.relics), fragments: Number(day.fragments), statPoints: Number(day.statPoints),
+        chest: day.chestId ? { definitionId: day.chestId, quantity: Number(day.chestQty) } : null,
+        item: day.itemId ? { itemId: day.itemId, quantity: Number(day.itemQty) } : null,
+        fish: day.fishId ? { fishId: day.fishId, quantity: Number(day.fishQty) } : null,
+      });
+    }
+    setCheckInSaving(true);
+    try {
+      const r = await apiPost<any>('/api/admin/daily-check-in', { rewards });
+      setCheckInForm((r.rewards ?? []).map(checkInRewardToForm));
+      toast('每日签到奖励已保存，玩家下次领取即按新配置发放');
+    } catch (e: any) { toast(`保存失败：${e.message}`); }
+    finally { setCheckInSaving(false); }
+  };
+
+  const fillCheckInDefaults = () => {
+    if (!checkInDefaults) return;
+    setCheckInForm(checkInDefaults.map(checkInRewardToForm));
+    toast('已填入默认签到奖励，点击「保存签到奖励」后生效');
+  };
+
+  const fishNeedleLower = fishNeedle.trim().toLocaleLowerCase();
+  const fishOptionsFor = (selectedId: string) => checkInCatalogs.fish.filter((f) => f.id === selectedId || !fishNeedleLower || `${f.name} ${f.id}`.toLocaleLowerCase().includes(fishNeedleLower));
 
   return (
     <div className="admin-panels">
@@ -842,6 +915,61 @@ function AdminEventsTab({ toast, onChanged }: { toast: (s: string) => void; onCh
           达标立即触发 4 小时奥秘涌流；窗口期内可继续溢出捐赠，溢出按「溢出/目标」百分比等比延长涌流（封顶 8 小时），第一轮延长多久第二轮就顺时延后多久（最晚 18:00 开始）。
           奖励（含溢出贡献）在窗口结束时统一结算；未达标轮次窗口结束自动关闭。人机按「人机管理 → 捐赠倍率」参与，达标后按最低倍率继续溢出捐赠。
         </p>
+      </section>
+
+      <section className="admin-panel">
+        <h3>每日签到奖励（7 天循环）</h3>
+        {checkInForm ? (
+          <>
+            <div className="admin-toolbar" style={{ marginBottom: 10 }}>
+              <input style={{ minWidth: 260 }} placeholder="搜索鱼种名称 / ID（过滤所有鱼种下拉）" value={fishNeedle} onChange={(e) => setFishNeedle(e.target.value)} />
+              <button className="primary-button" type="button" disabled={checkInSaving} onClick={saveCheckIn}>{checkInSaving ? '保存中…' : '保存签到奖励'}</button>
+              <button className="secondary-button" type="button" disabled={checkInSaving || !checkInDefaults} onClick={fillCheckInDefaults}>恢复默认</button>
+            </div>
+            <div className="admin-table-wrap">
+              <table className="admin-table">
+                <thead><tr><th>天数</th><th>金币</th><th>遗物</th><th>奥秘碎片</th><th>属性点</th><th>宝箱</th><th>材料</th><th>鱼</th></tr></thead>
+                <tbody>
+                  {checkInForm.map((day, i) => (
+                    <tr key={i}>
+                      <td className="mono" style={{ whiteSpace: 'nowrap' }}>第 {i + 1} 天</td>
+                      <td><input style={{ width: 100 }} value={day.gold} onChange={(e) => updateCheckInDay(i, { gold: e.target.value })} /></td>
+                      <td><input style={{ width: 80 }} value={day.relics} onChange={(e) => updateCheckInDay(i, { relics: e.target.value })} /></td>
+                      <td><input style={{ width: 80 }} value={day.fragments} onChange={(e) => updateCheckInDay(i, { fragments: e.target.value })} /></td>
+                      <td><input style={{ width: 70 }} value={day.statPoints} onChange={(e) => updateCheckInDay(i, { statPoints: e.target.value })} /></td>
+                      <td>
+                        <select value={day.chestId} onChange={(e) => updateCheckInDay(i, { chestId: e.target.value })}>
+                          <option value="">不发放</option>
+                          {checkInCatalogs.chests.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
+                        </select>
+                        {day.chestId && <input style={{ width: 70, marginTop: 4 }} title="宝箱数量" value={day.chestQty} onChange={(e) => updateCheckInDay(i, { chestQty: e.target.value })} />}
+                      </td>
+                      <td>
+                        <select value={day.itemId} onChange={(e) => updateCheckInDay(i, { itemId: e.target.value })}>
+                          <option value="">不发放</option>
+                          {checkInCatalogs.items.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
+                        </select>
+                        {day.itemId && <input style={{ width: 70, marginTop: 4 }} title="材料数量" value={day.itemQty} onChange={(e) => updateCheckInDay(i, { itemQty: e.target.value })} />}
+                      </td>
+                      <td>
+                        <select style={{ maxWidth: 220 }} value={day.fishId} onChange={(e) => updateCheckInDay(i, { fishId: e.target.value })}>
+                          <option value="">不发放</option>
+                          {fishOptionsFor(day.fishId).map((f) => <option key={f.id} value={f.id}>{f.name} · {f.id}</option>)}
+                        </select>
+                        {day.fishId && <input style={{ width: 70, marginTop: 4 }} title="鱼数量" value={day.fishQty} onChange={(e) => updateCheckInDay(i, { fishQty: e.target.value })} />}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+            <p className="muted" style={{ fontSize: 12, marginTop: 8 }}>
+              每天可组合发放金币 / 遗物 / 奥秘碎片 / 属性点 / 宝箱 / 材料 / 鱼，0 或「不发放」即跳过该项。
+              保存后即时生效：玩家签到领取与签到面板展示都读取该配置；断签重置回第 1 天，连续签到按 7 天循环。
+              鱼直接加入背包，不计钓获次数与钓鱼排行榜。
+            </p>
+          </>
+        ) : <span className="muted" role="status">正在加载签到配置…</span>}
       </section>
 
       <section className="admin-panel">

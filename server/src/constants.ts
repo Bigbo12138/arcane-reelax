@@ -23,14 +23,13 @@ export const GEAR_SLOTS = ['head', 'chest', 'legs', 'boots', 'gloves', 'ring', '
 export const EQUIPPED_GEAR_SLOTS = ['head', 'chest', 'legs', 'boots', 'gloves', 'ring_1', 'ring_2', 'amulet', 'charm'];
 export const RING_SLOTS = ['ring_1', 'ring_2'];
 
-export const DAILY_CHECKIN_REWARDS = [
-  { dayIndex: 1, gold: 100000, relics: 50, fragments: 0, chest: null },
-  { dayIndex: 2, gold: 100000, relics: 0, fragments: 10, chest: null },
-  { dayIndex: 3, gold: 0, relics: 0, fragments: 0, chest: { definitionId: 'magic_gear_chest', name: '魔法宝箱', quantity: 1 } },
-  { dayIndex: 4, gold: 0, relics: 200, fragments: 0, chest: null },
-  { dayIndex: 5, gold: 0, relics: 0, fragments: 0, chest: { definitionId: 'mysterious_gear_chest', name: '神话宝箱', quantity: 1 } },
-  { dayIndex: 6, gold: 0, relics: 0, fragments: 25, chest: null },
-  { dayIndex: 7, gold: 0, relics: 0, fragments: 0, chest: { definitionId: 'arcane_gear_chest', name: '奥术宝箱', quantity: 1 } },
+// 道具目录（背包 / 道具市场 / 签到奖励等发放入口共用）
+export const INVENTORY_ITEMS = [
+  { itemId: 'furnace_carbon', name: '炉岩碳', description: '用于魔法石升阶与单槽重随。永烬炉海与回环岁海的神器掉落事件分别产出 10 / 12 份，可在道具市场交易。', definitionVersion: 'v2', imagePath: '/items/furnace-carbon.webp', category: 'material', marketSellerFeeBasisPoints: 1500, openReward: null },
+  { itemId: 'legendary_gear_crystal', name: '传说结晶', description: '分解同档装备获得，用于装备破限与魔法石培养，可在道具市场交易。', definitionVersion: 'v1', imagePath: '/items/legendary-gear-crystal.webp', category: 'material', marketSellerFeeBasisPoints: 1500, openReward: null },
+  { itemId: 'mythic_gear_crystal', name: '神话结晶', description: '分解同档装备获得，用于装备破限与魔法石培养，可在道具市场交易。', definitionVersion: 'v1', imagePath: '/items/mythic-gear-crystal.webp', category: 'material', marketSellerFeeBasisPoints: 1500, openReward: null },
+  { itemId: 'exotic_gear_crystal', name: '奇异结晶', description: '分解同档装备获得，用于装备破限与魔法石培养，可在道具市场交易。', definitionVersion: 'v1', imagePath: '/items/exotic-gear-crystal.webp', category: 'material', marketSellerFeeBasisPoints: 1500, openReward: null },
+  { itemId: 'relic_fragment_gift_box', name: '遗物碎片礼盒', description: '开启后固定获得 800 遗物和 80 奥秘碎片。', definitionVersion: 'v2', imagePath: '/items/relic-fragment-gift-box.webp', category: 'consumable', marketSellerFeeBasisPoints: 1800, openReward: { relics: 800, fragments: 80 } },
 ];
 
 export const MARKET_CONFIG = {
