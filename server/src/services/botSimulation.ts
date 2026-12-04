@@ -11,6 +11,7 @@ import { getWeatherForBiome } from './weather.js';
 import { listBotCaughtFishOnMarket } from './botFishMarket.js';
 import { loadBotConfig, updateBotConfig } from './botConfig.js';
 import { runBotSacrificeDonations } from './botSacrifice.js';
+import { runBotFragmentShopPurchases } from './botFragmentShop.js';
 
 const MAX_PLAYER_LEVEL = 20_000;
 const BOT_EMAIL_DOMAIN = '@bot.reelax.local';
@@ -1290,7 +1291,9 @@ export async function runBotBootstrapAndTick(forceGrowthSync = false) {
     if (config.enabled) {
       await registerBotsForCompetitions(cachedBots);
       await simulateBotFishingTick(cachedBots);
-      await runBotSacrificeDonations([...cachedBots.values()].map((b) => b.playerId));
+      const botIds = [...cachedBots.values()].map((b) => b.playerId);
+      await runBotSacrificeDonations(botIds);
+      await runBotFragmentShopPurchases(botIds);
       lastTickAtIso = new Date().toISOString();
     }
   } catch (err) {
