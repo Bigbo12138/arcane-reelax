@@ -9,7 +9,7 @@ export interface BotConfig {
   /** 市场售卖倍率范围：人机每次挂单在 [min, max] 内随机取倍率；挂单价 = 鱼基础售价 × 稀有度倍率 × 该倍率 */
   marketSellMultiplierMin: number;
   marketSellMultiplierMax: number;
-  /** 捐赠倍率（百分比）：奥术献祭时人机至少捐出资产的该百分比，尽可能捐满目标；资产不足则不捐 */
+  /** 捐赠倍率（百分比）：基数为奥术献祭全服本轮目标，人机捐出目标的该百分比；资产不足最低额则不捐 */
   donationRatePercent: number;
 }
 

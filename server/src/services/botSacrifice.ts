@@ -16,21 +16,6 @@ function chinaDate(d = serverNow()): string {
   return `${china.getUTCFullYear()}-${p(china.getUTCMonth() + 1)}-${p(china.getUTCDate())}`;
 }
 
-/**
- * 人机在窗口内的捐赠时刻（确定性分散）：FNV 哈希 (playerId:roundId) → [0,1)。
- * 捐赠时刻 = 窗口起点 + fraction × 窗口时长。同一人机同一轮次时刻固定，
- * 不同人机均匀散布在整个窗口，使进度平滑增长；无需额外存储。
- */
-export function botDonationSlotFraction(playerId: string, roundId: string): number {
-  let h = 2166136261;
-  const s = `${playerId}:${roundId}`;
-  for (let i = 0; i < s.length; i += 1) {
-    h ^= s.charCodeAt(i);
-    h = Math.imul(h, 16777619);
-  }
-  return (h >>> 0) / 4294967296;
-}
-
 /** 偏移衰减常数：越大偏移越集中在低位。K=45 时非零分支中位偏移≈1.5%、P(>5%|非零)≈9.4%。 */
 export const DONATION_OFFSET_K = 45;
 /** 大多数捐赠保持设定倍率：以此概率直接返回 0 偏移（恰好按设定百分比捐赠）。 */
@@ -53,17 +38,17 @@ export function rollDonationOffsetPercent(ratePercent: number, rng: () => number
 }
 
 /**
- * 人机捐赠额：大多数恰好捐「资产 × 捐赠倍率%」，少数叠加一个小额随机偏移（>5% 的占比 ≤2%，渐近 100%）。
- * 资产不足以产生最低捐赠额（资产×倍率% 向下取整 ≤0）时返回 0（不捐赠）。
- * 不再试图捐满本轮剩余目标——避免 1% 设定却捐出远超比例（如 104%）的情况；
- * 达标后的溢出由「倍率+偏移」自然产生，幅度很小。
+ * 人机捐赠额：基数是「全服本轮献祭目标」，不是人机自身资产。
+ * 大多数恰好捐「目标 × 捐赠倍率%」，少数叠加一个小额随机偏移（>5% 的占比 ≤2%，渐近 100%）。
+ * 资产低于最低捐赠额（目标×倍率% 向下取整）时返回 0（不捐赠）；
+ * 资产够最低额但不足期望额时捐出全部资产。
  */
-export function planBotDonationAmount(assets: number, ratePercent: number, rng: () => number = Math.random): number {
-  if (!Number.isFinite(assets) || assets <= 0 || !Number.isFinite(ratePercent) || ratePercent <= 0) return 0;
-  const minimum = Math.floor((assets * ratePercent) / 100);
-  if (minimum <= 0) return 0;
+export function planBotDonationAmount(roundTarget: number, assets: number, ratePercent: number, rng: () => number = Math.random): number {
+  if (!Number.isFinite(roundTarget) || roundTarget <= 0 || !Number.isFinite(assets) || assets <= 0 || !Number.isFinite(ratePercent) || ratePercent <= 0) return 0;
+  const minimum = Math.floor((roundTarget * ratePercent) / 100);
+  if (minimum <= 0 || assets < minimum) return 0;
   const ratio = Math.min(100, ratePercent + rollDonationOffsetPercent(ratePercent, rng));
-  const amount = Math.floor((assets * ratio) / 100);
+  const amount = Math.floor((roundTarget * ratio) / 100);
   return Math.max(minimum, Math.min(Math.floor(assets), amount));
 }
 
@@ -82,10 +67,10 @@ interface DonationOutcome {
 
 /**
  * 奥术献祭窗口期内，人机按捐赠倍率向当前开放轮次捐赠（每轮每人机只捐一次）：
- * - 捐赠总额 = 资产 × (设定倍率 + 一次性偏移)，偏移分布：80% 为 0、>5% 占比 ≤2%；
- * - 捐赠时刻 = 窗口起点 + 哈希(playerId:roundId) 分散在窗口内，进度平滑增长；
+ * - 捐赠基数 = 全服本轮献祭目标：总额 = 目标 × (设定倍率 + 一次性偏移)，偏移分布：80% 为 0、>5% 占比 ≤2%；
+ * - 窗口开始后的首个 tick 立即捐赠，不做时刻分散——允许一瞬间捐满；
  * - 金币/遗物轮：直接扣减对应资产；鱼获轮：从市场在售挂单中扣减并按稀有度计分；
- * - 资产不够（算不出最低捐赠额）的人机跳过，时刻过后资产补足仍可捐（仍只一次）；
+ * - 资产不够最低捐赠额（目标×倍率%）的人机跳过，之后资产补足仍可捐（仍只一次）；
  * - 达标后窗口期内未捐过的人机仍可捐赠（溢出），溢出按百分比延长奥秘涌流；
  * - 奖励由定时任务在窗口结束时统一结算。
  */
@@ -129,7 +114,7 @@ export async function runBotSacrificeDonations(botPlayerIds: string[]): Promise<
           return { stop: true as const };
         }
 
-        // 每轮只捐一次：本轮已有贡献记录则跳过（排行榜总额 = 资产 × (设定倍率+偏移)）
+        // 每轮只捐一次：本轮已有贡献记录则跳过（排行榜总额 = 全服目标 × (设定倍率+偏移)）
         const already = await tx.select({ id: schema.arcaneSacrificeContributions.id })
           .from(schema.arcaneSacrificeContributions)
           .where(and(
@@ -139,11 +124,6 @@ export async function runBotSacrificeDonations(botPlayerIds: string[]): Promise<
           .limit(1);
         if (already.length) return {};
 
-        // 捐赠时刻在窗口内确定性分散：未到该人机的时刻则等后续 tick
-        const slotMs = bounds.startAt.getTime()
-          + botDonationSlotFraction(playerId, String(round.id)) * (bounds.endAt.getTime() - bounds.startAt.getTime());
-        if (now.getTime() < slotMs) return {};
-
         let value = 0;
         let inputQuantity = 0;
 
@@ -151,7 +131,7 @@ export async function runBotSacrificeDonations(botPlayerIds: string[]): Promise<
           const isGold = round.resource_type === 'gold';
           const assetColumn = isGold ? schema.players.gold : schema.players.relics;
           const playerRow = (await tx.select({ assets: assetColumn }).from(schema.players).where(eq(schema.players.id, playerId)))[0];
-          const amount = planBotDonationAmount(Number(playerRow?.assets ?? 0), cfg.donationRatePercent);
+          const amount = planBotDonationAmount(Number(round.target), Number(playerRow?.assets ?? 0), cfg.donationRatePercent);
           if (amount <= 0) return {};
           const deducted = isGold
             ? await tx.update(schema.players)
@@ -191,10 +171,12 @@ export async function runBotSacrificeDonations(botPlayerIds: string[]): Promise<
             inventoryByRarity[o.rarity] = (inventoryByRarity[o.rarity] ?? 0) + qty;
             assetPoints += qty * (ARCANE_SACRIFICE_FISH_POINTS[o.rarity as keyof typeof ARCANE_SACRIFICE_FISH_POINTS] ?? 0);
           }
-          const minimum = Math.floor((assetPoints * cfg.donationRatePercent) / 100);
-          if (minimum <= 0) return {};
+          // 基数是全服本轮目标（点数）：资产低于最低捐赠额（目标×倍率%）则不捐
+          const roundTarget = Number(round.target);
+          const minimum = Math.floor((roundTarget * cfg.donationRatePercent) / 100);
+          if (minimum <= 0 || assetPoints < minimum) return {};
           const ratio = Math.min(100, cfg.donationRatePercent + rollDonationOffsetPercent(cfg.donationRatePercent));
-          const desired = Math.max(minimum, Math.min(assetPoints, Math.floor((assetPoints * ratio) / 100)));
+          const desired = Math.max(minimum, Math.min(assetPoints, Math.floor((roundTarget * ratio) / 100)));
           const plan = planFishContribution({
             needed: desired,
             maximumContribution: desired,

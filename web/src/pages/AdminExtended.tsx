@@ -545,13 +545,13 @@ export function AdminBotsTab({ toast }: { toast: Toast }) {
               <label>难度倍率（0.1–5）<input style={{ width: 90 }} value={cfgDifficulty} onChange={(e) => setCfgDifficulty(e.target.value)} /></label>
               <label>市场售卖倍率下限（0.1–10）<input style={{ width: 90 }} value={cfgMarketMin} onChange={(e) => setCfgMarketMin(e.target.value)} /></label>
               <label>市场售卖倍率上限（0.1–10）<input style={{ width: 90 }} value={cfgMarketMax} onChange={(e) => setCfgMarketMax(e.target.value)} /></label>
-              <label>捐赠倍率（%，0–100）<input style={{ width: 90 }} value={cfgDonation} onChange={(e) => setCfgDonation(e.target.value)} /></label>
+              <label>捐赠倍率（占全服目标 %，0–100）<input style={{ width: 90 }} value={cfgDonation} onChange={(e) => setCfgDonation(e.target.value)} /></label>
               <button className="primary-button" type="button" disabled={busy} onClick={saveBotConfig}>保存参数</button>
             </div>
             <p className="muted" style={{ fontSize: 12, marginTop: 8 }}>
               难度倍率：缩放人机目标等级与成长上限（1 = 跟随真人主流水平，越大人机越强，下次成长同步生效）。
               市场售卖倍率：人机每次挂单在「下限–上限」范围内随机取倍率，挂单价 = 鱼基础售价 × 稀有度倍率 × 该值（上下限相同即固定倍率）。
-              捐赠倍率：奥术献祭窗口期内，人机尽可能捐满本轮目标，至少捐出资产的该百分比（默认 1%）；资产不足则不捐。鱼获轮消耗人机在市场挂单的鱼。
+              捐赠倍率：基数为奥术献祭全服本轮目标。窗口开始后人机立即捐赠（每轮一次），每台捐出目标的该百分比（默认 1%），允许一瞬间捐满；资产不足最低额则不捐。鱼获轮消耗人机在市场挂单的鱼。
             </p>
           </section>
         </>

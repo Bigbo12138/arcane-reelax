@@ -87,8 +87,7 @@ vi.mock('../db/client.js', () => {
 import { runBotSacrificeDonations } from './botSacrifice.js';
 import { SURGE_BASE_DURATION_MS } from './sacrificeWindow.js';
 
-// 2026-12-04 10:55 北京时间 = 02:55Z（第一轮窗口 10:00–11:00 内，
-// 且晚于 p1:r1 的分散捐赠时刻 ≈10:49、p2:r1 ≈10:34）
+// 2026-12-04 10:55 北京时间 = 02:55Z（第一轮窗口 10:00–11:00 内）
 const WITHIN_WINDOW = new Date('2026-12-04T02:55:00Z');
 const AFTER_WINDOW = new Date('2026-12-04T03:30:00Z');
 
@@ -125,9 +124,8 @@ describe('runBotSacrificeDonations flow', () => {
     expect(res.roundCompleted).toBe(true);
     expect(h.state.inserts).toHaveLength(1);
     expect(h.state.inserts[0]).toMatchObject({ roundId: 'r1', playerId: 'p1', resourceType: 'gold' });
-    // 新逻辑：捐「1%」（此随机源偏移为 0）而非捐满剩余目标（50_000）
-    expect(h.state.inserts[0].amount).toBeGreaterThanOrEqual(10_000);
-    expect(h.state.inserts[0].amount).toBeLessThan(50_000);
+    // 基数是全服目标：100_000 × 1%（此随机源偏移为 0）= 1_000，而非资产的 1%
+    expect(h.state.inserts[0].amount).toBe(1_000);
     expect(h.state.inserts[0].inputQuantity).toBe(h.state.inserts[0].amount);
     expect(h.state.surgeUpdates).toHaveLength(1);
     expect(h.state.surgeUpdates[0].completedAt.toISOString()).toBe(WITHIN_WINDOW.toISOString());
@@ -136,12 +134,11 @@ describe('runBotSacrificeDonations flow', () => {
   });
 
   it('gold round: partial donation keeps round open without surge', async () => {
-    h.state.assets = 10_000; // 资产不足剩余目标 → 仅捐比例+偏移
+    h.state.assets = 10_000; // 资产够最低额（目标 100_000 × 1% = 1_000）→ 捐目标的 1%
     h.state.newProgress = 60_000;
     const res = await runBotSacrificeDonations(['p1']);
     expect(res.roundCompleted).toBe(false);
-    expect(h.state.inserts[0].amount).toBeGreaterThanOrEqual(100);
-    expect(h.state.inserts[0].amount).toBeLessThanOrEqual(10_000);
+    expect(h.state.inserts[0].amount).toBe(1_000);
     expect(h.state.surgeUpdates).toHaveLength(0);
   });
 
@@ -152,7 +149,7 @@ describe('runBotSacrificeDonations flow', () => {
     h.state.newProgress = 110_000; // 溢出 10%
     const res = await runBotSacrificeDonations(['p1']);
     expect(res.donatedBots).toBe(1);
-    expect(h.state.inserts[0].amount).toBeGreaterThanOrEqual(10_000); // 1_000_000 × 1%（此随机源偏移为 0）
+    expect(h.state.inserts[0].amount).toBe(1_000); // 全服目标 100_000 × 1%（此随机源偏移为 0）
     expect(h.state.surgeUpdates).toHaveLength(1);
     expect(h.state.surgeUpdates[0].completedAt.getTime()).toBe(completedAt.getTime()); // 不重置达标时间
     expect(h.state.surgeUpdates[0].effectEndsAt.getTime()).toBe(completedAt.getTime() + SURGE_BASE_DURATION_MS * 1.1);
@@ -183,7 +180,7 @@ describe('runBotSacrificeDonations flow', () => {
     expect(h.state.inserts).toHaveLength(0);
   });
 
-  it('negative: assets below minimum (99 gold at 1%) → skip', async () => {
+  it('negative: assets below minimum (99 gold < 目标 100_000 × 1% = 1_000) → skip', async () => {
     h.state.assets = 99;
     const res = await runBotSacrificeDonations(['p1']);
     expect(res.donatedBots).toBe(0);
@@ -212,18 +209,27 @@ describe('runBotSacrificeDonations flow', () => {
   it('fish round: consumes market sell orders and scores by rarity', async () => {
     h.state.round = { id: 'r2', resource_type: 'fish', target: 100_000, progress: 0, round_number: 1, completed_at: null };
     h.state.orders = [
-      { orderId: 'o1', fishId: 'f1', rarity: 'common', remaining: 500, createdAt: new Date() },
+      { orderId: 'o1', fishId: 'f1', rarity: 'common', remaining: 1_000, createdAt: new Date() },
     ];
     h.state.orderRemainingAfter = 0;
-    h.state.newProgress = 500;
+    h.state.newProgress = 1_000;
     const res = await runBotSacrificeDonations(['p1']);
     expect(res.donatedBots).toBe(1);
     expect(h.state.inserts[0]).toMatchObject({ roundId: 'r2', resourceType: 'fish' });
-    // 500 普通鱼资产 × 1%（此随机源偏移为 0）= 5 点，而非全捐 500
-    expect(h.state.inserts[0].amount).toBeGreaterThanOrEqual(5);
-    expect(h.state.inserts[0].amount).toBeLessThanOrEqual(500);
-    expect(h.state.inserts[0].inputQuantity).toBe(h.state.inserts[0].amount);
+    // 全服目标 100_000 点 × 1%（此随机源偏移为 0）= 1_000 点 = 1_000 条普通鱼
+    expect(h.state.inserts[0].amount).toBe(1_000);
+    expect(h.state.inserts[0].inputQuantity).toBe(1_000);
     expect(h.state.cancellations).toHaveLength(1); // 挂单扣空后取消
+  });
+
+  it('negative fish round: asset points below target-based minimum (500 < 1000) → skip', async () => {
+    h.state.round = { id: 'r2', resource_type: 'fish', target: 100_000, progress: 0, round_number: 1, completed_at: null };
+    h.state.orders = [
+      { orderId: 'o1', fishId: 'f1', rarity: 'common', remaining: 500, createdAt: new Date() },
+    ];
+    const res = await runBotSacrificeDonations(['p1']);
+    expect(res.donatedBots).toBe(0);
+    expect(h.state.inserts).toHaveLength(0);
   });
 
   it('negative fish round: no market orders (资产不够) → skip', async () => {
@@ -241,7 +247,7 @@ describe('runBotSacrificeDonations flow', () => {
 
     vi.setSystemTime(new Date('2026-12-04T06:10:00Z')); // 14:10 → 顺延窗口尚未开始（轮次不应开放，但即使开放也不接受）
     // 窗口结束判定只看 end；开始由 jobs 控制。这里验证结束边界：
-    vi.setSystemTime(new Date('2026-12-04T07:20:00Z')); // 15:20 → 无顺延本应结束，顺延后仍在窗口内（且已过 p1:r2 捐赠时刻 ≈15:12）
+    vi.setSystemTime(new Date('2026-12-04T07:20:00Z')); // 15:20 → 无顺延本应结束，顺延后仍在窗口内
     const res = await runBotSacrificeDonations(['p1']);
     expect(res.donatedBots).toBe(1);
 
@@ -269,10 +275,10 @@ describe('runBotSacrificeDonations flow', () => {
     expect(h.state.inserts).toHaveLength(1); // 仍只有第一笔
   });
 
-  it('before the dispersed slot time → wait for a later tick (no donation yet)', async () => {
-    vi.setSystemTime(new Date('2026-12-04T02:00:00Z')); // 窗口起点，p1:r1 时刻 ≈02:49 尚未到
-    const res = await runBotSacrificeDonations(['p1']);
-    expect(res.donatedBots).toBe(0);
-    expect(h.state.inserts).toHaveLength(0);
+  it('donates immediately at window start — no dispersed slot timing (允许瞬间捐满)', async () => {
+    vi.setSystemTime(new Date('2026-12-04T02:00:00Z')); // 窗口起点 10:00，首个 tick 立即捐赠
+    const res = await runBotSacrificeDonations(['p1', 'p2']);
+    expect(res.donatedBots).toBe(2);
+    expect(h.state.inserts).toHaveLength(2);
   });
 });

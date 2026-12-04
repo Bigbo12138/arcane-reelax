@@ -58,33 +58,41 @@ describe('planBotDonationAmount', () => {
   const zeroRng = () => 0; // 第一次 0 < 0.8 → 偏移 0
   const nonzeroMidRng = seqRng(0.9, 0.5); // 非零分支，t=ln2 → offset≈99·0.693/45.693≈1.50
 
+  it('base is the server-wide round target, not bot assets (全服目标 1% 回归)', () => {
+    // 目标 100_000 × 1% = 1_000，即使资产高达 1_000_000 也只捐 1_000
+    expect(planBotDonationAmount(100_000, 1_000_000, 1, zeroRng)).toBe(1_000);
+    expect(planBotDonationAmount(1_000_000, 10_000_000, 1, zeroRng)).toBe(10_000);
+  });
+
   it('most donations stay exactly at the configured percent (0 偏移)', () => {
-    expect(planBotDonationAmount(1_000_000, 1, zeroRng)).toBe(10_000);
-    expect(planBotDonationAmount(10_000, 5, zeroRng)).toBe(500);
+    expect(planBotDonationAmount(1_000_000, 10_000_000, 1, zeroRng)).toBe(10_000);
+    expect(planBotDonationAmount(10_000, 1_000_000, 5, zeroRng)).toBe(500);
   });
 
   it('nonzero branch adds only a small offset, not the whole remaining target', () => {
     // 1% of 1,000,000 = 10,000 minimum; offset≈1.50% → ratio≈2.50% → ≈25,016
-    const amount = planBotDonationAmount(1_000_000, 1, nonzeroMidRng);
+    const amount = planBotDonationAmount(1_000_000, 10_000_000, 1, nonzeroMidRng);
     expect(amount).toBeGreaterThanOrEqual(10_000);
     expect(amount).toBeLessThan(30_000); // 远小于旧逻辑的「捐满剩余」
   });
 
   it('never exceeds total assets even with a large offset', () => {
     const highRng = () => 1 - 1e-9; // 第一次≈1≥0.8 → 非零；第二次≈1 → 大偏移
-    const amount = planBotDonationAmount(10_000, 1, highRng);
-    expect(amount).toBeLessThanOrEqual(10_000);
-    expect(amount).toBeGreaterThanOrEqual(100);
+    const amount = planBotDonationAmount(1_000_000, 25_000, 1, highRng);
+    expect(amount).toBeLessThanOrEqual(25_000);
+    expect(amount).toBeGreaterThanOrEqual(10_000);
   });
 
-  it('skips when assets cannot produce the minimum donation (资产不够不捐)', () => {
-    expect(planBotDonationAmount(99, 1, nonzeroMidRng)).toBe(0);
-    expect(planBotDonationAmount(0, 1, zeroRng)).toBe(0);
+  it('skips when assets are below the target-based minimum (资产不够不捐)', () => {
+    // 目标 1_000_000 × 1% = 10_000 最低额
+    expect(planBotDonationAmount(1_000_000, 9_999, 1, zeroRng)).toBe(0);
+    expect(planBotDonationAmount(1_000_000, 0, 1, zeroRng)).toBe(0);
   });
 
-  it('skips when rate is 0 or assets invalid', () => {
-    expect(planBotDonationAmount(10_000, 0, zeroRng)).toBe(0);
-    expect(planBotDonationAmount(NaN, 1, zeroRng)).toBe(0);
+  it('skips when rate is 0 or inputs invalid', () => {
+    expect(planBotDonationAmount(1_000_000, 10_000, 0, zeroRng)).toBe(0);
+    expect(planBotDonationAmount(1_000_000, NaN, 1, zeroRng)).toBe(0);
+    expect(planBotDonationAmount(0, 10_000, 1, zeroRng)).toBe(0);
   });
 });
 
