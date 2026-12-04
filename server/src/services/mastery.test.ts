@@ -3,6 +3,7 @@ import {
   MASTERY_RARITIES,
   computeMasteryRequiredQuantity,
   computeCurrentStageMasteryFishIds,
+  selectActiveMasteryTargets,
   type MasteryLockTargetInput,
 } from './mastery.js';
 
@@ -84,5 +85,40 @@ describe('computeCurrentStageMasteryFishIds', () => {
     for (const r of MASTERY_RARITIES) {
       expect(locked.has(`b_001_${r}_fish_1`)).toBe(true);
     }
+  });
+});
+
+describe('selectActiveMasteryTargets', () => {
+  const row = (biomeId: string, rarity: string, levelIndex: number) => ({
+    id: `${biomeId}_${rarity}_lv${levelIndex}`, biomeId, rarity, levelIndex,
+  });
+
+  it('advances past a completed target even when its maxLevel is 5 (周赛商店「还需0条」回归)', () => {
+    // 种子行 maxLevel 默认 5，但每行只代表 1 级；completedLevel=1 即完成，必须跳到 lv1
+    const targets = [row('b_001', 'common', 0), row('b_001', 'common', 1), row('b_001', 'common', 2)];
+    const completed = new Map([['b_001_common_lv0', 1]]);
+    const active = selectActiveMasteryTargets(targets, completed);
+    expect(active.map((t) => t.id)).toEqual(['b_001_common_lv1']);
+  });
+
+  it('keeps the first incomplete target when nothing is completed', () => {
+    const targets = [row('b_001', 'common', 0), row('b_001', 'common', 1)];
+    expect(selectActiveMasteryTargets(targets, new Map()).map((t) => t.id)).toEqual(['b_001_common_lv0']);
+  });
+
+  it('selects one active target per biome × rarity and sorts unsorted input', () => {
+    const targets = [
+      row('b_002', 'rare', 1), row('b_001', 'common', 1),
+      row('b_001', 'common', 0), row('b_002', 'rare', 0),
+    ];
+    const completed = new Map([['b_001_common_lv0', 1], ['b_002_rare_lv0', 1]]);
+    const active = selectActiveMasteryTargets(targets, completed);
+    expect(active.map((t) => t.id)).toEqual(['b_001_common_lv1', 'b_002_rare_lv1']);
+  });
+
+  it('drops a biome × rarity whose every target is completed', () => {
+    const targets = [row('b_001', 'common', 0), row('b_001', 'common', 1)];
+    const completed = new Map([['b_001_common_lv0', 1], ['b_001_common_lv1', 1]]);
+    expect(selectActiveMasteryTargets(targets, completed)).toEqual([]);
   });
 });

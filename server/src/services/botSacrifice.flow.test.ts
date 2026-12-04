@@ -92,7 +92,7 @@ const AFTER_WINDOW = new Date('2026-12-04T03:30:00Z');
 beforeEach(() => {
   vi.useFakeTimers();
   vi.setSystemTime(WITHIN_WINDOW);
-  // 固定随机源使捐赠偏移可预测：u=0.5 → 偏移≈1.13%（rate=1 时 ratio≈2.13%）
+  // 固定随机源：Math.random=0.5 → 偏移第一次抽样 0.5<0.8 → 偏移 0，捐赠恰好为设定倍率（1%）
   vi.spyOn(Math, 'random').mockReturnValue(0.5);
   h.state.settings = { enabled: true, donationRatePercent: 1, windowHours: 1 };
   h.state.round = { id: 'r1', resource_type: 'gold', target: 100_000, progress: 50_000, round_number: 1, completed_at: null };
@@ -121,7 +121,7 @@ describe('runBotSacrificeDonations flow', () => {
     expect(res.roundCompleted).toBe(true);
     expect(h.state.inserts).toHaveLength(1);
     expect(h.state.inserts[0]).toMatchObject({ roundId: 'r1', playerId: 'p1', resourceType: 'gold' });
-    // 新逻辑：捐「1% + 小额偏移」而非捐满剩余目标（50_000）
+    // 新逻辑：捐「1%」（此随机源偏移为 0）而非捐满剩余目标（50_000）
     expect(h.state.inserts[0].amount).toBeGreaterThanOrEqual(10_000);
     expect(h.state.inserts[0].amount).toBeLessThan(50_000);
     expect(h.state.inserts[0].inputQuantity).toBe(h.state.inserts[0].amount);
@@ -148,7 +148,7 @@ describe('runBotSacrificeDonations flow', () => {
     h.state.newProgress = 110_000; // 溢出 10%
     const res = await runBotSacrificeDonations(['p1']);
     expect(res.donatedBots).toBe(1);
-    expect(h.state.inserts[0].amount).toBeGreaterThanOrEqual(10_000); // 1_000_000 × 1% 起，叠加小额偏移
+    expect(h.state.inserts[0].amount).toBeGreaterThanOrEqual(10_000); // 1_000_000 × 1%（此随机源偏移为 0）
     expect(h.state.surgeUpdates).toHaveLength(1);
     expect(h.state.surgeUpdates[0].completedAt.getTime()).toBe(completedAt.getTime()); // 不重置达标时间
     expect(h.state.surgeUpdates[0].effectEndsAt.getTime()).toBe(completedAt.getTime() + SURGE_BASE_DURATION_MS * 1.1);
@@ -215,7 +215,7 @@ describe('runBotSacrificeDonations flow', () => {
     const res = await runBotSacrificeDonations(['p1']);
     expect(res.donatedBots).toBe(1);
     expect(h.state.inserts[0]).toMatchObject({ roundId: 'r2', resourceType: 'fish' });
-    // 500 普通鱼资产 × (1%+偏移) ≈ 10 点，而非全捐 500
+    // 500 普通鱼资产 × 1%（此随机源偏移为 0）= 5 点，而非全捐 500
     expect(h.state.inserts[0].amount).toBeGreaterThanOrEqual(5);
     expect(h.state.inserts[0].amount).toBeLessThanOrEqual(500);
     expect(h.state.inserts[0].inputQuantity).toBe(h.state.inserts[0].amount);

@@ -919,7 +919,9 @@ function AdminEventsTab({ toast, onChanged, testUnlock }: { toast: (s: string) =
     const content = await apiGet<any>('/api/admin/content/overview').catch(() => null);
     if (content?.fish) setCheckInCatalogs((prev) => ({ ...prev, fish: content.fish }));
   };
-  useEffect(() => { loadBuffs(); loadSacrificeWindow(); loadCheckIn(); loadTestClock(); }, []);
+  useEffect(() => { loadBuffs(); loadSacrificeWindow(); loadCheckIn(); }, []);
+  // 测试时钟状态仅在解锁后读取（锁定时整段隐藏，不发请求）
+  useEffect(() => { if (testUnlock.unlocked) loadTestClock(); }, [testUnlock.unlocked]);
 
   const saveSacrificeWindow = async () => {
     const hours = Number(windowHours);
@@ -1008,33 +1010,29 @@ function AdminEventsTab({ toast, onChanged, testUnlock }: { toast: (s: string) =
         </p>
       </section>
 
-      <section className="admin-panel">
-        <h3>测试模式 · 服务器时间 {testUnlock.unlocked ? <span style={{ color: 'var(--reed)', fontSize: 13 }}>🔓 已解锁</span> : <span style={{ color: 'var(--danger, #c0392b)', fontSize: 13 }}>🔒 已锁定</span>}</h3>
-        {!testUnlock.unlocked && (
-          <p className="operation-error" style={{ fontSize: 13 }}>
-            测试模式已锁定。会改写全服比赛 / 献祭 / 周赛日程，需先在右上角输入后台账号密码并确认风险后才能使用。
-            <button className="danger-button" type="button" style={{ marginLeft: 8 }} onClick={testUnlock.requestUnlock}>解锁测试模式</button>
+      {testUnlock.unlocked && (
+        <section className="admin-panel">
+          <h3>测试模式 · 服务器时间 <span style={{ color: 'var(--reed)', fontSize: 13 }}>🔓 已解锁</span></h3>
+          <div className="admin-toolbar" style={{ flexWrap: 'wrap', gap: 8 }}>
+            <label>时（0–23）<input style={{ width: 70 }} value={tcHour} onChange={(e) => setTcHour(e.target.value)} /></label>
+            <label>分（0–59）<input style={{ width: 70 }} value={tcMinute} onChange={(e) => setTcMinute(e.target.value)} /></label>
+            <label>天偏移（-30–30）<input style={{ width: 80 }} value={tcDayOffset} onChange={(e) => setTcDayOffset(e.target.value)} /></label>
+            <button className="primary-button" type="button" disabled={tcBusy} onClick={setServerTime}>设定服务器时间</button>
+            <label>快进天数（-60–60）<input style={{ width: 80 }} value={tcSkipDays} onChange={(e) => setTcSkipDays(e.target.value)} /></label>
+            <button className="secondary-button" type="button" disabled={tcBusy} onClick={skipDays}>快进 X 天</button>
+            <button className="danger-button" type="button" disabled={tcBusy} onClick={resetClock}>复位真实时间</button>
+          </div>
+          <p className="muted" style={{ fontSize: 12, marginTop: 8 }}>
+            {testClock
+              ? `当前服务器时间：${fmtCnDateTime(testClock.serverTime)} · 真实时间：${fmtCnDateTime(testClock.realTime)} · 偏移 ${(testClock.offsetMs / 3600000).toFixed(2)} 小时${testClock.enabled ? '（测试时钟生效中）' : '（真实时间）'}`
+              : '读取测试时钟状态…'}
           </p>
-        )}
-        <div className="admin-toolbar" style={{ flexWrap: 'wrap', gap: 8 }}>
-          <label>时（0–23）<input style={{ width: 70 }} value={tcHour} disabled={!testUnlock.unlocked} onChange={(e) => setTcHour(e.target.value)} /></label>
-          <label>分（0–59）<input style={{ width: 70 }} value={tcMinute} disabled={!testUnlock.unlocked} onChange={(e) => setTcMinute(e.target.value)} /></label>
-          <label>天偏移（-30–30）<input style={{ width: 80 }} value={tcDayOffset} disabled={!testUnlock.unlocked} onChange={(e) => setTcDayOffset(e.target.value)} /></label>
-          <button className="primary-button" type="button" disabled={tcBusy || !testUnlock.unlocked} onClick={setServerTime}>设定服务器时间</button>
-          <label>快进天数（-60–60）<input style={{ width: 80 }} value={tcSkipDays} disabled={!testUnlock.unlocked} onChange={(e) => setTcSkipDays(e.target.value)} /></label>
-          <button className="secondary-button" type="button" disabled={tcBusy || !testUnlock.unlocked} onClick={skipDays}>快进 X 天</button>
-          <button className="danger-button" type="button" disabled={tcBusy || !testUnlock.unlocked} onClick={resetClock}>复位真实时间</button>
-        </div>
-        <p className="muted" style={{ fontSize: 12, marginTop: 8 }}>
-          {testClock
-            ? `当前服务器时间：${fmtCnDateTime(testClock.serverTime)} · 真实时间：${fmtCnDateTime(testClock.realTime)} · 偏移 ${(testClock.offsetMs / 3600000).toFixed(2)} 小时${testClock.enabled ? '（测试时钟生效中）' : '（真实时间）'}`
-            : '读取测试时钟状态…'}
-        </p>
-        <p className="muted" style={{ fontSize: 12, marginTop: 4 }}>
-          仅作用于比赛 / 奥术献祭 / 周赛 / 任务等时间驱动逻辑（天气、市场、会话仍走真实时间）。设定时间或快进后会立即触发比赛激活、结算与日程刷新。
-          例如设为 10:00 可立即开启 10 点档比赛；快进 1 天可结算当前比赛并刷新后续日程。测试完成请点「复位真实时间」。
-        </p>
-      </section>
+          <p className="muted" style={{ fontSize: 12, marginTop: 4 }}>
+            仅作用于比赛 / 奥术献祭 / 周赛 / 任务等时间驱动逻辑（天气、市场、会话仍走真实时间）。设定时间或快进后会立即触发比赛激活、结算与日程刷新。
+            例如设为 10:00 可立即开启 10 点档比赛；快进 1 天可结算当前比赛并刷新后续日程。测试完成请点「复位真实时间」。
+          </p>
+        </section>
+      )}
 
       <section className="admin-panel">
         <h3>每日签到奖励（7 天循环）</h3>

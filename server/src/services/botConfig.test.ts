@@ -53,66 +53,87 @@ describe('pickMarketSellMultiplier', () => {
 });
 
 describe('planBotDonationAmount', () => {
-  // 固定 rng 使偏移可预测：u=0.5 → t=ln2≈0.693 → offset=maxOffset·0.693/(0.693+60)
-  const midRng = () => 0.5;
+  // 偏移现在抽两次随机数：第一次 <0.8 → 0 偏移（恰好按设定倍率）；第二次驱动指数分布。
+  const seqRng = (...vals: number[]) => { let i = 0; return () => vals[i++ % vals.length]; };
+  const zeroRng = () => 0; // 第一次 0 < 0.8 → 偏移 0
+  const nonzeroMidRng = seqRng(0.9, 0.5); // 非零分支，t=ln2 → offset≈99·0.693/45.693≈1.50
 
-  it('donates roughly the configured percent plus a small offset, not the whole remaining target', () => {
-    // 1% of 1,000,000 = 10,000 minimum; offset≈99·0.0114≈1.13% → ratio≈2.13% → ≈21,300
-    const amount = planBotDonationAmount(1_000_000, 1, midRng);
+  it('most donations stay exactly at the configured percent (0 偏移)', () => {
+    expect(planBotDonationAmount(1_000_000, 1, zeroRng)).toBe(10_000);
+    expect(planBotDonationAmount(10_000, 5, zeroRng)).toBe(500);
+  });
+
+  it('nonzero branch adds only a small offset, not the whole remaining target', () => {
+    // 1% of 1,000,000 = 10,000 minimum; offset≈1.50% → ratio≈2.50% → ≈25,016
+    const amount = planBotDonationAmount(1_000_000, 1, nonzeroMidRng);
     expect(amount).toBeGreaterThanOrEqual(10_000);
     expect(amount).toBeLessThan(30_000); // 远小于旧逻辑的「捐满剩余」
   });
 
   it('never exceeds total assets even with a large offset', () => {
-    const highRng = () => 1 - 1e-9; // t 很大 → offset 渐近 maxOffset
+    const highRng = () => 1 - 1e-9; // 第一次≈1≥0.8 → 非零；第二次≈1 → 大偏移
     const amount = planBotDonationAmount(10_000, 1, highRng);
     expect(amount).toBeLessThanOrEqual(10_000);
     expect(amount).toBeGreaterThanOrEqual(100);
   });
 
-  it('always pays at least the configured minimum when assets suffice', () => {
-    const zeroRng = () => 0; // offset=0 → 恰好最低比例
-    expect(planBotDonationAmount(10_000, 1, zeroRng)).toBe(100);
-    expect(planBotDonationAmount(10_000, 5, zeroRng)).toBe(500);
-  });
-
   it('skips when assets cannot produce the minimum donation (资产不够不捐)', () => {
-    expect(planBotDonationAmount(99, 1, midRng)).toBe(0);
-    expect(planBotDonationAmount(0, 1, midRng)).toBe(0);
+    expect(planBotDonationAmount(99, 1, nonzeroMidRng)).toBe(0);
+    expect(planBotDonationAmount(0, 1, zeroRng)).toBe(0);
   });
 
   it('skips when rate is 0 or assets invalid', () => {
-    expect(planBotDonationAmount(10_000, 0, midRng)).toBe(0);
-    expect(planBotDonationAmount(NaN, 1, midRng)).toBe(0);
+    expect(planBotDonationAmount(10_000, 0, zeroRng)).toBe(0);
+    expect(planBotDonationAmount(NaN, 1, zeroRng)).toBe(0);
   });
 });
 
 describe('rollDonationOffsetPercent', () => {
+  const seqRng = (...vals: number[]) => { let i = 0; return () => vals[i++ % vals.length]; };
+  // 确定性 LCG（Numerical Recipes），保证两次抽样独立、结果可复现
+  const lcg = (start: number) => { let seed = start; return () => { seed = (seed * 1664525 + 1013904223) >>> 0; return seed / 4294967296; }; };
+
   it('stays within [0, 100-rate) and never reaches the cap', () => {
-    for (const u of [0, 0.5, 0.9, 0.99, 1 - 1e-9]) {
-      const off = rollDonationOffsetPercent(1, () => u);
+    for (const second of [0, 0.5, 0.9, 0.99, 1 - 1e-9]) {
+      const off = rollDonationOffsetPercent(1, seqRng(0.9, second));
       expect(off).toBeGreaterThanOrEqual(0);
       expect(off).toBeLessThan(99);
     }
   });
 
-  it('is monotonic increasing in the random draw (越往上越难)', () => {
-    const a = rollDonationOffsetPercent(1, () => 0.5);
-    const b = rollDonationOffsetPercent(1, () => 0.9);
-    const c = rollDonationOffsetPercent(1, () => 0.99);
+  it('returns 0 for the zero-branch (first draw < 0.8) — 大多保持设定值', () => {
+    expect(rollDonationOffsetPercent(1, seqRng(0.0, 0.99))).toBe(0);
+    expect(rollDonationOffsetPercent(1, seqRng(0.79, 0.99))).toBe(0);
+  });
+
+  it('is monotonic increasing in the second draw (越往上越难)', () => {
+    const a = rollDonationOffsetPercent(1, seqRng(0.9, 0.5));
+    const b = rollDonationOffsetPercent(1, seqRng(0.9, 0.9));
+    const c = rollDonationOffsetPercent(1, seqRng(0.9, 0.99));
     expect(a).toBeLessThan(b);
     expect(b).toBeLessThan(c);
   });
 
-  it('keeps the normal case within 5% for the vast majority of draws', () => {
-    let over5 = 0;
-    const N = 20_000;
+  it('keeps P(offset>5%) ≤ 2% and ~80% exact-zero across many draws (rate=1)', () => {
+    const rng = lcg(123456789);
+    const N = 100_000;
+    let over5 = 0, zero = 0;
     for (let i = 0; i < N; i++) {
-      // 均匀分布样本
-      const off = rollDonationOffsetPercent(1, () => (i + 0.5) / N);
+      const off = rollDonationOffsetPercent(1, rng);
       if (off > 5) over5++;
+      if (off === 0) zero++;
     }
-    expect(over5 / N).toBeLessThan(0.06); // 常态 ≤5%
+    expect(over5 / N).toBeLessThanOrEqual(0.02); // 超过设定值 5% 的捐赠很少（≤2%）
+    expect(zero / N).toBeGreaterThan(0.78);
+    expect(zero / N).toBeLessThan(0.82);
+  });
+
+  it('worst-case rate→0 still keeps P(offset>5%) ≤ 2%', () => {
+    const rng = lcg(987654321);
+    const N = 100_000;
+    let over5 = 0;
+    for (let i = 0; i < N; i++) if (rollDonationOffsetPercent(0, rng) > 5) over5++;
+    expect(over5 / N).toBeLessThanOrEqual(0.02);
   });
 
   it('returns 0 when rate already at 100 (no headroom)', () => {

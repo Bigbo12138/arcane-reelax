@@ -12,7 +12,7 @@ import { parseOffsetCursor, paginateSlice, finalizePage } from '../util/paginati
 import { chinaDate } from './auth.js';
 import { serverNow } from '../services/testClock.js';
 import { withPlayerLock } from '../services/playerLock.js';
-import { ensureNextMasteryTarget, recomputePlayerBiomeMastery } from '../services/mastery.js';
+import { ensureNextMasteryTarget, recomputePlayerBiomeMastery, selectActiveMasteryTargets } from '../services/mastery.js';
 import { invalidateArcaneSurgeWeatherCache } from '../services/weather.js';
 import { ARCANE_SACRIFICE_FISH_POINTS, contributionCapacity } from '../services/routeAssistantSacrifice.js';
 import { loadSacrificeWindowHours, extensionFromRounds, roundWindowExpired, roundWindowBounds, surgeEndsAtForProgress } from '../services/sacrificeWindow.js';
@@ -2492,23 +2492,21 @@ async function weeklyShopState(playerId: string) {
       voucherCount: vouchers[rarity] ?? 0,
     });
   }
-  const seen = new Set<string>();
+  const completedLevelMap = new Map(progressRows.map((row) => [row.targetId, Number(row.completedLevel ?? 0)]));
+  const activeTargets = selectActiveMasteryTargets(targets, completedLevelMap);
   const masteryTargets: any[] = [];
-  for (const target of targets) {
-    const key = `${target.biomeId}:${target.rarity}`;
-    if (seen.has(key)) continue;
-    const progress = progressMap.get(target.id);
-    if ((progress?.completedLevel ?? 0) >= target.maxLevel) continue;
-    seen.add(key);
+  for (const target of activeTargets) {
     const fish = fishMap.get(target.fishId);
     if (!fish) continue;
+    const progress = progressMap.get(target.id);
     const contributedQuantity = Number(progress?.contributedQuantity ?? 0);
+    const requiredQuantity = Number(target.requiredQuantity);
     masteryTargets.push({
       biomeId: target.biomeId, biomeName: biomeMap.get(target.biomeId)?.name ?? target.biomeId,
       rarity: target.rarity, rarityName: RARITY_NAMES[target.rarity] ?? target.rarity,
-      targetLevel: (progress?.completedLevel ?? 0) + 1,
+      targetLevel: Number(target.levelIndex ?? 0) + 1,
       fish: { id: fish.id, name: fish.name, imagePath: fish.imagePath },
-      requiredQuantity: Number(target.requiredQuantity), contributedQuantity, remainingQuantity: Math.max(0, Number(target.requiredQuantity) - contributedQuantity),
+      requiredQuantity, contributedQuantity, remainingQuantity: Math.max(0, requiredQuantity - contributedQuantity),
     });
   }
   const previousEnd = new Date(Date.parse(window.resetsAt) - 7 * 86400_000).toISOString();

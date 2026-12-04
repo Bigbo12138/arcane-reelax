@@ -105,6 +105,38 @@ export function computeMasteryBonusBasisPoints(rarity: string): number {
   return rarity === 'mythic' || rarity === 'exotic' || rarity === 'arcane' ? 100 : 50;
 }
 
+export interface ActiveMasteryTargetInput {
+  id: string;
+  biomeId: string;
+  rarity: string;
+  levelIndex: number;
+}
+
+/**
+ * 选出每个「地图 × 稀有度」当前正在进行的专精目标（第一个未完成的目标行）。
+ * 每个目标行代表 1 级：completedLevel ≥ 1 即完成，应跳到下一 levelIndex 的目标。
+ * 与 progression.buildMasteryState 的 activeTarget 判定一致——不能用 target.maxLevel
+ * （种子行默认 5）判断完成，否则已完成目标会以「还需 0 条」滞留显示、不刷新到下一级。
+ */
+export function selectActiveMasteryTargets<T extends ActiveMasteryTargetInput>(
+  targets: T[],
+  completedLevelByTargetId: Map<string, number>,
+): T[] {
+  const sorted = [...targets].sort(
+    (a, b) => a.biomeId.localeCompare(b.biomeId) || a.levelIndex - b.levelIndex,
+  );
+  const seen = new Set<string>();
+  const active: T[] = [];
+  for (const target of sorted) {
+    const key = `${target.biomeId}:${target.rarity}`;
+    if (seen.has(key)) continue;
+    if ((completedLevelByTargetId.get(target.id) ?? 0) >= 1) continue;
+    seen.add(key);
+    active.push(target);
+  }
+  return active;
+}
+
 /**
  * Ensure the mastery_targets row for (biomeId, rarity, nextLevelIndex) exists in DB.
  * Dynamically generates uncapped levels beyond the seeded lv0..lv4 rows on demand.

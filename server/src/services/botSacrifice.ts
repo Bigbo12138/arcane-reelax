@@ -16,25 +16,29 @@ function chinaDate(d = serverNow()): string {
   return `${china.getUTCFullYear()}-${p(china.getUTCMonth() + 1)}-${p(china.getUTCDate())}`;
 }
 
-/** 偏移量衰减常数：越大偏移越集中在低位。K=60 时中位偏移≈1.1%、P(>5%)≈4%、P(>10%)≈0.1%。 */
-export const DONATION_OFFSET_K = 60;
+/** 偏移衰减常数：越大偏移越集中在低位。K=45 时非零分支中位偏移≈1.5%、P(>5%|非零)≈9.4%。 */
+export const DONATION_OFFSET_K = 45;
+/** 大多数捐赠保持设定倍率：以此概率直接返回 0 偏移（恰好按设定百分比捐赠）。 */
+export const DONATION_OFFSET_ZERO_PROBABILITY = 0.8;
 
 /**
  * 捐赠偏移量（百分点）：在基础捐赠倍率之上额外多捐的比例。
- * 常态不超过 5%，数值越大概率急剧衰减，无限趋近但永不达到上限 (100 - rate)。
- * 映射 offset = maxOffset · t/(t+K)，其中 t = -ln(1-u) 服从 Exp(1)：
- * t/(t+K) ∈ [0,1) 且随 t 单调递增、上界 1，故 offset 渐近 maxOffset 而不可达。
+ * - 80% 的捐赠偏移为 0，恰好按设定倍率捐赠（大多保持设定值）；
+ * - 其余 20% 叠加一个小额偏移：offset = maxOffset · t/(t+K)，t = -ln(1-u) ~ Exp(1)。
+ *   t/(t+K) ∈ [0,1) 单调递增、上界 1，故 offset 渐近 maxOffset=(100-rate) 而永不可达。
+ * 综合分布下 P(偏移>5%) ≤ 2%（最坏 rate→0 时约 1.87%），超过设定值 5% 的捐赠很少。
  */
 export function rollDonationOffsetPercent(ratePercent: number, rng: () => number = Math.random): number {
   const maxOffset = Math.max(0, 100 - Math.max(0, Number.isFinite(ratePercent) ? ratePercent : 0));
   if (maxOffset <= 0) return 0;
+  if (rng() < DONATION_OFFSET_ZERO_PROBABILITY) return 0;
   const u = Math.min(1 - 1e-12, Math.max(0, rng()));
   const t = -Math.log(1 - u);
   return maxOffset * (t / (t + DONATION_OFFSET_K));
 }
 
 /**
- * 人机捐赠额：仅捐「资产 × 捐赠倍率%」并叠加一个小额随机偏移（常态 ≤5%，渐近 100%）。
+ * 人机捐赠额：大多数恰好捐「资产 × 捐赠倍率%」，少数叠加一个小额随机偏移（>5% 的占比 ≤2%，渐近 100%）。
  * 资产不足以产生最低捐赠额（资产×倍率% 向下取整 ≤0）时返回 0（不捐赠）。
  * 不再试图捐满本轮剩余目标——避免 1% 设定却捐出远超比例（如 104%）的情况；
  * 达标后的溢出由「倍率+偏移」自然产生，幅度很小。

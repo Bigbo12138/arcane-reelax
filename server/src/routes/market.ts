@@ -1612,7 +1612,7 @@ async function incompleteMasteryFishIds(playerId: string): Promise<Set<string>> 
   const needed = new Set<string>();
   for (const target of targets) {
     const progress = progressMap.get(target.id);
-    if ((progress?.completedLevel ?? 0) >= Number(target.maxLevel ?? 1)) continue;
+    if ((progress?.completedLevel ?? 0) >= 1) continue;
     needed.add(target.fishId);
   }
   return needed;
