@@ -162,6 +162,39 @@ export function personalGroupForPlayer(
   return candidates[Math.floor(Math.random() * candidates.length)]!;
 }
 
+export interface PersonalGroupEntry {
+  regId: string;
+  playerId: string;
+  groupId: string | null;
+  level: number;
+  reincarnationRound: number;
+}
+
+/**
+ * 进行中个人赛的「新星组超龄晋升」：已报名新星组的玩家若等级 ≥ 2000 或已转生，
+ * 就不再符合新星组资格，应按实际资格晋升到上级组，使比赛地图（计分）与显示一致。
+ * 只晋升不再合格的新星组玩家，不打乱已在上级组的玩家排名。
+ */
+export function planRookiePromotions(
+  entries: PersonalGroupEntry[],
+  upperGroups: readonly string[] = PERSONAL_UPPER_GROUP_IDS,
+): Array<{ regId: string; groupId: string }> {
+  const pool = upperGroups.length > 0 ? upperGroups : PERSONAL_UPPER_GROUP_IDS;
+  const groupCounts: Record<string, number> = {};
+  for (const g of pool) groupCounts[g] = entries.filter((e) => e.groupId === g).length;
+  const updates: Array<{ regId: string; groupId: string }> = [];
+  for (const e of entries) {
+    if (e.groupId !== 'rookie') continue;
+    if (e.reincarnationRound === 0 && e.level < 2000) continue;
+    const target = personalGroupForPlayer(e.level, e.reincarnationRound, groupCounts, pool);
+    if (target !== 'rookie' && target !== e.groupId) {
+      updates.push({ regId: e.regId, groupId: target });
+      groupCounts[target] = (groupCounts[target] ?? 0) + 1;
+    }
+  }
+  return updates;
+}
+
 export function personalMedalForRank(rank: number): string {
   if (rank === 1) return 'diamond';
   if (rank <= 3) return 'platinum';

@@ -10,6 +10,7 @@ import {
   GUILD_TOP_MEMBERS_CAP,
   PERSONAL_UPPER_GROUP_IDS,
   pickRandomTargetsForBiome,
+  planRookiePromotions,
   TournamentGroupConfig,
 } from './tournamentScoring.js';
 import { startBotSimulation } from './botSimulation.js';
@@ -174,6 +175,53 @@ async function rebalancePersonalTournamentGroups(
   }
   if (updates.length > 0) {
     console.log('[job] rebalanced personal tournament groups', { tournamentId, updated: updates.length, upperPool });
+  }
+}
+
+// 进行中个人赛：把不再符合新星组资格（等级 ≥ 2000 或已转生）的报名玩家晋升到上级组，
+// 保证实际比赛地图（计分）与地图页/赛事面板显示一致。只在每分钟 tick 做定向晋升，不打乱上级组排名。
+async function promoteActivePersonalTournaments() {
+  const active = await db.select({ id: schema.tournaments.id, groupConfigs: schema.tournaments.groupConfigs })
+    .from(schema.tournaments)
+    .where(sql`${schema.tournaments.type} = 'personal' AND ${schema.tournaments.status} = 'active' AND ${schema.tournaments.endAt} > now()`);
+  for (const t of active) {
+    const configs = t.groupConfigs as Record<string, TournamentGroupConfig> | null;
+    const availableUpper = configs
+      ? PERSONAL_UPPER_GROUP_IDS.filter((id) => Boolean(configs[id]))
+      : [...PERSONAL_UPPER_GROUP_IDS];
+    const upperPool = availableUpper.length > 0 ? availableUpper : ['wave', 'tide'];
+
+    const rows = await db.select({
+      regId: schema.tournamentRegistrations.id,
+      playerId: schema.tournamentRegistrations.playerId,
+      groupId: schema.tournamentRegistrations.groupId,
+      level: schema.players.level,
+    })
+      .from(schema.tournamentRegistrations)
+      .innerJoin(schema.players, eq(schema.players.id, schema.tournamentRegistrations.playerId))
+      .where(eq(schema.tournamentRegistrations.tournamentId, t.id));
+    const rookieIds = rows.filter((r) => r.groupId === 'rookie').map((r) => r.playerId);
+    if (!rookieIds.length) continue;
+    const reincRows = await db.select({ playerId: schema.playerReincarnations.playerId, round: schema.playerReincarnations.round })
+      .from(schema.playerReincarnations)
+      .where(inArray(schema.playerReincarnations.playerId, rookieIds));
+    const reincMap = new Map(reincRows.map((r) => [r.playerId, Number(r.round ?? 0)]));
+    const entries = rows.map((r) => ({
+      regId: r.regId,
+      playerId: r.playerId,
+      groupId: r.groupId,
+      level: Number(r.level ?? 1),
+      reincarnationRound: reincMap.get(r.playerId) ?? 0,
+    }));
+    const updates = planRookiePromotions(entries, upperPool);
+    for (const u of updates) {
+      await db.update(schema.tournamentRegistrations)
+        .set({ groupId: u.groupId })
+        .where(eq(schema.tournamentRegistrations.id, u.regId));
+    }
+    if (updates.length > 0) {
+      console.log('[job] promoted overleveled rookies to upper groups', { tournamentId: t.id, promoted: updates.length });
+    }
   }
 }
 
@@ -586,6 +634,10 @@ export function startScheduledJobs() {
       await finalizeEndedTournaments();
       await cancelMissedTournaments();
     } catch (e) { console.error('[job] tournament error', e); }
+    // 进行中个人赛：新星组玩家等级超出后晋升到实际组，保证比赛地图与显示一致
+    try {
+      await promoteActivePersonalTournaments();
+    } catch (e) { console.error('[job] rookie promotion error', e); }
     // 每分钟检查献祭窗口：窗口结束及时结算、第二轮准点（14:00+顺延）开启
     try {
       await rotateEvents();
