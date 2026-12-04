@@ -94,6 +94,34 @@ export function resolveGroupConfigs(t: {
   };
 }
 
+/**
+ * 玩家视角的比赛地图：t.biomeId 只是主地图（个人赛上级组 / 公会赛图一），
+ * 实际参赛地图取决于玩家所在分组（个人赛新星组、公会赛图二等）。
+ * 地图页比赛标记、航线助手等展示必须用这里的返回值，而不是 t.biomeId。
+ */
+export function competitionDisplayBiomeId(
+  t: { type?: string; biomeId: string; targets?: TournamentTarget[]; groupConfigs?: Record<string, TournamentGroupConfig> | null },
+  input: {
+    personalRegistration?: { groupId?: string | null } | null;
+    reincarnationRound: number;
+    playerLevel: number;
+    guildRegistrations?: Array<{ groupId?: string | null }>;
+  },
+): string {
+  const configs = resolveGroupConfigs(t as any);
+  if (t.type === 'personal') {
+    const groupId = input.personalRegistration?.groupId
+      ?? (input.reincarnationRound === 0 && input.playerLevel < 2000 ? 'rookie' : 'wave');
+    return configs[groupId]?.biomeId ?? t.biomeId;
+  }
+  if (t.type === 'guild') {
+    const regs = input.guildRegistrations ?? [];
+    const primaryReg = regs.find((r) => r.groupId?.endsWith('-a')) ?? regs[0];
+    if (primaryReg?.groupId) return configs[primaryReg.groupId]?.biomeId ?? t.biomeId;
+  }
+  return t.biomeId;
+}
+
 export function pickRandomTargetsForBiome(
   biomeFish: Array<{ id: string; rarity: string }>,
   excludeFishIds?: Set<string>,

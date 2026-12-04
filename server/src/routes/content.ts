@@ -16,6 +16,7 @@ import { withPlayerLock } from '../services/playerLock.js';
 import { settleAllRunsTx, buildFishingState, summarizeSettlement, startFishingRunTx } from './fishing.js';
 import { syncAchievementProgress } from '../services/achievements.js';
 import { computeRareFishHardPity, loadPityReductionPercent, loadPlayerPityState } from '../services/rareFishPity.js';
+import { competitionDisplayBiomeId } from '../services/tournamentScoring.js';
 
 let bootstrapCache: { expiresAt: number; json: string; gz: Buffer; etag: string } | null = null;
 
@@ -145,12 +146,31 @@ export async function registerContentRoutes(app: FastifyInstance) {
 
   app.get('/api/biomes', async (req, reply) => {
     const player = await requireAuth(req, reply);
-    const [biomes, playerBiomes, activeTournaments, guildMembership] = await Promise.all([
+    const [biomes, playerBiomes, activeTournaments, guildMembership, myTournamentRegs, reincRows] = await Promise.all([
       db.select().from(schema.biomes).orderBy(schema.biomes.orderIndex),
       db.select().from(schema.playerBiomes).where(eq(schema.playerBiomes.playerId, player.id)),
       db.select().from(schema.tournaments).where(eq(schema.tournaments.status, 'active')),
       db.select().from(schema.guildMembers).where(eq(schema.guildMembers.playerId, player.id)),
+      db.select().from(schema.tournamentRegistrations).where(eq(schema.tournamentRegistrations.playerId, player.id)),
+      db.select().from(schema.playerReincarnations).where(eq(schema.playerReincarnations.playerId, player.id)),
     ]);
+
+    // 比赛标记必须落在玩家实际参赛的分组地图上：
+    // t.biomeId 只是主地图（个人赛上级组/公会赛图一），新星组或公会赛图二可能完全不同。
+    const reincRound = Number(reincRows[0]?.round ?? 0);
+    const myGuildId = guildMembership[0]?.guildId ?? null;
+    const guildRegs = myGuildId
+      ? await db.select().from(schema.tournamentRegistrations).where(eq(schema.tournamentRegistrations.guildId, myGuildId))
+      : [];
+    const competitionBiomeById = new Map<string, string>();
+    for (const t of activeTournaments) {
+      competitionBiomeById.set(t.id, competitionDisplayBiomeId(t as any, {
+        personalRegistration: myTournamentRegs.find((r) => r.tournamentId === t.id) ?? null,
+        reincarnationRound: reincRound,
+        playerLevel: player.level,
+        guildRegistrations: guildRegs.filter((r) => r.tournamentId === t.id),
+      }));
+    }
 
     const now = new Date();
     const guildBoostMap = new Map<string, typeof schema.guildBoosts.$inferSelect>();
@@ -183,7 +203,7 @@ export async function registerContentRoutes(app: FastifyInstance) {
       const pb = playerBiomeMap.get(b.id);
       const unlocked = b.id === 'b_001' || (pb?.isUnlocked ?? false);
       const { weather, startedAt, endsAt } = await getWeatherForBiome(b.id);
-      const activeComp = activeTournaments.filter((t) => t.biomeId === b.id);
+      const activeComp = activeTournaments.filter((t) => (competitionBiomeById.get(t.id) ?? t.biomeId) === b.id);
       const activeBoost = guildBoostMap.get(b.id);
       out.push({
         id: b.id,
