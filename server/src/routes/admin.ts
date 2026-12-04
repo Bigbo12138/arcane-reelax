@@ -73,6 +73,34 @@ async function requireAdmin(req: any, reply: any) {
   return true;
 }
 
+// ===== 测试模式二次确认锁 =====
+// 测试时钟会改写全服比赛/献祭/周赛日程，风险高：即便已登录后台，也需再次输入账号密码解锁，
+// 解锁令牌短期有效（30 分钟），所有测试时钟写操作都必须携带有效令牌。
+const TEST_UNLOCK_MS = 30 * 60 * 1000;
+function testUnlockToken(): { token: string; expiresAt: number } {
+  const expiresAt = Date.now() + TEST_UNLOCK_MS;
+  const payload = Buffer.from(JSON.stringify({ scope: 'test-clock', exp: expiresAt })).toString('base64url');
+  return { token: payload + '.' + sign(payload), expiresAt };
+}
+function verifyTestUnlock(token: string): boolean {
+  const at = token.indexOf('.');
+  if (at < 1) return false;
+  const payload = token.slice(0, at);
+  if (!safeEqual(token.slice(at + 1), sign(payload))) return false;
+  try {
+    const parsed = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as { scope: string; exp: number };
+    return parsed.scope === 'test-clock' && Number.isFinite(parsed.exp) && parsed.exp > Date.now();
+  } catch {
+    return false;
+  }
+}
+function requireTestUnlock(req: any) {
+  const raw = (req.body as any)?.unlockToken ?? req.headers?.['x-test-unlock'];
+  if (!raw || !verifyTestUnlock(String(raw))) {
+    throw new AppError('TEST_LOCKED', '测试模式已锁定，请先在后台右上角输入账号密码解锁。', 403);
+  }
+}
+
 async function audit(actor: string, action: string, targetType: string, targetId: string | null, details: Record<string, unknown> = {}) {
   await db.insert(schema.adminAuditLogs).values({ actor, action, targetType, targetId, details });
 }
@@ -653,9 +681,35 @@ export async function registerAdminRoutes(app: FastifyInstance) {
     return getTestClockState();
   });
 
+  // 解锁测试模式：再次校验后台账号密码，签发短期解锁令牌（30 分钟）
+  app.post('/api/admin/test-clock/unlock', async (req, reply) => {
+    await requireAdmin(req, reply);
+    const body = z.object({ username: z.string().max(64), password: z.string().max(256) }).parse(req.body as any);
+    if (!ADMIN_PASSWORD) {
+      throw new AppError('ADMIN_NOT_CONFIGURED', '尚未配置管理员密码，请设置 ADMIN_PASSWORD 后重启服务。', 503);
+    }
+    const key = loginAttemptKey(req, body.username);
+    const current = loginAttempts.get(key);
+    if (current && current.resetAt > Date.now() && current.count >= 5) {
+      throw new AppError('ADMIN_RATE_LIMITED', '尝试过于频繁，请 10 分钟后再试。', 429);
+    }
+    const ok = body.username === ADMIN_USERNAME && safeEqual(body.password, ADMIN_PASSWORD);
+    if (!ok) {
+      if (!current || current.resetAt <= Date.now()) loginAttempts.set(key, { count: 1, resetAt: Date.now() + 10 * 60_000 });
+      else current.count++;
+      await audit(body.username.slice(0, 64), 'test-clock.unlock_failed', 'system', 'test-clock', { ip: req.ip });
+      throw new AppError('ADMIN_INVALID_CREDENTIALS', '管理员账号或密码不正确。');
+    }
+    loginAttempts.delete(key);
+    const { token, expiresAt } = testUnlockToken();
+    await audit(ADMIN_USERNAME, 'test-clock.unlock', 'system', 'test-clock', { ip: req.ip });
+    return { success: true, unlockToken: token, expiresAt };
+  });
+
   // 把服务器时间设定到「今天（可加 dayOffset 天）的指定北京时间时刻」，并立即触发比赛激活/结算/刷新
   app.post('/api/admin/test-clock/set-time', async (req, reply) => {
     await requireAdmin(req, reply);
+    requireTestUnlock(req);
     const body = z.object({
       hour: z.number().int().min(0).max(23),
       minute: z.number().int().min(0).max(59).default(0),
@@ -673,6 +727,7 @@ export async function registerAdminRoutes(app: FastifyInstance) {
   // 快进（或回退）X 天，并立即结算当前比赛、刷新后续日程
   app.post('/api/admin/test-clock/skip-days', async (req, reply) => {
     await requireAdmin(req, reply);
+    requireTestUnlock(req);
     const body = z.object({ days: z.number().min(-60).max(60) }).parse(req.body as any);
     const offsetMs = await skipTestClockDays(body.days);
     await runTestClockTick(true);
@@ -683,6 +738,7 @@ export async function registerAdminRoutes(app: FastifyInstance) {
   // 复位到真实时间
   app.post('/api/admin/test-clock/reset', async (req, reply) => {
     await requireAdmin(req, reply);
+    requireTestUnlock(req);
     const offsetMs = await resetTestClock();
     await runTestClockTick(true);
     await audit(ADMIN_USERNAME, 'test-clock.reset', 'system', 'test-clock', { offsetMs });

@@ -72,6 +72,27 @@ export default function AdminPage() {
   const [logs, setLogs] = useState<any>(null);
   const [notice, setNotice] = useState('');
 
+  // 测试模式二次确认锁：令牌短期有效，写操作必须携带
+  const [tcToken, setTcToken] = useState<string | null>(null);
+  const [tcTokenExp, setTcTokenExp] = useState(0);
+  const [tcModal, setTcModal] = useState(false);
+  const [tcUser, setTcUser] = useState('');
+  const [tcPass, setTcPass] = useState('');
+  const [tcUnlockBusy, setTcUnlockBusy] = useState(false);
+  const [tcUnlockErr, setTcUnlockErr] = useState('');
+  const testUnlocked = !!tcToken && tcTokenExp > Date.now();
+  const requestTestUnlock = () => { setTcUnlockErr(''); setTcModal(true); };
+  const submitTestUnlock = async () => {
+    setTcUnlockBusy(true); setTcUnlockErr('');
+    try {
+      const r = await apiPost<any>('/api/admin/test-clock/unlock', { username: tcUser, password: tcPass });
+      setTcToken(r.unlockToken); setTcTokenExp(Number(r.expiresAt) || 0);
+      setTcModal(false); setTcPass('');
+      toast('测试模式已解锁（30 分钟内有效）');
+    } catch (e: any) { setTcUnlockErr(e.message ?? '解锁失败'); }
+    finally { setTcUnlockBusy(false); }
+  };
+
   const [allGold, setAllGold] = useState('');
   const [allRelics, setAllRelics] = useState('');
   const [allFragments, setAllFragments] = useState('');
@@ -128,11 +149,39 @@ export default function AdminPage() {
     <div className="standard-page admin-page" style={{ maxWidth: 1280 }}>
       <header className="page-heading">
         <div><h1>管理后台</h1><p>玩家管理 · 资源与道具发放 · CDK · 事件与增益 · 白名单与审计</p></div>
-        <div style={{ display: 'flex', gap: 8 }}>
+        <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+          <button
+            className={testUnlocked ? 'secondary-button' : 'danger-button'}
+            type="button"
+            title={testUnlocked ? '测试模式已解锁，点击可重新锁定' : '测试模式已锁定，点击输入账号密码解锁'}
+            onClick={() => { if (testUnlocked) { setTcToken(null); setTcTokenExp(0); toast('测试模式已重新锁定'); } else requestTestUnlock(); }}
+          >{testUnlocked ? '🔓 测试模式已解锁' : '🔒 测试模式已锁定'}</button>
           <button className="secondary-button" type="button" onClick={refresh}>刷新</button>
           <button className="secondary-button" type="button" onClick={async () => { await apiPost('/api/admin/logout', {}); setLoggedIn(false); }}>退出管理</button>
         </div>
       </header>
+      {tcModal && (
+        <div style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.55)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 1000 }}>
+          <div style={{ background: 'var(--panel, #fff)', color: 'var(--ink, #111)', border: '1px solid var(--border)', borderRadius: 6, padding: 24, maxWidth: 440, width: '90%' }}>
+            <h3 style={{ marginTop: 0 }}>⚠️ 解锁测试模式</h3>
+            <p className="operation-error" style={{ fontSize: 13, lineHeight: 1.6 }}>
+              测试模式会改写<b>全服</b>比赛 / 奥术献祭 / 周赛 / 任务的时间与日程，可能影响所有在线玩家。
+              请仅在测试服使用，操作完成后务必「复位真实时间」。继续前需再次输入后台账号密码确认。
+            </p>
+            <label style={{ display: 'block', marginTop: 10 }}>管理员账号
+              <input style={{ width: '100%', marginTop: 6, border: '1px solid var(--border)', borderRadius: 3, padding: '8px 10px' }} value={tcUser} onChange={(e) => setTcUser(e.target.value)} />
+            </label>
+            <label style={{ display: 'block', marginTop: 10 }}>密码
+              <input type="password" style={{ width: '100%', marginTop: 6, border: '1px solid var(--border)', borderRadius: 3, padding: '8px 10px' }} value={tcPass} onChange={(e) => setTcPass(e.target.value)} />
+            </label>
+            {tcUnlockErr && <p className="operation-error">{tcUnlockErr}</p>}
+            <div style={{ display: 'flex', gap: 8, marginTop: 16, justifyContent: 'flex-end' }}>
+              <button className="secondary-button" type="button" disabled={tcUnlockBusy} onClick={() => setTcModal(false)}>取消</button>
+              <button className="danger-button" type="button" disabled={tcUnlockBusy || !tcUser || !tcPass} onClick={submitTestUnlock}>{tcUnlockBusy ? '验证中…' : '我已了解风险，确认解锁'}</button>
+            </div>
+          </div>
+        </div>
+      )}
       {notice && <div className="operation-error" style={{ color: 'var(--reed)' }}>{notice}</div>}
 
       <div className="segmented-control admin-tabs">
@@ -220,7 +269,7 @@ export default function AdminPage() {
 
       {tab === 'bots' && <AdminBotsTab toast={toast} />}
       {tab === 'cdk' && <AdminCdkTab cdks={cdks} toast={toast} onChanged={refresh} />}
-      {tab === 'events' && <AdminEventsTab toast={toast} onChanged={refresh} />}
+      {tab === 'events' && <AdminEventsTab toast={toast} onChanged={refresh} testUnlock={{ token: tcToken, unlocked: testUnlocked, requestUnlock: requestTestUnlock }} />}
       {tab === 'content' && <AdminContentTab toast={toast} />}
 
       {tab === 'announcements' && <AdminAnnouncementsTab toast={toast} />}
@@ -776,8 +825,14 @@ function AdminCdkTab({ cdks, toast, onChanged }: { cdks: any[]; toast: (s: strin
 
 type CheckInDayForm = {
   gold: string; relics: string; fragments: string; statPoints: string; artifactLevels: string;
-  chestId: string; chestQty: string; itemId: string; itemQty: string; fishId: string; fishQty: string;
+  chestId: string; chestQty: string; itemId: string; itemQty: string; fishRarity: string; fishQty: string;
 };
+
+const CHECKIN_RARITY_OPTIONS = [
+  { id: 'common', name: '普通' }, { id: 'uncommon', name: '罕见' }, { id: 'fine', name: '精良' },
+  { id: 'rare', name: '稀有' }, { id: 'epic', name: '史诗' }, { id: 'legendary', name: '传说' },
+  { id: 'mythic', name: '神话' }, { id: 'exotic', name: '奇异' }, { id: 'arcane', name: '奥秘' },
+];
 
 function checkInRewardToForm(reward: any): CheckInDayForm {
   return {
@@ -785,11 +840,11 @@ function checkInRewardToForm(reward: any): CheckInDayForm {
     artifactLevels: String(reward.artifactLevels ?? 0),
     chestId: reward.chest?.definitionId ?? '', chestQty: String(reward.chest?.quantity ?? 1),
     itemId: reward.item?.itemId ?? '', itemQty: String(reward.item?.quantity ?? 1),
-    fishId: reward.fish?.fishId ?? '', fishQty: String(reward.fish?.quantity ?? 1),
+    fishRarity: reward.fish?.rarity ?? '', fishQty: String(reward.fish?.quantity ?? 1),
   };
 }
 
-function AdminEventsTab({ toast, onChanged }: { toast: (s: string) => void; onChanged: () => void }) {
+function AdminEventsTab({ toast, onChanged, testUnlock }: { toast: (s: string) => void; onChanged: () => void; testUnlock: { token: string | null; unlocked: boolean; requestUnlock: () => void } }) {
   const [resourceType, setResourceType] = useState('fish');
   const [target, setTarget] = useState('1000000');
   const [weatherId, setWeatherId] = useState('arcane_surge');
@@ -807,7 +862,6 @@ function AdminEventsTab({ toast, onChanged }: { toast: (s: string) => void; onCh
   const [checkInLimits, setCheckInLimits] = useState<any>(null);
   const [checkInDefaults, setCheckInDefaults] = useState<any[] | null>(null);
   const [checkInSaving, setCheckInSaving] = useState(false);
-  const [fishNeedle, setFishNeedle] = useState('');
   const [testClock, setTestClock] = useState<any>(null);
   const [tcHour, setTcHour] = useState('10');
   const [tcMinute, setTcMinute] = useState('0');
@@ -820,13 +874,17 @@ function AdminEventsTab({ toast, onChanged }: { toast: (s: string) => void; onCh
     if (r) setTestClock(r);
   };
   const applyTestClock = async (path: string, body: any, okMsg: string) => {
+    if (!testUnlock.unlocked || !testUnlock.token) { toast('测试模式已锁定，请先在右上角解锁'); testUnlock.requestUnlock(); return; }
     setTcBusy(true);
     try {
-      const r = await apiPost<any>(path, body);
+      const r = await apiPost<any>(path, { ...body, unlockToken: testUnlock.token });
       setTestClock(r);
       toast(okMsg);
       onChanged();
-    } catch (e: any) { toast(`操作失败：${e.message}`); }
+    } catch (e: any) {
+      if (e.code === 'TEST_LOCKED') { toast('测试模式已锁定或解锁已过期，请重新解锁'); testUnlock.requestUnlock(); }
+      else toast(`操作失败：${e.message}`);
+    }
     finally { setTcBusy(false); }
   };
   const setServerTime = () => {
@@ -891,12 +949,12 @@ function AdminEventsTab({ toast, onChanged }: { toast: (s: string) => void; onCh
       if (!intIn(day.artifactLevels, checkInLimits.artifactLevels.min, checkInLimits.artifactLevels.max)) { toast(`${label}神器等级需为 ${checkInLimits.artifactLevels.min}–${checkInLimits.artifactLevels.max} 的整数`); return; }
       if (day.chestId && !intIn(day.chestQty, checkInLimits.chestQuantity.min, checkInLimits.chestQuantity.max)) { toast(`${label}宝箱数量需为 ${checkInLimits.chestQuantity.min}–${checkInLimits.chestQuantity.max} 的整数`); return; }
       if (day.itemId && !intIn(day.itemQty, checkInLimits.itemQuantity.min, checkInLimits.itemQuantity.max)) { toast(`${label}材料数量需为 ${checkInLimits.itemQuantity.min}–${checkInLimits.itemQuantity.max} 的整数`); return; }
-      if (day.fishId && !intIn(day.fishQty, checkInLimits.fishQuantity.min, checkInLimits.fishQuantity.max)) { toast(`${label}鱼数量需为 ${checkInLimits.fishQuantity.min}–${checkInLimits.fishQuantity.max} 的整数`); return; }
+      if (day.fishRarity && !intIn(day.fishQty, checkInLimits.fishQuantity.min, checkInLimits.fishQuantity.max)) { toast(`${label}兑换券数量需为 ${checkInLimits.fishQuantity.min}–${checkInLimits.fishQuantity.max} 的整数`); return; }
       rewards.push({
         gold: Number(day.gold), relics: Number(day.relics), fragments: Number(day.fragments), statPoints: Number(day.statPoints), artifactLevels: Number(day.artifactLevels),
         chest: day.chestId ? { definitionId: day.chestId, quantity: Number(day.chestQty) } : null,
         item: day.itemId ? { itemId: day.itemId, quantity: Number(day.itemQty) } : null,
-        fish: day.fishId ? { fishId: day.fishId, quantity: Number(day.fishQty) } : null,
+        fish: day.fishRarity ? { rarity: day.fishRarity, quantity: Number(day.fishQty) } : null,
       });
     }
     setCheckInSaving(true);
@@ -913,9 +971,6 @@ function AdminEventsTab({ toast, onChanged }: { toast: (s: string) => void; onCh
     setCheckInForm(checkInDefaults.map(checkInRewardToForm));
     toast('已填入默认签到奖励，点击「保存签到奖励」后生效');
   };
-
-  const fishNeedleLower = fishNeedle.trim().toLocaleLowerCase();
-  const fishOptionsFor = (selectedId: string) => checkInCatalogs.fish.filter((f) => f.id === selectedId || !fishNeedleLower || `${f.name} ${f.id}`.toLocaleLowerCase().includes(fishNeedleLower));
 
   return (
     <div className="admin-panels">
@@ -954,15 +1009,21 @@ function AdminEventsTab({ toast, onChanged }: { toast: (s: string) => void; onCh
       </section>
 
       <section className="admin-panel">
-        <h3>测试模式 · 服务器时间</h3>
+        <h3>测试模式 · 服务器时间 {testUnlock.unlocked ? <span style={{ color: 'var(--reed)', fontSize: 13 }}>🔓 已解锁</span> : <span style={{ color: 'var(--danger, #c0392b)', fontSize: 13 }}>🔒 已锁定</span>}</h3>
+        {!testUnlock.unlocked && (
+          <p className="operation-error" style={{ fontSize: 13 }}>
+            测试模式已锁定。会改写全服比赛 / 献祭 / 周赛日程，需先在右上角输入后台账号密码并确认风险后才能使用。
+            <button className="danger-button" type="button" style={{ marginLeft: 8 }} onClick={testUnlock.requestUnlock}>解锁测试模式</button>
+          </p>
+        )}
         <div className="admin-toolbar" style={{ flexWrap: 'wrap', gap: 8 }}>
-          <label>时（0–23）<input style={{ width: 70 }} value={tcHour} onChange={(e) => setTcHour(e.target.value)} /></label>
-          <label>分（0–59）<input style={{ width: 70 }} value={tcMinute} onChange={(e) => setTcMinute(e.target.value)} /></label>
-          <label>天偏移（-30–30）<input style={{ width: 80 }} value={tcDayOffset} onChange={(e) => setTcDayOffset(e.target.value)} /></label>
-          <button className="primary-button" type="button" disabled={tcBusy} onClick={setServerTime}>设定服务器时间</button>
-          <label>快进天数（-60–60）<input style={{ width: 80 }} value={tcSkipDays} onChange={(e) => setTcSkipDays(e.target.value)} /></label>
-          <button className="secondary-button" type="button" disabled={tcBusy} onClick={skipDays}>快进 X 天</button>
-          <button className="danger-button" type="button" disabled={tcBusy} onClick={resetClock}>复位真实时间</button>
+          <label>时（0–23）<input style={{ width: 70 }} value={tcHour} disabled={!testUnlock.unlocked} onChange={(e) => setTcHour(e.target.value)} /></label>
+          <label>分（0–59）<input style={{ width: 70 }} value={tcMinute} disabled={!testUnlock.unlocked} onChange={(e) => setTcMinute(e.target.value)} /></label>
+          <label>天偏移（-30–30）<input style={{ width: 80 }} value={tcDayOffset} disabled={!testUnlock.unlocked} onChange={(e) => setTcDayOffset(e.target.value)} /></label>
+          <button className="primary-button" type="button" disabled={tcBusy || !testUnlock.unlocked} onClick={setServerTime}>设定服务器时间</button>
+          <label>快进天数（-60–60）<input style={{ width: 80 }} value={tcSkipDays} disabled={!testUnlock.unlocked} onChange={(e) => setTcSkipDays(e.target.value)} /></label>
+          <button className="secondary-button" type="button" disabled={tcBusy || !testUnlock.unlocked} onClick={skipDays}>快进 X 天</button>
+          <button className="danger-button" type="button" disabled={tcBusy || !testUnlock.unlocked} onClick={resetClock}>复位真实时间</button>
         </div>
         <p className="muted" style={{ fontSize: 12, marginTop: 8 }}>
           {testClock
@@ -980,13 +1041,12 @@ function AdminEventsTab({ toast, onChanged }: { toast: (s: string) => void; onCh
         {checkInForm ? (
           <>
             <div className="admin-toolbar" style={{ marginBottom: 10 }}>
-              <input style={{ minWidth: 260 }} placeholder="搜索鱼种名称 / ID（过滤所有鱼种下拉）" value={fishNeedle} onChange={(e) => setFishNeedle(e.target.value)} />
               <button className="primary-button" type="button" disabled={checkInSaving} onClick={saveCheckIn}>{checkInSaving ? '保存中…' : '保存签到奖励'}</button>
               <button className="secondary-button" type="button" disabled={checkInSaving || !checkInDefaults} onClick={fillCheckInDefaults}>恢复默认</button>
             </div>
             <div className="admin-table-wrap">
               <table className="admin-table">
-                <thead><tr><th>天数</th><th>金币</th><th>遗物</th><th>奥秘碎片</th><th>属性点</th><th>神器等级</th><th>宝箱</th><th>材料</th><th>鱼</th></tr></thead>
+                <thead><tr><th>天数</th><th>金币</th><th>遗物</th><th>奥秘碎片</th><th>属性点</th><th>神器等级</th><th>宝箱</th><th>材料</th><th>鱼兑换券</th></tr></thead>
                 <tbody>
                   {checkInForm.map((day, i) => (
                     <tr key={i}>
@@ -1011,11 +1071,11 @@ function AdminEventsTab({ toast, onChanged }: { toast: (s: string) => void; onCh
                         {day.itemId && <input style={{ width: 70, marginTop: 4 }} title="材料数量" value={day.itemQty} onChange={(e) => updateCheckInDay(i, { itemQty: e.target.value })} />}
                       </td>
                       <td>
-                        <select style={{ maxWidth: 220 }} value={day.fishId} onChange={(e) => updateCheckInDay(i, { fishId: e.target.value })}>
+                        <select style={{ maxWidth: 220 }} value={day.fishRarity} onChange={(e) => updateCheckInDay(i, { fishRarity: e.target.value })}>
                           <option value="">不发放</option>
-                          {fishOptionsFor(day.fishId).map((f) => <option key={f.id} value={f.id}>{f.name} · {f.id}</option>)}
+                          {CHECKIN_RARITY_OPTIONS.map((r) => <option key={r.id} value={r.id}>{r.name}鱼兑换券</option>)}
                         </select>
-                        {day.fishId && <input style={{ width: 70, marginTop: 4 }} title="鱼数量" value={day.fishQty} onChange={(e) => updateCheckInDay(i, { fishQty: e.target.value })} />}
+                        {day.fishRarity && <input style={{ width: 70, marginTop: 4 }} title="兑换券数量" value={day.fishQty} onChange={(e) => updateCheckInDay(i, { fishQty: e.target.value })} />}
                       </td>
                     </tr>
                   ))}
@@ -1023,10 +1083,10 @@ function AdminEventsTab({ toast, onChanged }: { toast: (s: string) => void; onCh
               </table>
             </div>
             <p className="muted" style={{ fontSize: 12, marginTop: 8 }}>
-              每天可组合发放金币 / 遗物 / 奥秘碎片 / 属性点 / 神器等级 / 宝箱 / 材料 / 鱼，0 或「不发放」即跳过该项。
+              每天可组合发放金币 / 遗物 / 奥秘碎片 / 属性点 / 神器等级 / 宝箱 / 材料 / 鱼兑换券，0 或「不发放」即跳过该项。
               神器等级：每 1 点随机使一件未满级神器等级 +1（未拥有的神器直接获得），与钓鱼神器掉落同规则，全部满级时自动跳过。
               保存后即时生效：玩家签到领取与签到面板展示都读取该配置；断签重置回第 1 天，连续签到按 7 天循环。
-              鱼直接加入背包，不计钓获次数与钓鱼排行榜。
+              鱼兑换券：按稀有度发放（如「奥秘鱼兑换券」），永久保留直到用完；玩家在周赛专精商店勾选「使用兑换券」即可免周赛积分、不扣每周次数兑换该稀有度专精进度（普通 1000 / 罕见 600，依此类推）。
             </p>
           </>
         ) : <span className="muted" role="status">正在加载签到配置…</span>}

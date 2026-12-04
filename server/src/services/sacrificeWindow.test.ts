@@ -3,6 +3,7 @@ import {
   canOpenRound,
   canOpenSacrificeRound,
   extensionFromRounds,
+  pickActiveSurgeRound,
   roundWindowBounds,
   roundWindowExpired,
   sacrificeWindowBounds,
@@ -162,5 +163,35 @@ describe('manually opened round (opensAt anchor)', () => {
     expect(b.endAt.toISOString()).toBe('2026-12-04T03:00:00.000Z'); // 11:00 北京
     expect(roundWindowExpired(atChinaHour(10, 30), DAY, 1, 1, 0, autoOpens)).toBe(false);
     expect(roundWindowExpired(atChinaHour(11), DAY, 1, 1, 0, autoOpens)).toBe(true);
+  });
+});
+
+describe('pickActiveSurgeRound', () => {
+  const now = atChinaHour(10, 30);
+  it('selects a reached round that is STILL OPEN (overflow), not requiring status completed', () => {
+    // 达标后保持 open 供溢出捐赠：effectEndsAt 在未来即生效
+    const rounds = [
+      { status: 'open', effectEndsAt: atChinaHour(14, 30) },
+    ];
+    expect(pickActiveSurgeRound(rounds, now)).toBe(rounds[0]);
+  });
+
+  it('picks the latest effectEndsAt among multiple active rounds', () => {
+    const a = { status: 'open', effectEndsAt: atChinaHour(14) };
+    const b = { status: 'open', effectEndsAt: atChinaHour(16) };
+    expect(pickActiveSurgeRound([a, b], now)).toBe(b);
+  });
+
+  it('ignores expired rounds and null effectEndsAt', () => {
+    const rounds = [
+      { status: 'completed', effectEndsAt: atChinaHour(9) }, // 已过期
+      { status: 'open', effectEndsAt: null },
+    ];
+    expect(pickActiveSurgeRound(rounds, now)).toBeNull();
+  });
+
+  it('negative control: an open round with no effectEndsAt is NOT a surge (old status-only logic would miss the real surge)', () => {
+    const rounds = [{ status: 'open', effectEndsAt: null }];
+    expect(pickActiveSurgeRound(rounds, now)).toBeNull();
   });
 });

@@ -86,6 +86,19 @@ export function canOpenRound(now: Date, dayDate: string, roundNumber: number, wi
   return now >= startAt && now < endAt;
 }
 
+/** 选取当前生效的涌流轮次：只看 effectEndsAt > now，取最晚者。
+ *  达标后轮次仍可能保持 open（窗口内溢出捐赠），故绝不能依赖 status==='completed'，
+ *  否则钓鱼页天气时钟拿不到涌流、经验加成显示不一致。 */
+export function pickActiveSurgeRound<T extends { effectEndsAt: Date | null }>(rounds: T[], now: Date): T | null {
+  let best: T | null = null;
+  for (const r of rounds) {
+    if (r.effectEndsAt && r.effectEndsAt.getTime() > now.getTime()) {
+      if (!best || r.effectEndsAt.getTime() > best.effectEndsAt!.getTime()) best = r;
+    }
+  }
+  return best;
+}
+
 export async function loadSacrificeWindowHours(): Promise<number> {
   const row = (await db.select().from(schema.globalSettings).where(eq(schema.globalSettings.key, 'sacrifice.config')))[0];
   const value = row?.value as Record<string, unknown> | undefined;

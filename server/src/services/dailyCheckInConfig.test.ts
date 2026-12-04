@@ -89,7 +89,6 @@ import {
   resolveCheckInClaim,
   DEFAULT_CHECKIN_REWARDS, CHECKIN_REWARD_LIMITS, type CheckInRewardConfig,
 } from './dailyCheckInConfig.js';
-import { AppError } from '../util/errors.js';
 import { db as fakeDb } from '../db/client.js';
 
 const CHESTS = [
@@ -152,16 +151,21 @@ describe('sanitizeCheckInRewards', () => {
     });
   });
 
-  it('normalizes chest/item/fish refs: empty id → null, quantity clamped with min 1', () => {
+  it('normalizes chest/item refs and rarity voucher: empty id → null, quantity clamped with min 1', () => {
     const raw = Array.from({ length: 7 }, () => ({
       chest: { definitionId: '  magic_gear_chest  ', quantity: 0 },
       item: { itemId: '', quantity: 5 },
-      fish: { fishId: 'moon_koi', quantity: 999_999 },
+      fish: { rarity: 'arcane', quantity: 999_999 },
     }));
     const result = sanitizeCheckInRewards(raw);
     expect(result[0].chest).toEqual({ definitionId: 'magic_gear_chest', quantity: 1 });
     expect(result[0].item).toBeNull();
-    expect(result[0].fish).toEqual({ fishId: 'moon_koi', quantity: CHECKIN_REWARD_LIMITS.fishQuantity.max });
+    expect(result[0].fish).toEqual({ rarity: 'arcane', quantity: CHECKIN_REWARD_LIMITS.fishQuantity.max });
+  });
+
+  it('invalid voucher rarity is dropped to null', () => {
+    const raw = Array.from({ length: 7 }, () => ({ fish: { rarity: 'nope', quantity: 3 } }));
+    expect(sanitizeCheckInRewards(raw)[0].fish).toBeNull();
   });
 });
 
@@ -174,22 +178,22 @@ describe('loadCheckInRewards', () => {
     expect(rewards[6].chest?.name).toBe('奥术宝箱');
   });
 
-  it('saved config drives rewards: fish/item/statPoints resolved with names', async () => {
+  it('saved config drives rewards: voucher/item/statPoints resolved with names', async () => {
     const config = Array.from({ length: 7 }, () => day());
-    config[0] = day({ gold: 5, statPoints: 2, item: { itemId: 'furnace_carbon', quantity: 3 }, fish: { fishId: 'moon_koi', quantity: 4 } });
+    config[0] = day({ gold: 5, statPoints: 2, item: { itemId: 'furnace_carbon', quantity: 3 }, fish: { rarity: 'common', quantity: 4 } });
     h.state.settingsRows = [{ key: 'dailyCheckIn.rewards', value: { rewards: config } }];
     const rewards = await loadCheckInRewards();
     expect(rewards[0]).toMatchObject({
       gold: 5, statPoints: 2,
       item: { itemId: 'furnace_carbon', name: '炉岩碳', quantity: 3 },
-      fish: { fishId: 'moon_koi', name: '月光锦鲤', quantity: 4 },
+      fish: { rarity: 'common', name: '普通鱼兑换券', quantity: 4 },
     });
     expect(rewards[1].gold).toBe(0);
   });
 
-  it('deleted chest/fish content is nulled while currencies survive', async () => {
+  it('deleted chest content is nulled while currencies survive; invalid voucher rarity nulled', async () => {
     const config = Array.from({ length: 7 }, () => day());
-    config[0] = day({ gold: 7, chest: { definitionId: 'removed_chest', quantity: 1 }, fish: { fishId: 'removed_fish', quantity: 2 } });
+    config[0] = day({ gold: 7, chest: { definitionId: 'removed_chest', quantity: 1 }, fish: { rarity: 'removed_rarity', quantity: 2 } });
     h.state.settingsRows = [{ key: 'dailyCheckIn.rewards', value: { rewards: config } }];
     const rewards = await loadCheckInRewards();
     expect(rewards[0].gold).toBe(7);
@@ -199,24 +203,26 @@ describe('loadCheckInRewards', () => {
 });
 
 describe('updateCheckInRewards', () => {
-  it('rejects unknown chest / item / fish ids', async () => {
+  it('rejects unknown chest / item ids; invalid voucher rarity is dropped (not rejected)', async () => {
     const badChest = Array.from({ length: 7 }, () => day({ chest: { definitionId: 'nope', quantity: 1 } }));
     await expect(updateCheckInRewards(badChest)).rejects.toMatchObject({ code: 'INVALID_CHECKIN_REWARD' });
     const badItem = Array.from({ length: 7 }, () => day({ item: { itemId: 'nope', quantity: 1 } }));
     await expect(updateCheckInRewards(badItem)).rejects.toMatchObject({ code: 'INVALID_CHECKIN_REWARD' });
-    const badFish = Array.from({ length: 7 }, () => day({ fish: { fishId: 'nope', quantity: 1 } }));
-    await expect(updateCheckInRewards(badFish)).rejects.toMatchObject({ code: 'INVALID_CHECKIN_REWARD' });
     expect(h.state.inserts).toHaveLength(0);
+    const badRarity = Array.from({ length: 7 }, () => day({ fish: { rarity: 'nope', quantity: 1 } }));
+    const saved = await updateCheckInRewards(badRarity);
+    expect(saved[0].fish).toBeNull();
   });
 
   it('valid config is sanitized and upserted into globalSettings', async () => {
     const config = Array.from({ length: 7 }, () => day({ gold: 1.5 }));
-    config[3] = day({ chest: { definitionId: 'arcane_gear_chest', quantity: 2 }, fish: { fishId: 'moon_koi', quantity: 1 } });
+    config[3] = day({ chest: { definitionId: 'arcane_gear_chest', quantity: 2 }, fish: { rarity: 'arcane', quantity: 1 } });
     const saved = await updateCheckInRewards(config);
     expect(saved[0].gold).toBe(1);
     const upsert = h.state.inserts.find((entry) => entry.table === schema.globalSettings);
     expect(upsert?.values.key).toBe('dailyCheckIn.rewards');
     expect(upsert?.values.value.rewards[3].chest).toEqual({ definitionId: 'arcane_gear_chest', quantity: 2 });
+    expect(upsert?.values.value.rewards[3].fish).toEqual({ rarity: 'arcane', quantity: 1 });
     expect(typeof upsert?.values.value.updatedAt).toBe('string');
   });
 });
@@ -247,30 +253,23 @@ describe('grantCheckInReward', () => {
     expect(upsert?.values.value).toEqual({ furnace_carbon: 15, legendary_gear_crystal: 1 });
   });
 
-  it('fish grant is an inventory transfer: totalCaught stays 0', async () => {
-    h.state.inventoryAfter = 6;
-    await grantCheckInReward(fakeDb as any, 'p1', day({ fish: { fishId: 'moon_koi', quantity: 6 } }));
-    const insert = h.state.inserts.find((entry) => entry.table === schema.playerInventoryFish);
-    expect(insert?.values).toMatchObject({ playerId: 'p1', fishId: 'moon_koi', quantity: 6, totalCaught: 0 });
+  it('fish voucher grant stores a permanent rarity voucher (no inventory transfer)', async () => {
+    await grantCheckInReward(fakeDb as any, 'p1', day({ fish: { rarity: 'arcane', quantity: 2 } }));
+    const upsert = h.state.inserts.find((entry) => entry.table === schema.globalSettings && entry.values.key === 'fish-vouchers:p1');
+    expect(upsert?.values.value).toEqual({ arcane: 2 });
+    expect(h.state.inserts.some((entry) => entry.table === schema.playerInventoryFish)).toBe(false);
   });
 
-  it('titan fish grant reconciles tiers before the inventory upsert', async () => {
-    h.state.inventory = [{ quantity: 0 }];
-    h.state.titanTiers = [];
-    await grantCheckInReward(fakeDb as any, 'p1', day({ fish: { fishId: 'titan_bass', quantity: 1 } }));
-    expect(h.state.deletes.some((entry) => entry.table === schema.playerInventoryFishTitanValues)).toBe(true);
-    expect(h.state.inserts.some((entry) => entry.table === schema.playerInventoryFish)).toBe(true);
+  it('fish voucher grant merges into existing vouchers of other rarities', async () => {
+    h.state.settingsRows = [{ key: 'fish-vouchers:p1', value: { common: 3, arcane: 1 } }];
+    await grantCheckInReward(fakeDb as any, 'p1', day({ fish: { rarity: 'arcane', quantity: 2 } }));
+    const upsert = h.state.inserts.find((entry) => entry.table === schema.globalSettings && entry.values.key === 'fish-vouchers:p1');
+    expect(upsert?.values.value).toEqual({ common: 3, arcane: 3 });
   });
 
-  it('rejects when the fish no longer exists', async () => {
-    await expect(grantCheckInReward(fakeDb as any, 'p1', day({ fish: { fishId: 'ghost', quantity: 1 } })))
-      .rejects.toMatchObject({ code: 'FISH_NOT_FOUND' });
-  });
-
-  it('rejects when inventory would exceed the safe integer limit', async () => {
-    h.state.inventoryAfter = Number.MAX_SAFE_INTEGER + 10;
-    await expect(grantCheckInReward(fakeDb as any, 'p1', day({ fish: { fishId: 'moon_koi', quantity: 1 } })))
-      .rejects.toBeInstanceOf(AppError);
+  it('rejects an invalid voucher rarity at grant time', async () => {
+    await expect(grantCheckInReward(fakeDb as any, 'p1', day({ fish: { rarity: 'ghost', quantity: 1 } })))
+      .rejects.toMatchObject({ code: 'INVALID_CHECKIN_REWARD' });
   });
 
   it('artifactLevels 1: owned artifact gets +1 via upsert', async () => {

@@ -16,16 +16,36 @@ function chinaDate(d = serverNow()): string {
   return `${china.getUTCFullYear()}-${p(china.getUTCMonth() + 1)}-${p(china.getUTCDate())}`;
 }
 
+/** 偏移量衰减常数：越大偏移越集中在低位。K=60 时中位偏移≈1.1%、P(>5%)≈4%、P(>10%)≈0.1%。 */
+export const DONATION_OFFSET_K = 60;
+
 /**
- * 人机捐赠额：尽可能捐满本轮剩余目标（最多捐出全部资产），
- * 但最低不少于「资产 × 捐赠倍率%」；资产不足以产生最低捐赠额时返回 0（不捐赠）。
+ * 捐赠偏移量（百分点）：在基础捐赠倍率之上额外多捐的比例。
+ * 常态不超过 5%，数值越大概率急剧衰减，无限趋近但永不达到上限 (100 - rate)。
+ * 映射 offset = maxOffset · t/(t+K)，其中 t = -ln(1-u) 服从 Exp(1)：
+ * t/(t+K) ∈ [0,1) 且随 t 单调递增、上界 1，故 offset 渐近 maxOffset 而不可达。
  */
-export function planBotDonationAmount(assets: number, ratePercent: number, roundRemaining: number): number {
+export function rollDonationOffsetPercent(ratePercent: number, rng: () => number = Math.random): number {
+  const maxOffset = Math.max(0, 100 - Math.max(0, Number.isFinite(ratePercent) ? ratePercent : 0));
+  if (maxOffset <= 0) return 0;
+  const u = Math.min(1 - 1e-12, Math.max(0, rng()));
+  const t = -Math.log(1 - u);
+  return maxOffset * (t / (t + DONATION_OFFSET_K));
+}
+
+/**
+ * 人机捐赠额：仅捐「资产 × 捐赠倍率%」并叠加一个小额随机偏移（常态 ≤5%，渐近 100%）。
+ * 资产不足以产生最低捐赠额（资产×倍率% 向下取整 ≤0）时返回 0（不捐赠）。
+ * 不再试图捐满本轮剩余目标——避免 1% 设定却捐出远超比例（如 104%）的情况；
+ * 达标后的溢出由「倍率+偏移」自然产生，幅度很小。
+ */
+export function planBotDonationAmount(assets: number, ratePercent: number, rng: () => number = Math.random): number {
   if (!Number.isFinite(assets) || assets <= 0 || !Number.isFinite(ratePercent) || ratePercent <= 0) return 0;
   const minimum = Math.floor((assets * ratePercent) / 100);
   if (minimum <= 0) return 0;
-  const desired = Math.min(assets, Math.max(minimum, Math.max(0, Number.isFinite(roundRemaining) ? roundRemaining : 0)));
-  return Math.floor(desired);
+  const ratio = Math.min(100, ratePercent + rollDonationOffsetPercent(ratePercent, rng));
+  const amount = Math.floor((assets * ratio) / 100);
+  return Math.max(minimum, Math.min(Math.floor(assets), amount));
 }
 
 export interface BotSacrificeTickResult {
@@ -85,8 +105,6 @@ export async function runBotSacrificeDonations(botPlayerIds: string[]): Promise<
         if (roundWindowExpired(now, today, Number(round.round_number), windowHours, extensionFromRounds(todayRounds), round.opens_at ? new Date(round.opens_at) : null)) {
           return { stop: true as const };
         }
-        const remaining = Number(round.target) - Number(round.progress);
-
         let value = 0;
         let inputQuantity = 0;
 
@@ -94,7 +112,7 @@ export async function runBotSacrificeDonations(botPlayerIds: string[]): Promise<
           const isGold = round.resource_type === 'gold';
           const assetColumn = isGold ? schema.players.gold : schema.players.relics;
           const playerRow = (await tx.select({ assets: assetColumn }).from(schema.players).where(eq(schema.players.id, playerId)))[0];
-          const amount = planBotDonationAmount(Number(playerRow?.assets ?? 0), cfg.donationRatePercent, remaining);
+          const amount = planBotDonationAmount(Number(playerRow?.assets ?? 0), cfg.donationRatePercent);
           if (amount <= 0) return {};
           const deducted = isGold
             ? await tx.update(schema.players)
@@ -136,7 +154,8 @@ export async function runBotSacrificeDonations(botPlayerIds: string[]): Promise<
           }
           const minimum = Math.floor((assetPoints * cfg.donationRatePercent) / 100);
           if (minimum <= 0) return {};
-          const desired = Math.min(assetPoints, Math.max(minimum, remaining));
+          const ratio = Math.min(100, cfg.donationRatePercent + rollDonationOffsetPercent(cfg.donationRatePercent));
+          const desired = Math.max(minimum, Math.min(assetPoints, Math.floor((assetPoints * ratio) / 100)));
           const plan = planFishContribution({
             needed: desired,
             maximumContribution: desired,

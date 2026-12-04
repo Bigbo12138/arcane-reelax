@@ -9,6 +9,7 @@ import { ensureQuestsTx, activePeriodKeys } from '../services/quests.js';
 import { getWeatherForBiome } from '../services/weather.js';
 import { RARITY_ORDER, LEVEL_EXP_FORMULA, statPointsPerLevel, guildNumericId } from '../constants.js';
 import { serverNow, getTestClockOffsetMs } from '../services/testClock.js';
+import { pickActiveSurgeRound } from '../services/sacrificeWindow.js';
 import { chinaDate } from './auth.js';
 import { randomUUID } from 'node:crypto';
 import { syncAchievementProgress } from '../services/achievements.js';
@@ -2352,25 +2353,36 @@ async function arcaneSacrificeState(conn: any = db) {
       .where(eq(schema.arcaneSacrificeRounds.dayDate, today)).orderBy(schema.arcaneSacrificeRounds.roundNumber),
     conn.select().from(schema.globalSettings).where(eq(schema.globalSettings.key, 'weatherOverride:all')),
   ]);
-  const completed = rounds.filter((r: any) => r.status === 'completed');
+  // 溢出改动后达标轮次仍保持 open（窗口内可继续捐赠），故「已完成」按 completedAt 判定，
+  // 涌流生效与否只看 effectEndsAt（与 weather.ts / 赛事面板一致），不能依赖 status==='completed'。
+  const reached = rounds.filter((r: any) => r.status === 'completed' || r.completedAt);
   const current = rounds.find((r: any) => r.status === 'open');
-  const surge = completed[completed.length - 1];
   const nextTypes = ['fish', 'gold', 'relic'];
   const nextResourceType = current
     ? nextTypes[(Math.max(0, nextTypes.indexOf(current.resourceType)) + 1) % 3]
-    : nextTypes[completed.length % 3];
+    : nextTypes[reached.length % 3];
 
-  const now = new Date();
-  let surgeOut: any = surge && surge.effectEndsAt && surge.effectEndsAt > now
-    ? { isActive: true, weatherId: 'arcane_surge', startedAt: surge.completedAt?.toISOString(), endsAt: surge.effectEndsAt.toISOString(), nextBoundaryAt: surge.effectEndsAt.toISOString() }
+  const now = serverNow();
+  const offset = getTestClockOffsetMs();
+  const activeSurge = pickActiveSurgeRound(rounds, now) as any;
+  // 换算回真实时间基准，供前端天气时钟（真实时间）对齐显示
+  let surgeOut: any = activeSurge
+    ? {
+        isActive: true,
+        weatherId: 'arcane_surge',
+        startedAt: new Date((activeSurge.completedAt ?? activeSurge.opensAt).getTime() - offset).toISOString(),
+        endsAt: new Date(activeSurge.effectEndsAt.getTime() - offset).toISOString(),
+        nextBoundaryAt: new Date(activeSurge.effectEndsAt.getTime() - offset).toISOString(),
+      }
     : { isActive: false, startedAt: null, endsAt: null, nextBoundaryAt: null };
 
+  const realNow = new Date();
   const overrideVal = overrideRows[0]?.value as { weatherId?: string; setAt?: string } | undefined;
   if (overrideVal?.weatherId) {
-    const startMs = overrideVal.setAt ? Date.parse(overrideVal.setAt) : now.getTime();
-    const validStart = Number.isFinite(startMs) ? startMs : now.getTime();
+    const startMs = overrideVal.setAt ? Date.parse(overrideVal.setAt) : realNow.getTime();
+    const validStart = Number.isFinite(startMs) ? startMs : realNow.getTime();
     const endMs = validStart + 24 * 3600 * 1000;
-    if (endMs > now.getTime()) {
+    if (endMs > realNow.getTime()) {
       const startIso = new Date(validStart).toISOString();
       const endIso = new Date(endMs).toISOString();
       surgeOut = {
@@ -2387,8 +2399,8 @@ async function arcaneSacrificeState(conn: any = db) {
     resourceType: current?.resourceType ?? null,
     nextResourceType,
     roundNumber: current?.roundNumber ?? null,
-    completedRounds: completed.length,
-    settledRounds: completed.length,
+    completedRounds: reached.length,
+    settledRounds: reached.length,
     target: current?.target ?? null,
     progress: current?.progress ?? 0,
     opensAt: current?.opensAt.toISOString() ?? null,

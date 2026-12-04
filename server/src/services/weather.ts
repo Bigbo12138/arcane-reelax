@@ -1,6 +1,7 @@
 import { db } from '../db/client.js';
 import * as schema from '../db/schema.js';
 import { desc, eq, gt } from 'drizzle-orm';
+import { serverNow, getTestClockOffsetMs } from './testClock.js';
 
 export const WEATHER_CYCLE_MS = 2 * 60 * 60 * 1000;
 
@@ -80,21 +81,25 @@ async function getActiveArcaneSurge(): Promise<{ startedAt: Date; endsAt: Date }
     }
     return null;
   }
-  const now = new Date(nowMs);
+  // 达标判定用测试时钟（与轮次 completedAt/effectEndsAt 同一时间基准），
+  // 返回时换算回真实时间基准，供前端天气时钟（真实时间）对齐显示。
+  const testNow = serverNow();
+  const offset = getTestClockOffsetMs();
   const rows = await db
     .select({
       completedAt: schema.arcaneSacrificeRounds.completedAt,
       effectEndsAt: schema.arcaneSacrificeRounds.effectEndsAt,
     })
     .from(schema.arcaneSacrificeRounds)
-    .where(gt(schema.arcaneSacrificeRounds.effectEndsAt, now))
+    .where(gt(schema.arcaneSacrificeRounds.effectEndsAt, testNow))
     .orderBy(desc(schema.arcaneSacrificeRounds.effectEndsAt))
     .limit(1);
   const active = rows[0];
-  if (active?.effectEndsAt && active.effectEndsAt.getTime() > nowMs) {
-    const startedAt = active.completedAt ?? cycleStartTime();
-    surgeCache = { checkedAt: nowMs, startedAt, endsAt: active.effectEndsAt };
-    return { startedAt, endsAt: active.effectEndsAt };
+  if (active?.effectEndsAt && active.effectEndsAt.getTime() > testNow.getTime()) {
+    const startedAt = active.completedAt ? new Date(active.completedAt.getTime() - offset) : cycleStartTime();
+    const endsAt = new Date(active.effectEndsAt.getTime() - offset);
+    surgeCache = { checkedAt: nowMs, startedAt, endsAt };
+    return { startedAt, endsAt };
   }
   surgeCache = { checkedAt: nowMs, endsAt: null };
   return null;

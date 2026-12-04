@@ -16,6 +16,7 @@ import { ensureNextMasteryTarget, recomputePlayerBiomeMastery } from '../service
 import { invalidateArcaneSurgeWeatherCache } from '../services/weather.js';
 import { ARCANE_SACRIFICE_FISH_POINTS, contributionCapacity } from '../services/routeAssistantSacrifice.js';
 import { loadSacrificeWindowHours, extensionFromRounds, roundWindowExpired, roundWindowBounds, surgeEndsAtForProgress } from '../services/sacrificeWindow.js';
+import { loadFishVouchers, consumeFishVoucher } from '../services/fishVouchers.js';
 import {
   assignWeeklyTournamentGroupTx,
   computePersonalTournamentReward,
@@ -692,13 +693,20 @@ export async function registerCompetitionRoutes(app: FastifyInstance) {
 
   app.post('/api/weekly-tournaments/shop/purchases', async (req, reply) => {
     const player = await requireAuth(req, reply);
-    const body = z.object({ productId: z.string(), biomeId: z.string().optional() }).parse(req.body as any);
+    const body = z.object({ productId: z.string(), biomeId: z.string().optional(), useVoucher: z.boolean().optional().default(false) }).parse(req.body as any);
     const state = await weeklyShopState(player.id);
     const product = state.products.find((item) => item.id === body.productId);
     if (!product) throw new AppError('PRODUCT_NOT_FOUND', '周赛商店商品不存在。');
     if (product.availability === 'owned') throw new AppError('ALREADY_OWNED', '已经拥有该商品。');
-    if (product.remainingLimit <= 0) throw new AppError('WEEKLY_LIMIT', '本周兑换次数已用完。');
-    if (product.price > state.source.availablePoints) throw new AppError('INSUFFICIENT_POINTS', '可用周赛积分不足。');
+    // 兑换券仅作用于专精商品：免积分、不扣每周次数，消耗 1 张对应稀有度券
+    const useVoucher = Boolean(body.useVoucher) && product.productType === 'mastery';
+    if (useVoucher) {
+      const ok = await consumeFishVoucher(db, player.id, String(product.rarity ?? ''));
+      if (!ok) throw new AppError('NO_VOUCHER', '该稀有度的鱼兑换券不足。');
+    } else {
+      if (product.remainingLimit <= 0) throw new AppError('WEEKLY_LIMIT', '本周兑换次数已用完。');
+      if (product.price > state.source.availablePoints) throw new AppError('INSUFFICIENT_POINTS', '可用周赛积分不足。');
+    }
 
     const stored = await loadWeeklyShopPurchaseState(player.id);
     let masteryResult: Record<string, unknown> | null = null;
@@ -750,11 +758,13 @@ export async function registerCompetitionRoutes(app: FastifyInstance) {
       masteryResult = { biomeId, rarity: target.rarity, targetId: target.id, progressQuantity: gain, contributedQuantity: newContributed, requiredQuantity: required, completedLevel };
     }
 
-    stored.spentPoints += product.price;
-    stored.purchased[product.id] = (stored.purchased[product.id] ?? 0) + 1;
-    await saveWeeklyShopPurchaseState(player.id, stored);
+    if (!useVoucher) {
+      stored.spentPoints += product.price;
+      stored.purchased[product.id] = (stored.purchased[product.id] ?? 0) + 1;
+      await saveWeeklyShopPurchaseState(player.id, stored);
+    }
     const shop = await weeklyShopState(player.id);
-    return { shop, pointsSpent: product.price, mastery: masteryResult, rewardQuantity, unlockedAvatarId, unlockedTitleId, balances: { gold: player.gold, relics: player.relics, fragments: player.fragments }, serverTime: new Date().toISOString() };
+    return { shop, pointsSpent: useVoucher ? 0 : product.price, usedVoucher: useVoucher, mastery: masteryResult, rewardQuantity, unlockedAvatarId, unlockedTitleId, balances: { gold: player.gold, relics: player.relics, fragments: player.fragments }, serverTime: new Date().toISOString() };
   });
 
   app.get('/api/weekly-tournaments/history', async (req, reply) => {
@@ -2440,6 +2450,7 @@ async function weeklyShopState(playerId: string) {
   const fishMap = new Map(fishRows.map((row) => [row.id, row]));
   const biomeRows = await db.select().from(schema.biomes);
   const biomeMap = new Map(biomeRows.map((row) => [row.id, row]));
+  const vouchers = await loadFishVouchers(db, playerId);
   const products: any[] = [];
   for (const item of WEEKLY_SHOP_AVATARS) {
     const isOwned = ownedAvatarIds.has(item.avatarId);
@@ -2478,6 +2489,7 @@ async function weeklyShopState(playerId: string) {
       weeklyLimit: limit, purchasedCount, remainingLimit,
       availability: remainingLimit <= 0 ? 'limit_reached' : availablePoints < price ? 'insufficient_points' : 'available', productType: 'mastery',
       rarity, rarityName: RARITY_NAMES[rarity], progressQuantity,
+      voucherCount: vouchers[rarity] ?? 0,
     });
   }
   const seen = new Set<string>();
@@ -2506,6 +2518,7 @@ async function weeklyShopState(playerId: string) {
     source: { tournamentId: `weekly-shop-${window.weekStart}`, sequence: 0, startAt: previousStart, endAt: previousEnd, purchaseEndsAt: window.resetsAt, weeklyLimitResetsAt: window.resetsAt, earnedPoints, spentPoints, availablePoints },
     products,
     masteryTargets,
+    vouchers,
     hasPendingPoints: false,
     serverTime: new Date().toISOString(),
   };
