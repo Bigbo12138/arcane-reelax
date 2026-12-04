@@ -155,6 +155,13 @@
       "when": 1796100000000,
       "tag": "0021_party_boat_cross_biome_and_treasury_logs",
       "breakpoints": true
+    },
+    {
+      "idx": 22,
+      "version": "7",
+      "when": 1796388600000,
+      "tag": "0022_gear_special_affixes",
+      "breakpoints": true
     }
   ]
 }
