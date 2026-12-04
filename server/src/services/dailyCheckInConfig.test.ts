@@ -86,6 +86,7 @@ vi.mock('../db/client.js', () => {
 
 import {
   sanitizeCheckInRewards, loadCheckInRewards, updateCheckInRewards, grantCheckInReward,
+  resolveCheckInClaim,
   DEFAULT_CHECKIN_REWARDS, CHECKIN_REWARD_LIMITS, type CheckInRewardConfig,
 } from './dailyCheckInConfig.js';
 import { AppError } from '../util/errors.js';
@@ -331,5 +332,41 @@ describe('grantCheckInReward', () => {
     h.state.artifactDefs = [{ id: 'a1', name: '神器甲', maxLevel: 20, isActive: true }];
     await grantCheckInReward(fakeDb as any, 'p1', day());
     expect(h.state.inserts.filter((entry) => entry.table === schema.playerArtifacts)).toHaveLength(0);
+  });
+});
+
+describe('resolveCheckInClaim（测试时钟 desync 判重守护）', () => {
+  // rows 按 claimedAt 倒序：快进签到的「未来日期」那条 claimedAt 最新，排在前面
+  const desyncRows = [
+    { date: '2026-12-05', cycleIndex: 2 }, // 快进一天签到，claimedAt 最新
+    { date: '2026-12-04', cycleIndex: 1 }, // 复位前真实今天已签到，claimedAt 较早
+  ];
+
+  it('复位后今天记录虽不是 claimedAt 最新一条，仍精确判重（修复主键冲突永久 500）', () => {
+    const result = resolveCheckInClaim(desyncRows, '2026-12-04');
+    expect(result.alreadyClaimed).toBe(true);
+  });
+
+  it('负向对照：旧逻辑只看 rows[0].date 会漏判今天已签到，进而触发 insert 主键冲突', () => {
+    const oldLogicAlreadyClaimed = desyncRows[0]?.date === '2026-12-04';
+    expect(oldLogicAlreadyClaimed).toBe(false); // 旧逻辑误判为未签到 → 旧代码会 insert 冲突
+    expect(resolveCheckInClaim(desyncRows, '2026-12-04').alreadyClaimed).toBe(true); // 新逻辑正确拦截
+  });
+
+  it('连续一天：周期 +1', () => {
+    const result = resolveCheckInClaim([{ date: '2026-12-04', cycleIndex: 3 }], '2026-12-05');
+    expect(result).toEqual({ alreadyClaimed: false, cycleIndex: 4 });
+  });
+
+  it('第 7 天后回到第 1 天', () => {
+    expect(resolveCheckInClaim([{ date: '2026-12-04', cycleIndex: 7 }], '2026-12-05').cycleIndex).toBe(1);
+  });
+
+  it('断签（间隔 >1 天）周期重置为 1', () => {
+    expect(resolveCheckInClaim([{ date: '2026-12-01', cycleIndex: 5 }], '2026-12-04').cycleIndex).toBe(1);
+  });
+
+  it('无历史记录：第 1 天且未签到', () => {
+    expect(resolveCheckInClaim([], '2026-12-04')).toEqual({ alreadyClaimed: false, cycleIndex: 1 });
   });
 });

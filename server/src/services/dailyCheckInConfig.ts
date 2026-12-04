@@ -153,6 +153,27 @@ export async function updateCheckInRewards(raw: unknown): Promise<CheckInRewardC
   return config;
 }
 
+/** 签到判重与周期计算（纯函数，便于守护测试）。
+ * rows 需按 claimedAt 倒序。判重必须按 date 精确匹配，不能只看 rows[0]：
+ * 测试时钟会让 date（偏移时间）与 claimedAt（真实时间）desync，
+ * 快进后签到的「未来日期」那条 claimedAt 最新，复位后若只看 rows[0]
+ * 会漏判今天已存在记录，导致 insert 触发 (player_id,date) 主键冲突而永久 500。 */
+export function resolveCheckInClaim(
+  rows: Array<{ date: string; cycleIndex: number }>,
+  today: string,
+): { alreadyClaimed: boolean; cycleIndex: number } {
+  if (rows.some((row) => row.date === today)) return { alreadyClaimed: true, cycleIndex: 0 };
+  const last = rows[0];
+  let cycleIndex = 1;
+  if (last) {
+    const diff = Math.round(
+      (Date.parse(`${today}T00:00:00+08:00`) - Date.parse(`${last.date}T00:00:00+08:00`)) / 86_400_000,
+    );
+    cycleIndex = diff === 1 ? (last.cycleIndex % CHECKIN_CYCLE_DAYS) + 1 : 1;
+  }
+  return { alreadyClaimed: false, cycleIndex };
+}
+
 /** 在玩家锁事务内发放单日奖励，返回宝箱余额（无宝箱时为 null） */
 export async function grantCheckInReward(tx: any, playerId: string, reward: CheckInRewardConfig): Promise<{ chestId: string; quantity: number } | null> {
   let chestBalance: { chestId: string; quantity: number } | null = null;

@@ -13,7 +13,7 @@ import { loadPlayerContext } from '../services/playerState.js';
 import { withPlayerLock } from '../services/playerLock.js';
 import { computePurchasedConvenienceWindow, loadLighthouseLitUntil, resolveConvenienceEntitlementStatus } from '../services/lighthouseConvenience.js';
 import { buildDailyCheckInLeaderboard, type DailyCheckInLeaderboardEntry } from '../services/dailyCheckInLeaderboard.js';
-import { loadCheckInRewards, grantCheckInReward } from '../services/dailyCheckInConfig.js';
+import { loadCheckInRewards, grantCheckInReward, resolveCheckInClaim } from '../services/dailyCheckInConfig.js';
 import {
   planFishContribution,
   targetContributionForSetting,
@@ -958,21 +958,18 @@ export async function registerShopRoutes(app: FastifyInstance) {
     const { claim, chestBalance } = await withPlayerLock(player.id, async (tx) => {
     const today = chinaDate();
     const rows = await tx.select().from(schema.dailyCheckIns).where(eq(schema.dailyCheckIns.playerId, player.id)).orderBy(desc(schema.dailyCheckIns.claimedAt));
-    const last = rows[0];
-    if (last?.date === today) throw new AppError('ALREADY_CHECKED_IN', '今日已签到。');
+    // 按日期精确判重（测试时钟下 date 与 claimedAt 会 desync，只看最新一条会漏判）
+    const { alreadyClaimed, cycleIndex } = resolveCheckInClaim(rows, today);
+    if (alreadyClaimed) throw new AppError('ALREADY_CHECKED_IN', '今日已签到。');
 
     const rewards = await loadCheckInRewards(tx);
-    let cycleIndex = 1;
-    if (last) {
-      const lastDate = new Date(`${last.date}T00:00:00+08:00`);
-      const todayDate = new Date(`${today}T00:00:00+08:00`);
-      const diff = Math.round((todayDate.getTime() - lastDate.getTime()) / 86400000);
-      cycleIndex = diff === 1 ? (last.cycleIndex % 7) + 1 : 1;
-    }
     const reward = rewards[cycleIndex - 1];
-    const claim = (await tx.insert(schema.dailyCheckIns).values({
+    // onConflictDoNothing 兜底：并发或历史 desync 下今天记录已存在时不抛主键冲突
+    const inserted = await tx.insert(schema.dailyCheckIns).values({
       playerId: player.id, date: today, cycleIndex, rewardDay: cycleIndex,
-    }).returning())[0];
+    }).onConflictDoNothing().returning();
+    const claim = inserted[0];
+    if (!claim) throw new AppError('ALREADY_CHECKED_IN', '今日已签到。');
 
     const chestBalance = await grantCheckInReward(tx, player.id, reward);
     return { claim, chestBalance };
@@ -1252,7 +1249,7 @@ async function dailyCheckInState(playerId: string) {
   const today = chinaDate();
   const rows = await db.select().from(schema.dailyCheckIns).where(eq(schema.dailyCheckIns.playerId, playerId)).orderBy(desc(schema.dailyCheckIns.claimedAt));
   const last = rows[0];
-  const checkedToday = !!last && last.date === today;
+  const checkedToday = rows.some((row) => row.date === today);
   let cycleIndex = 1;
   let rewardDay = 1;
   if (last) {
