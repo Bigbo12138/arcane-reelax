@@ -8,12 +8,14 @@ import { isTitanRarity, reconcileTitanTiers, TITAN_MULTIPLIER_SCALE } from './ti
 export const CHECKIN_CYCLE_DAYS = 7;
 const SETTINGS_KEY = 'dailyCheckIn.rewards';
 
-/** 单日签到奖励配置：货币与属性点直接入账，宝箱/材料/鱼按 ID 发放 */
+/** 单日签到奖励配置：货币与属性点直接入账，宝箱/材料/鱼按 ID 发放，神器等级随机 +1 */
 export interface CheckInRewardConfig {
   gold: number;
   relics: number;
   fragments: number;
   statPoints: number;
+  /** 随机神器 +1 次数：每次从未满级神器中随机一件等级 +1（未拥有则直接获得），0 = 不发放 */
+  artifactLevels: number;
   chest: { definitionId: string; quantity: number } | null;
   item: { itemId: string; quantity: number } | null;
   fish: { fishId: string; quantity: number } | null;
@@ -26,19 +28,20 @@ export interface ResolvedCheckInReward {
   relics: number;
   fragments: number;
   statPoints: number;
+  artifactLevels: number;
   chest: { definitionId: string; name: string; quantity: number } | null;
   item: { itemId: string; name: string; quantity: number } | null;
   fish: { fishId: string; name: string; quantity: number } | null;
 }
 
 export const DEFAULT_CHECKIN_REWARDS: CheckInRewardConfig[] = [
-  { gold: 100000, relics: 50, fragments: 0, statPoints: 0, chest: null, item: null, fish: null },
-  { gold: 100000, relics: 0, fragments: 10, statPoints: 0, chest: null, item: null, fish: null },
-  { gold: 0, relics: 0, fragments: 0, statPoints: 0, chest: { definitionId: 'magic_gear_chest', quantity: 1 }, item: null, fish: null },
-  { gold: 0, relics: 200, fragments: 0, statPoints: 0, chest: null, item: null, fish: null },
-  { gold: 0, relics: 0, fragments: 0, statPoints: 0, chest: { definitionId: 'mysterious_gear_chest', quantity: 1 }, item: null, fish: null },
-  { gold: 0, relics: 0, fragments: 25, statPoints: 0, chest: null, item: null, fish: null },
-  { gold: 0, relics: 0, fragments: 0, statPoints: 0, chest: { definitionId: 'arcane_gear_chest', quantity: 1 }, item: null, fish: null },
+  { gold: 100000, relics: 50, fragments: 0, statPoints: 0, artifactLevels: 0, chest: null, item: null, fish: null },
+  { gold: 100000, relics: 0, fragments: 10, statPoints: 0, artifactLevels: 0, chest: null, item: null, fish: null },
+  { gold: 0, relics: 0, fragments: 0, statPoints: 0, artifactLevels: 0, chest: { definitionId: 'magic_gear_chest', quantity: 1 }, item: null, fish: null },
+  { gold: 0, relics: 200, fragments: 0, statPoints: 0, artifactLevels: 0, chest: null, item: null, fish: null },
+  { gold: 0, relics: 0, fragments: 0, statPoints: 0, artifactLevels: 0, chest: { definitionId: 'mysterious_gear_chest', quantity: 1 }, item: null, fish: null },
+  { gold: 0, relics: 0, fragments: 25, statPoints: 0, artifactLevels: 0, chest: null, item: null, fish: null },
+  { gold: 0, relics: 0, fragments: 0, statPoints: 0, artifactLevels: 0, chest: { definitionId: 'arcane_gear_chest', quantity: 1 }, item: null, fish: null },
 ];
 
 export const CHECKIN_REWARD_LIMITS = {
@@ -46,6 +49,7 @@ export const CHECKIN_REWARD_LIMITS = {
   relics: { min: 0, max: 100_000_000 },
   fragments: { min: 0, max: 100_000_000 },
   statPoints: { min: 0, max: 10_000 },
+  artifactLevels: { min: 0, max: 100 },
   chestQuantity: { min: 1, max: 10_000 },
   itemQuantity: { min: 1, max: 100_000 },
   fishQuantity: { min: 1, max: 100_000 },
@@ -72,6 +76,7 @@ function sanitizeReward(raw: unknown): CheckInRewardConfig {
     relics: clampInt(obj.relics, CHECKIN_REWARD_LIMITS.relics.min, CHECKIN_REWARD_LIMITS.relics.max, 0),
     fragments: clampInt(obj.fragments, CHECKIN_REWARD_LIMITS.fragments.min, CHECKIN_REWARD_LIMITS.fragments.max, 0),
     statPoints: clampInt(obj.statPoints, CHECKIN_REWARD_LIMITS.statPoints.min, CHECKIN_REWARD_LIMITS.statPoints.max, 0),
+    artifactLevels: clampInt(obj.artifactLevels, CHECKIN_REWARD_LIMITS.artifactLevels.min, CHECKIN_REWARD_LIMITS.artifactLevels.max, 0),
     chest: sanitizeRef(obj.chest, 'definitionId', CHECKIN_REWARD_LIMITS.chestQuantity) as CheckInRewardConfig['chest'],
     item: sanitizeRef(obj.item, 'itemId', CHECKIN_REWARD_LIMITS.itemQuantity) as CheckInRewardConfig['item'],
     fish: sanitizeRef(obj.fish, 'fishId', CHECKIN_REWARD_LIMITS.fishQuantity) as CheckInRewardConfig['fish'],
@@ -112,6 +117,7 @@ export async function loadCheckInRewards(conn: any = db): Promise<ResolvedCheckI
       relics: reward.relics,
       fragments: reward.fragments,
       statPoints: reward.statPoints,
+      artifactLevels: reward.artifactLevels,
       chest: reward.chest && chestName !== undefined ? { ...reward.chest, name: chestName } : null,
       item: reward.item && itemName !== undefined ? { ...reward.item, name: itemName } : null,
       fish: reward.fish && fishName !== undefined ? { ...reward.fish, name: fishName } : null,
@@ -198,6 +204,28 @@ export async function grantCheckInReward(tx: any, playerId: string, reward: Chec
       }).returning({ quantity: schema.playerInventoryFish.quantity });
     if (!inventory || !Number.isSafeInteger(inventory.quantity)) {
       throw new AppError('INVENTORY_LIMIT', '该鱼种背包数量已超过安全上限。');
+    }
+  }
+
+  // 与钓鱼神器掉落同语义：每次从未满级神器中随机一件 +1，未拥有则直接获得（1 级）
+  if (reward.artifactLevels > 0) {
+    const [defs, owned] = await Promise.all([
+      tx.select().from(schema.lighthouseArtifacts).where(eq(schema.lighthouseArtifacts.isActive, true)),
+      tx.select().from(schema.playerArtifacts).where(eq(schema.playerArtifacts.playerId, playerId)),
+    ]);
+    const levelMap = new Map<string, number>(owned.map((a: any) => [a.artifactId, Number(a.level)]));
+    const changed = new Map<string, number>();
+    for (let i = 0; i < reward.artifactLevels; i++) {
+      const unmaxed = defs.filter((def: any) => (levelMap.get(def.id) ?? 0) < Number(def.maxLevel));
+      if (!unmaxed.length) break;
+      const picked = unmaxed[Math.floor(Math.random() * unmaxed.length)];
+      const nextLevel = (levelMap.get(picked.id) ?? 0) + 1;
+      levelMap.set(picked.id, nextLevel);
+      changed.set(picked.id, nextLevel);
+    }
+    for (const [artifactId, level] of changed) {
+      await tx.insert(schema.playerArtifacts).values({ playerId, artifactId, level })
+        .onConflictDoUpdate({ target: [schema.playerArtifacts.playerId, schema.playerArtifacts.artifactId], set: { level } });
     }
   }
 

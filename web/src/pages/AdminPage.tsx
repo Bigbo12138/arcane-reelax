@@ -775,13 +775,14 @@ function AdminCdkTab({ cdks, toast, onChanged }: { cdks: any[]; toast: (s: strin
 }
 
 type CheckInDayForm = {
-  gold: string; relics: string; fragments: string; statPoints: string;
+  gold: string; relics: string; fragments: string; statPoints: string; artifactLevels: string;
   chestId: string; chestQty: string; itemId: string; itemQty: string; fishId: string; fishQty: string;
 };
 
 function checkInRewardToForm(reward: any): CheckInDayForm {
   return {
     gold: String(reward.gold ?? 0), relics: String(reward.relics ?? 0), fragments: String(reward.fragments ?? 0), statPoints: String(reward.statPoints ?? 0),
+    artifactLevels: String(reward.artifactLevels ?? 0),
     chestId: reward.chest?.definitionId ?? '', chestQty: String(reward.chest?.quantity ?? 1),
     itemId: reward.item?.itemId ?? '', itemQty: String(reward.item?.quantity ?? 1),
     fishId: reward.fish?.fishId ?? '', fishQty: String(reward.fish?.quantity ?? 1),
@@ -853,11 +854,12 @@ function AdminEventsTab({ toast, onChanged }: { toast: (s: string) => void; onCh
       if (!intIn(day.relics, checkInLimits.relics.min, checkInLimits.relics.max)) { toast(`${label}遗物需为 ${checkInLimits.relics.min}–${checkInLimits.relics.max} 的整数`); return; }
       if (!intIn(day.fragments, checkInLimits.fragments.min, checkInLimits.fragments.max)) { toast(`${label}碎片需为 ${checkInLimits.fragments.min}–${checkInLimits.fragments.max} 的整数`); return; }
       if (!intIn(day.statPoints, checkInLimits.statPoints.min, checkInLimits.statPoints.max)) { toast(`${label}属性点需为 ${checkInLimits.statPoints.min}–${checkInLimits.statPoints.max} 的整数`); return; }
+      if (!intIn(day.artifactLevels, checkInLimits.artifactLevels.min, checkInLimits.artifactLevels.max)) { toast(`${label}神器等级需为 ${checkInLimits.artifactLevels.min}–${checkInLimits.artifactLevels.max} 的整数`); return; }
       if (day.chestId && !intIn(day.chestQty, checkInLimits.chestQuantity.min, checkInLimits.chestQuantity.max)) { toast(`${label}宝箱数量需为 ${checkInLimits.chestQuantity.min}–${checkInLimits.chestQuantity.max} 的整数`); return; }
       if (day.itemId && !intIn(day.itemQty, checkInLimits.itemQuantity.min, checkInLimits.itemQuantity.max)) { toast(`${label}材料数量需为 ${checkInLimits.itemQuantity.min}–${checkInLimits.itemQuantity.max} 的整数`); return; }
       if (day.fishId && !intIn(day.fishQty, checkInLimits.fishQuantity.min, checkInLimits.fishQuantity.max)) { toast(`${label}鱼数量需为 ${checkInLimits.fishQuantity.min}–${checkInLimits.fishQuantity.max} 的整数`); return; }
       rewards.push({
-        gold: Number(day.gold), relics: Number(day.relics), fragments: Number(day.fragments), statPoints: Number(day.statPoints),
+        gold: Number(day.gold), relics: Number(day.relics), fragments: Number(day.fragments), statPoints: Number(day.statPoints), artifactLevels: Number(day.artifactLevels),
         chest: day.chestId ? { definitionId: day.chestId, quantity: Number(day.chestQty) } : null,
         item: day.itemId ? { itemId: day.itemId, quantity: Number(day.itemQty) } : null,
         fish: day.fishId ? { fishId: day.fishId, quantity: Number(day.fishQty) } : null,
@@ -928,7 +930,7 @@ function AdminEventsTab({ toast, onChanged }: { toast: (s: string) => void; onCh
             </div>
             <div className="admin-table-wrap">
               <table className="admin-table">
-                <thead><tr><th>天数</th><th>金币</th><th>遗物</th><th>奥秘碎片</th><th>属性点</th><th>宝箱</th><th>材料</th><th>鱼</th></tr></thead>
+                <thead><tr><th>天数</th><th>金币</th><th>遗物</th><th>奥秘碎片</th><th>属性点</th><th>神器等级</th><th>宝箱</th><th>材料</th><th>鱼</th></tr></thead>
                 <tbody>
                   {checkInForm.map((day, i) => (
                     <tr key={i}>
@@ -937,6 +939,7 @@ function AdminEventsTab({ toast, onChanged }: { toast: (s: string) => void; onCh
                       <td><input style={{ width: 80 }} value={day.relics} onChange={(e) => updateCheckInDay(i, { relics: e.target.value })} /></td>
                       <td><input style={{ width: 80 }} value={day.fragments} onChange={(e) => updateCheckInDay(i, { fragments: e.target.value })} /></td>
                       <td><input style={{ width: 70 }} value={day.statPoints} onChange={(e) => updateCheckInDay(i, { statPoints: e.target.value })} /></td>
+                      <td><input style={{ width: 70 }} title="随机神器 +1 次数" value={day.artifactLevels} onChange={(e) => updateCheckInDay(i, { artifactLevels: e.target.value })} /></td>
                       <td>
                         <select value={day.chestId} onChange={(e) => updateCheckInDay(i, { chestId: e.target.value })}>
                           <option value="">不发放</option>
@@ -964,7 +967,8 @@ function AdminEventsTab({ toast, onChanged }: { toast: (s: string) => void; onCh
               </table>
             </div>
             <p className="muted" style={{ fontSize: 12, marginTop: 8 }}>
-              每天可组合发放金币 / 遗物 / 奥秘碎片 / 属性点 / 宝箱 / 材料 / 鱼，0 或「不发放」即跳过该项。
+              每天可组合发放金币 / 遗物 / 奥秘碎片 / 属性点 / 神器等级 / 宝箱 / 材料 / 鱼，0 或「不发放」即跳过该项。
+              神器等级：每 1 点随机使一件未满级神器等级 +1（未拥有的神器直接获得），与钓鱼神器掉落同规则，全部满级时自动跳过。
               保存后即时生效：玩家签到领取与签到面板展示都读取该配置；断签重置回第 1 天，连续签到按 7 天循环。
               鱼直接加入背包，不计钓获次数与钓鱼排行榜。
             </p>

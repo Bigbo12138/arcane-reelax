@@ -10,6 +10,8 @@ const h = vi.hoisted(() => ({
     playerChests: [] as Array<{ chestId: string; quantity: number }>,
     inventory: [] as Array<{ quantity: number }>,
     titanTiers: [] as any[],
+    artifactDefs: [] as Array<{ id: string; name: string; maxLevel: number; isActive: boolean }>,
+    playerArtifacts: [] as Array<{ playerId: string; artifactId: string; level: number }>,
     inventoryAfter: 1,
     inserts: [] as Array<{ table: any; values: any }>,
     updates: [] as Array<{ table: any; setValues: any }>,
@@ -39,6 +41,8 @@ vi.mock('../db/client.js', () => {
       if (c.table === schema.playerChests) return s.playerChests.filter((row) => params.length < 2 || row.chestId === params[1]);
       if (c.table === schema.playerInventoryFish) return s.inventory;
       if (c.table === schema.playerInventoryFishTitanValues) return s.titanTiers;
+      if (c.table === schema.lighthouseArtifacts) return s.artifactDefs.filter((row) => !params.length || row.isActive === params[0]);
+      if (c.table === schema.playerArtifacts) return s.playerArtifacts.filter((row) => !params.length || row.playerId === params[0]);
       return [];
     }
     if (c.op === 'insert') {
@@ -98,7 +102,7 @@ const FISH = [
 ];
 
 function day(overrides: Partial<CheckInRewardConfig> = {}): CheckInRewardConfig {
-  return { gold: 0, relics: 0, fragments: 0, statPoints: 0, chest: null, item: null, fish: null, ...overrides };
+  return { gold: 0, relics: 0, fragments: 0, statPoints: 0, artifactLevels: 0, chest: null, item: null, fish: null, ...overrides };
 }
 
 /** 提取 sql`${column} + ${amount}` 中绑定的增量数值（drizzle 将数值包装为 boxed Number） */
@@ -115,6 +119,8 @@ beforeEach(() => {
   h.state.playerChests = [];
   h.state.inventory = [];
   h.state.titanTiers = [];
+  h.state.artifactDefs = [];
+  h.state.playerArtifacts = [];
   h.state.inventoryAfter = 1;
   h.state.inserts = [];
   h.state.updates = [];
@@ -136,11 +142,12 @@ describe('sanitizeCheckInRewards', () => {
 
   it('clamps currencies and stat points to limits, floors fractions', () => {
     const raw = Array.from({ length: 7 }, () => ({
-      gold: 200_000_000, relics: -5, fragments: 10.9, statPoints: 99_999,
+      gold: 200_000_000, relics: -5, fragments: 10.9, statPoints: 99_999, artifactLevels: 999,
     }));
     const result = sanitizeCheckInRewards(raw);
     expect(result[0]).toMatchObject({
       gold: CHECKIN_REWARD_LIMITS.gold.max, relics: 0, fragments: 10, statPoints: CHECKIN_REWARD_LIMITS.statPoints.max,
+      artifactLevels: CHECKIN_REWARD_LIMITS.artifactLevels.max,
     });
   });
 
@@ -263,5 +270,66 @@ describe('grantCheckInReward', () => {
     h.state.inventoryAfter = Number.MAX_SAFE_INTEGER + 10;
     await expect(grantCheckInReward(fakeDb as any, 'p1', day({ fish: { fishId: 'moon_koi', quantity: 1 } })))
       .rejects.toBeInstanceOf(AppError);
+  });
+
+  it('artifactLevels 1: owned artifact gets +1 via upsert', async () => {
+    h.state.artifactDefs = [{ id: 'a1', name: '神器甲', maxLevel: 20, isActive: true }];
+    h.state.playerArtifacts = [{ playerId: 'p1', artifactId: 'a1', level: 3 }];
+    await grantCheckInReward(fakeDb as any, 'p1', day({ artifactLevels: 1 }));
+    const inserts = h.state.inserts.filter((entry) => entry.table === schema.playerArtifacts);
+    expect(inserts).toHaveLength(1);
+    expect(inserts[0].values).toMatchObject({ playerId: 'p1', artifactId: 'a1', level: 4 });
+  });
+
+  it('artifactLevels 1: unowned artifact is acquired at level 1', async () => {
+    h.state.artifactDefs = [{ id: 'a1', name: '神器甲', maxLevel: 20, isActive: true }];
+    await grantCheckInReward(fakeDb as any, 'p1', day({ artifactLevels: 1 }));
+    const inserts = h.state.inserts.filter((entry) => entry.table === schema.playerArtifacts);
+    expect(inserts).toHaveLength(1);
+    expect(inserts[0].values).toMatchObject({ artifactId: 'a1', level: 1 });
+  });
+
+  it('artifactLevels N: each point is one random +1 draw (same artifact can stack)', async () => {
+    h.state.artifactDefs = [
+      { id: 'a1', name: '神器甲', maxLevel: 20, isActive: true },
+      { id: 'a2', name: '神器乙', maxLevel: 20, isActive: true },
+    ];
+    const random = vi.spyOn(Math, 'random').mockReturnValue(0); // 恒选第一件
+    try {
+      await grantCheckInReward(fakeDb as any, 'p1', day({ artifactLevels: 3 }));
+    } finally { random.mockRestore(); }
+    const inserts = h.state.inserts.filter((entry) => entry.table === schema.playerArtifacts);
+    expect(inserts).toHaveLength(1); // 3 次抽中同一件，合并为一次写入
+    expect(inserts[0].values).toMatchObject({ artifactId: 'a1', level: 3 });
+  });
+
+  it('artifactLevels: maxed artifacts are excluded; all maxed → no grant', async () => {
+    h.state.artifactDefs = [
+      { id: 'a1', name: '神器甲', maxLevel: 5, isActive: true },
+      { id: 'a2', name: '神器乙', maxLevel: 20, isActive: true },
+    ];
+    h.state.playerArtifacts = [{ playerId: 'p1', artifactId: 'a1', level: 5 }];
+    await grantCheckInReward(fakeDb as any, 'p1', day({ artifactLevels: 1 }));
+    let inserts = h.state.inserts.filter((entry) => entry.table === schema.playerArtifacts);
+    expect(inserts).toHaveLength(1);
+    expect(inserts[0].values.artifactId).toBe('a2'); // 满级的 a1 不参与随机
+
+    h.state.inserts = [];
+    h.state.playerArtifacts.push({ playerId: 'p1', artifactId: 'a2', level: 20 });
+    await grantCheckInReward(fakeDb as any, 'p1', day({ artifactLevels: 5 }));
+    inserts = h.state.inserts.filter((entry) => entry.table === schema.playerArtifacts);
+    expect(inserts).toHaveLength(0);
+  });
+
+  it('artifactLevels: inactive artifacts are not in the pool', async () => {
+    h.state.artifactDefs = [{ id: 'a1', name: '神器甲', maxLevel: 20, isActive: false }];
+    await grantCheckInReward(fakeDb as any, 'p1', day({ artifactLevels: 1 }));
+    expect(h.state.inserts.filter((entry) => entry.table === schema.playerArtifacts)).toHaveLength(0);
+  });
+
+  it('artifactLevels 0: no artifact writes at all', async () => {
+    h.state.artifactDefs = [{ id: 'a1', name: '神器甲', maxLevel: 20, isActive: true }];
+    await grantCheckInReward(fakeDb as any, 'p1', day());
+    expect(h.state.inserts.filter((entry) => entry.table === schema.playerArtifacts)).toHaveLength(0);
   });
 });
