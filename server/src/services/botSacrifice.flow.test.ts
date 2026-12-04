@@ -14,6 +14,7 @@ const h = vi.hoisted(() => ({
     newProgress: 0,
     orders: [] as Array<{ orderId: string; fishId: string; rarity: string; remaining: number; createdAt: Date }>,
     orderRemainingAfter: 0,
+    existingContribs: [] as Array<{ id: string }>,
     inserts: [] as any[],
     surgeUpdates: [] as any[],
     cancellations: [] as any[],
@@ -28,6 +29,7 @@ vi.mock('../db/client.js', () => {
       if (c.table === schema.players) return [{ assets: s.assets }];
       if (c.table === schema.marketOrders) return s.orders;
       if (c.table === schema.arcaneSacrificeRounds) return s.todayRounds;
+      if (c.table === schema.arcaneSacrificeContributions) return s.existingContribs;
       return [];
     }
     if (c.op === 'update') {
@@ -85,8 +87,9 @@ vi.mock('../db/client.js', () => {
 import { runBotSacrificeDonations } from './botSacrifice.js';
 import { SURGE_BASE_DURATION_MS } from './sacrificeWindow.js';
 
-// 2026-12-04 10:30 北京时间 = 02:30Z（第一轮窗口 10:00–11:00 内）
-const WITHIN_WINDOW = new Date('2026-12-04T02:30:00Z');
+// 2026-12-04 10:55 北京时间 = 02:55Z（第一轮窗口 10:00–11:00 内，
+// 且晚于 p1:r1 的分散捐赠时刻 ≈10:49、p2:r1 ≈10:34）
+const WITHIN_WINDOW = new Date('2026-12-04T02:55:00Z');
 const AFTER_WINDOW = new Date('2026-12-04T03:30:00Z');
 
 beforeEach(() => {
@@ -103,6 +106,7 @@ beforeEach(() => {
   h.state.newProgress = 50_000;
   h.state.orders = [];
   h.state.orderRemainingAfter = 0;
+  h.state.existingContribs = [];
   h.state.inserts = [];
   h.state.surgeUpdates = [];
   h.state.cancellations = [];
@@ -237,7 +241,7 @@ describe('runBotSacrificeDonations flow', () => {
 
     vi.setSystemTime(new Date('2026-12-04T06:10:00Z')); // 14:10 → 顺延窗口尚未开始（轮次不应开放，但即使开放也不接受）
     // 窗口结束判定只看 end；开始由 jobs 控制。这里验证结束边界：
-    vi.setSystemTime(new Date('2026-12-04T07:00:00Z')); // 15:00 → 无顺延本应结束，顺延后仍在窗口内
+    vi.setSystemTime(new Date('2026-12-04T07:20:00Z')); // 15:20 → 无顺延本应结束，顺延后仍在窗口内（且已过 p1:r2 捐赠时刻 ≈15:12）
     const res = await runBotSacrificeDonations(['p1']);
     expect(res.donatedBots).toBe(1);
 
@@ -245,6 +249,30 @@ describe('runBotSacrificeDonations flow', () => {
     vi.setSystemTime(new Date('2026-12-04T07:30:00Z')); // 15:30 → 顺延窗口也已结束
     const res2 = await runBotSacrificeDonations(['p1']);
     expect(res2.donatedBots).toBe(0);
+    expect(h.state.inserts).toHaveLength(0);
+  });
+
+  it('once per round: a bot that already contributed this round never donates again', async () => {
+    h.state.existingContribs = [{ id: 'c1' }];
+    const res = await runBotSacrificeDonations(['p1']);
+    expect(res.donatedBots).toBe(0);
+    expect(h.state.inserts).toHaveLength(0);
+  });
+
+  it('once per round: second tick after a successful donation does not double-donate', async () => {
+    const first = await runBotSacrificeDonations(['p1']);
+    expect(first.donatedBots).toBe(1);
+    // 模拟首笔贡献已入账（真实 DB 由插入产生）
+    h.state.existingContribs = [{ id: 'c1' }];
+    const second = await runBotSacrificeDonations(['p1']);
+    expect(second.donatedBots).toBe(0);
+    expect(h.state.inserts).toHaveLength(1); // 仍只有第一笔
+  });
+
+  it('before the dispersed slot time → wait for a later tick (no donation yet)', async () => {
+    vi.setSystemTime(new Date('2026-12-04T02:00:00Z')); // 窗口起点，p1:r1 时刻 ≈02:49 尚未到
+    const res = await runBotSacrificeDonations(['p1']);
+    expect(res.donatedBots).toBe(0);
     expect(h.state.inserts).toHaveLength(0);
   });
 });

@@ -2,7 +2,7 @@ import { and, eq, inArray, sql } from 'drizzle-orm';
 import { db } from '../db/client.js';
 import * as schema from '../db/schema.js';
 import { loadBotConfig } from './botConfig.js';
-import { loadSacrificeWindowHours, extensionFromRounds, roundWindowExpired, surgeEndsAtForProgress } from './sacrificeWindow.js';
+import { loadSacrificeWindowHours, extensionFromRounds, roundWindowBounds, surgeEndsAtForProgress } from './sacrificeWindow.js';
 import { ARCANE_SACRIFICE_FISH_POINTS, planFishContribution } from './routeAssistantSacrifice.js';
 import { invalidateArcaneSurgeWeatherCache } from './weather.js';
 import { serverNow } from './testClock.js';
@@ -14,6 +14,21 @@ function chinaDate(d = serverNow()): string {
   const p = (n: number) => String(n).padStart(2, '0');
   const china = new Date(d.getTime() + 8 * 3600 * 1000);
   return `${china.getUTCFullYear()}-${p(china.getUTCMonth() + 1)}-${p(china.getUTCDate())}`;
+}
+
+/**
+ * 人机在窗口内的捐赠时刻（确定性分散）：FNV 哈希 (playerId:roundId) → [0,1)。
+ * 捐赠时刻 = 窗口起点 + fraction × 窗口时长。同一人机同一轮次时刻固定，
+ * 不同人机均匀散布在整个窗口，使进度平滑增长；无需额外存储。
+ */
+export function botDonationSlotFraction(playerId: string, roundId: string): number {
+  let h = 2166136261;
+  const s = `${playerId}:${roundId}`;
+  for (let i = 0; i < s.length; i += 1) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return (h >>> 0) / 4294967296;
 }
 
 /** 偏移衰减常数：越大偏移越集中在低位。K=45 时非零分支中位偏移≈1.5%、P(>5%|非零)≈9.4%。 */
@@ -66,11 +81,13 @@ interface DonationOutcome {
 }
 
 /**
- * 奥术献祭窗口期内，人机按捐赠倍率向当前开放轮次捐赠：
- * - 金币/遗物轮：直接扣减对应资产；
- * - 鱼获轮：人机的鱼资产即市场在售挂单（钓获后立即挂单），从挂单中扣减并按稀有度计分。
- * 资产不够（算不出最低捐赠额）的人机跳过。达标后窗口期内继续按最低倍率溢出捐赠，
- * 溢出按百分比延长奥秘涌流；奖励由定时任务在窗口结束时统一结算。
+ * 奥术献祭窗口期内，人机按捐赠倍率向当前开放轮次捐赠（每轮每人机只捐一次）：
+ * - 捐赠总额 = 资产 × (设定倍率 + 一次性偏移)，偏移分布：80% 为 0、>5% 占比 ≤2%；
+ * - 捐赠时刻 = 窗口起点 + 哈希(playerId:roundId) 分散在窗口内，进度平滑增长；
+ * - 金币/遗物轮：直接扣减对应资产；鱼获轮：从市场在售挂单中扣减并按稀有度计分；
+ * - 资产不够（算不出最低捐赠额）的人机跳过，时刻过后资产补足仍可捐（仍只一次）；
+ * - 达标后窗口期内未捐过的人机仍可捐赠（溢出），溢出按百分比延长奥秘涌流；
+ * - 奖励由定时任务在窗口结束时统一结算。
  */
 export async function runBotSacrificeDonations(botPlayerIds: string[]): Promise<BotSacrificeTickResult> {
   const empty: BotSacrificeTickResult = { donatedBots: 0, contributionValue: 0, roundCompleted: false };
@@ -106,9 +123,27 @@ export async function runBotSacrificeDonations(botPlayerIds: string[]): Promise<
         }).from(schema.arcaneSacrificeRounds)
           .where(eq(schema.arcaneSacrificeRounds.dayDate, today))
           .orderBy(schema.arcaneSacrificeRounds.roundNumber);
-        if (roundWindowExpired(now, today, Number(round.round_number), windowHours, extensionFromRounds(todayRounds), round.opens_at ? new Date(round.opens_at) : null)) {
+        const opensAt = round.opens_at ? new Date(round.opens_at) : null;
+        const bounds = roundWindowBounds(today, Number(round.round_number), windowHours, extensionFromRounds(todayRounds), opensAt);
+        if (now >= bounds.endAt) {
           return { stop: true as const };
         }
+
+        // 每轮只捐一次：本轮已有贡献记录则跳过（排行榜总额 = 资产 × (设定倍率+偏移)）
+        const already = await tx.select({ id: schema.arcaneSacrificeContributions.id })
+          .from(schema.arcaneSacrificeContributions)
+          .where(and(
+            eq(schema.arcaneSacrificeContributions.roundId, round.id),
+            eq(schema.arcaneSacrificeContributions.playerId, playerId),
+          ))
+          .limit(1);
+        if (already.length) return {};
+
+        // 捐赠时刻在窗口内确定性分散：未到该人机的时刻则等后续 tick
+        const slotMs = bounds.startAt.getTime()
+          + botDonationSlotFraction(playerId, String(round.id)) * (bounds.endAt.getTime() - bounds.startAt.getTime());
+        if (now.getTime() < slotMs) return {};
+
         let value = 0;
         let inputQuantity = 0;
 
