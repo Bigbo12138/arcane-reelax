@@ -14,6 +14,7 @@ import { withPlayerLock } from '../services/playerLock.js';
 import { ensureNextMasteryTarget, recomputePlayerBiomeMastery } from '../services/mastery.js';
 import { invalidateArcaneSurgeWeatherCache } from '../services/weather.js';
 import { ARCANE_SACRIFICE_FISH_POINTS, contributionCapacity } from '../services/routeAssistantSacrifice.js';
+import { loadSacrificeWindowHours, extensionFromRounds, roundWindowExpired, roundWindowBounds, surgeEndsAtForProgress } from '../services/sacrificeWindow.js';
 import {
   assignWeeklyTournamentGroupTx,
   computePersonalTournamentReward,
@@ -1222,6 +1223,8 @@ export async function registerCompetitionRoutes(app: FastifyInstance) {
     const today = chinaDate();
     const fishPointsMap: Record<string, number> = { common: 1, uncommon: 3, fine: 5, rare: 15, epic: 30 };
 
+    const sacrificeWindowHours = await loadSacrificeWindowHours();
+
     const txOutcome = await withPlayerLock(authPlayer.id, async (tx) => {
       if (idempotencyKey) {
         const existing = (await tx.select().from(schema.arcaneSacrificeContributions).where(and(
@@ -1240,7 +1243,7 @@ export async function registerCompetitionRoutes(app: FastifyInstance) {
       }
 
       const lockedRoundRes = await tx.execute(sql`
-        SELECT id, day_date, round_number, cycle_ordinal, resource_type, target, progress, status
+        SELECT id, day_date, round_number, cycle_ordinal, resource_type, target, progress, status, completed_at
         FROM "arcane_sacrifice_rounds"
         WHERE day_date = ${today} AND status = 'open'
         ORDER BY round_number ASC
@@ -1251,6 +1254,18 @@ export async function registerCompetitionRoutes(app: FastifyInstance) {
       if (!roundRow) throw new AppError('ROUND_CLOSED', '当前没有可贡献的轮次。');
       if (roundRow.resource_type !== resourceType) {
         throw new AppError('WRONG_RESOURCE', `本轮需要献祭 ${roundRow.resource_type}。`);
+      }
+
+      // 窗口期校验（按轮次：第一轮 10:00 起，第二轮 14:00+顺延期 起）；窗口内达标后仍可溢出捐赠
+      const todayRoundRows = await tx.select({
+        completedAt: schema.arcaneSacrificeRounds.completedAt,
+        effectEndsAt: schema.arcaneSacrificeRounds.effectEndsAt,
+      }).from(schema.arcaneSacrificeRounds)
+        .where(eq(schema.arcaneSacrificeRounds.dayDate, today))
+        .orderBy(asc(schema.arcaneSacrificeRounds.roundNumber));
+      const extensionMs = extensionFromRounds(todayRoundRows);
+      if (roundWindowExpired(new Date(), today, Number(roundRow.round_number), sacrificeWindowHours, extensionMs)) {
+        throw new AppError('ROUND_CLOSED', '奥术献祭窗口期已结束。');
       }
 
       if (parsedEnvelope.playerLimitPercentage !== undefined) {
@@ -1342,14 +1357,13 @@ export async function registerCompetitionRoutes(app: FastifyInstance) {
       let roundCompleted = false;
       if (updatedRound && Number(updatedRound.progress) >= Number(updatedRound.target)) {
         roundCompleted = true;
-        if (updatedRound.status === 'open') {
-          const now = new Date();
-          await tx.update(schema.arcaneSacrificeRounds).set({
-            status: 'completed',
-            completedAt: now,
-            effectEndsAt: new Date(now.getTime() + 4 * 3600 * 1000),
-          }).where(eq(schema.arcaneSacrificeRounds.id, roundRow.id));
-        }
+        // 达标立即触发奥秘涌流（4h）；轮次保持 open，窗口期内可继续溢出捐赠，
+        // 溢出按「溢出/目标」百分比等比延长涌流。奖励在窗口结束时统一结算。
+        const completedAt = updatedRound.completedAt ?? new Date();
+        await tx.update(schema.arcaneSacrificeRounds).set({
+          completedAt,
+          effectEndsAt: surgeEndsAtForProgress(completedAt, Number(updatedRound.target), Number(updatedRound.progress)),
+        }).where(eq(schema.arcaneSacrificeRounds.id, roundRow.id));
       }
 
       return { roundId: roundRow.id, resourceType, inputQuantity, contributionValue, roundCompleted };
@@ -1357,7 +1371,6 @@ export async function registerCompetitionRoutes(app: FastifyInstance) {
 
     if (txOutcome.roundCompleted) {
       invalidateArcaneSurgeWeatherCache();
-      await settleArcaneRound(txOutcome.roundId);
     }
 
     const overview = await buildSacrificeOverview(authPlayer.id);
@@ -2049,7 +2062,7 @@ async function getPlayerArcaneTrophyCounts(playerId: string): Promise<ArcaneTrop
   return counts;
 }
 
-async function settleArcaneRound(roundId: string): Promise<ArcaneRoundSettlement> {
+export async function settleArcaneRound(roundId: string): Promise<ArcaneRoundSettlement> {
   const existing = await loadArcaneRoundSettlement(roundId);
   if (existing) return existing;
 
@@ -2155,7 +2168,13 @@ async function buildSacrificeOverview(playerId: string) {
   }
   const current = rounds.find((r) => r.status === 'open') ?? null;
   const nextTypes = ['fish', 'gold', 'relic'];
-  const surge = completed[completed.length - 1];
+  // 涌流展示与 weather.ts 一致：取 effectEndsAt 最晚且仍在生效的轮次（达标后立即生效，溢出会延长）
+  const nowDate = new Date();
+  const surge = rounds
+    .filter((r) => r.effectEndsAt && r.effectEndsAt > nowDate)
+    .sort((a, b) => b.effectEndsAt!.getTime() - a.effectEndsAt!.getTime())[0];
+  const overviewWindowHours = await loadSacrificeWindowHours();
+  const overviewExtensionMs = extensionFromRounds(rounds);
 
   const fish = await db.select().from(schema.fish);
   const fishMap = new Map(fish.map((f) => [f.id, f]));
@@ -2181,7 +2200,7 @@ async function buildSacrificeOverview(playerId: string) {
     resourceType: roundNumber === 1 ? 'fish' : 'gold',
     target: roundNumber === 1 ? 4862900 : 3000000,
     progress: 0,
-    opensAt: new Date(Date.now() + (roundNumber - 1) * 4 * 3600000),
+    opensAt: roundWindowBounds(today, roundNumber, overviewWindowHours, 0).startAt,
     completedAt: null,
     rewardSettlesAt: null,
     settledAt: null,
@@ -2191,19 +2210,18 @@ async function buildSacrificeOverview(playerId: string) {
     const first = displayRounds[0];
     const nextOrdinal = Number(first.cycleOrdinal ?? 1) + 1;
     const nextType = nextTypes[(Math.max(0, nextTypes.indexOf(first.resourceType)) + 1) % nextTypes.length];
-    const cooldownEnd = first.effectEndsAt
-      ? new Date(first.effectEndsAt)
-      : new Date((first.completedAt ? new Date(first.completedAt).getTime() : Date.now()) + 2 * 3600000);
+    // 第二轮固定 14:00 开始；第一轮溢出延长涌流时顺时延后
+    const round2Start = roundWindowBounds(today, 2, overviewWindowHours, overviewExtensionMs).startAt;
     displayRounds.push({
       id: `virtual_${today}_2`,
       dayDate: today,
       roundNumber: Number(first.roundNumber ?? 1) + 1,
-      status: first.status === 'completed' ? 'cooldown' : 'scheduled',
+      status: 'scheduled',
       cycleOrdinal: nextOrdinal,
       resourceType: nextType,
       target: nextTargetMap[nextType] ?? 3000000,
       progress: 0,
-      opensAt: cooldownEnd,
+      opensAt: round2Start,
       completedAt: null,
       rewardSettlesAt: null,
       settledAt: null,

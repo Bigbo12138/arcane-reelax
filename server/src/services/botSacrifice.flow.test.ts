@@ -1,0 +1,238 @@
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import * as schema from '../db/schema.js';
+
+// 脚本化假 DB：真实执行 runBotSacrificeDonations 的完整流程
+//（窗口判定→资产扣减→贡献入账→达标触发涌流→溢出延长涌流；结算已移至窗口结束的定时任务）
+const h = vi.hoisted(() => ({
+  state: {
+    settings: { enabled: true, donationRatePercent: 1, windowHours: 1 } as Record<string, unknown>,
+    round: null as null | { id: string; resource_type: string; target: number; progress: number; round_number: number; completed_at: Date | null },
+    todayRounds: [] as Array<{ completedAt: Date | null; effectEndsAt: Date | null }>,
+    roundCompletedAt: null as Date | null,
+    assets: 0,
+    deductOk: true,
+    newProgress: 0,
+    orders: [] as Array<{ orderId: string; fishId: string; rarity: string; remaining: number; createdAt: Date }>,
+    orderRemainingAfter: 0,
+    inserts: [] as any[],
+    surgeUpdates: [] as any[],
+    cancellations: [] as any[],
+  },
+}));
+
+vi.mock('../db/client.js', () => {
+  const resolve = (c: any): any => {
+    const s = h.state;
+    if (c.op === 'select') {
+      if (c.table === schema.globalSettings) return [{ key: 'bot.config', value: s.settings }];
+      if (c.table === schema.players) return [{ assets: s.assets }];
+      if (c.table === schema.marketOrders) return s.orders;
+      if (c.table === schema.arcaneSacrificeRounds) return s.todayRounds;
+      return [];
+    }
+    if (c.op === 'update') {
+      if (c.table === schema.players) return c.returningFields ? (s.deductOk ? [{ id: 'p1' }] : []) : undefined;
+      if (c.table === schema.marketOrders) {
+        if (c.returningFields) return [{ remaining: s.orderRemainingAfter }];
+        if (c.setValues?.status === 'cancelled') s.cancellations.push(c.setValues);
+        return undefined;
+      }
+      if (c.table === schema.arcaneSacrificeRounds) {
+        if (c.returningFields) return [{ progress: s.newProgress, target: s.round?.target ?? 0, completedAt: s.roundCompletedAt }];
+        s.surgeUpdates.push(c.setValues);
+        return undefined;
+      }
+      return undefined;
+    }
+    if (c.op === 'insert') {
+      if (c.table === schema.arcaneSacrificeContributions) s.inserts.push(c.insertValues);
+      return undefined;
+    }
+    return undefined;
+  };
+  const makeChain = (op: string, table?: any) => {
+    const c: any = { op, table };
+    c.from = (t: any) => { c.table = t; return c; };
+    c.innerJoin = () => c;
+    c.where = () => c;
+    c.groupBy = () => c;
+    c.orderBy = () => c;
+    c.limit = () => c;
+    c.set = (v: any) => { c.setValues = v; return c; };
+    c.values = (v: any) => { c.insertValues = v; return c; };
+    c.returning = (f: any) => { c.returningFields = f ?? {}; return c; };
+    c.onConflictDoNothing = () => c;
+    c.onConflictDoUpdate = () => c;
+    c.then = (onFulfilled: any) => Promise.resolve(resolve(c)).then(onFulfilled);
+    return c;
+  };
+  const tx: any = {
+    select: (f?: any) => makeChain('select', undefined),
+    insert: (t: any) => makeChain('insert', t),
+    update: (t: any) => makeChain('update', t),
+    execute: async () => ({ rows: h.state.round ? [h.state.round] : [] }),
+  };
+  const db: any = {
+    select: (f?: any) => makeChain('select', undefined),
+    insert: (t: any) => makeChain('insert', t),
+    update: (t: any) => makeChain('update', t),
+    execute: async () => ({ rows: h.state.round ? [h.state.round] : [] }),
+    transaction: async (cb: any) => cb(tx),
+  };
+  return { db, pool: {} };
+});
+
+import { runBotSacrificeDonations } from './botSacrifice.js';
+import { SURGE_BASE_DURATION_MS } from './sacrificeWindow.js';
+
+// 2026-12-04 10:30 北京时间 = 02:30Z（第一轮窗口 10:00–11:00 内）
+const WITHIN_WINDOW = new Date('2026-12-04T02:30:00Z');
+const AFTER_WINDOW = new Date('2026-12-04T03:30:00Z');
+
+beforeEach(() => {
+  vi.useFakeTimers();
+  vi.setSystemTime(WITHIN_WINDOW);
+  h.state.settings = { enabled: true, donationRatePercent: 1, windowHours: 1 };
+  h.state.round = { id: 'r1', resource_type: 'gold', target: 100_000, progress: 50_000, round_number: 1, completed_at: null };
+  h.state.todayRounds = [{ completedAt: null, effectEndsAt: null }];
+  h.state.roundCompletedAt = null;
+  h.state.assets = 1_000_000;
+  h.state.deductOk = true;
+  h.state.newProgress = 50_000;
+  h.state.orders = [];
+  h.state.orderRemainingAfter = 0;
+  h.state.inserts = [];
+  h.state.surgeUpdates = [];
+  h.state.cancellations = [];
+});
+
+afterEach(() => {
+  vi.useRealTimers();
+});
+
+describe('runBotSacrificeDonations flow', () => {
+  it('gold round: reaching target triggers 4h surge immediately, round stays open (no settlement here)', async () => {
+    h.state.newProgress = 100_000;
+    const res = await runBotSacrificeDonations(['p1']);
+    expect(res.donatedBots).toBe(1);
+    expect(res.roundCompleted).toBe(true);
+    expect(h.state.inserts).toHaveLength(1);
+    expect(h.state.inserts[0]).toMatchObject({ roundId: 'r1', playerId: 'p1', resourceType: 'gold', amount: 50_000, inputQuantity: 50_000 });
+    expect(h.state.surgeUpdates).toHaveLength(1);
+    expect(h.state.surgeUpdates[0].completedAt.toISOString()).toBe(WITHIN_WINDOW.toISOString());
+    expect(h.state.surgeUpdates[0].effectEndsAt.getTime()).toBe(WITHIN_WINDOW.getTime() + SURGE_BASE_DURATION_MS);
+    expect(h.state.surgeUpdates[0].status).toBeUndefined(); // 不再标记 completed，窗口内可溢出
+  });
+
+  it('gold round: partial donation keeps round open without surge', async () => {
+    h.state.assets = 10_000; // 资产 < 剩余目标 → 全捐
+    h.state.newProgress = 60_000;
+    const res = await runBotSacrificeDonations(['p1']);
+    expect(res.roundCompleted).toBe(false);
+    expect(h.state.inserts[0].amount).toBe(10_000);
+    expect(h.state.surgeUpdates).toHaveLength(0);
+  });
+
+  it('overflow: after target reached bots keep donating the minimum rate and extend the surge proportionally', async () => {
+    const completedAt = new Date('2026-12-04T02:10:00Z');
+    h.state.round = { id: 'r1', resource_type: 'gold', target: 100_000, progress: 100_000, round_number: 1, completed_at: completedAt };
+    h.state.roundCompletedAt = completedAt;
+    h.state.newProgress = 110_000; // 溢出 10%
+    const res = await runBotSacrificeDonations(['p1']);
+    expect(res.donatedBots).toBe(1);
+    expect(h.state.inserts[0].amount).toBe(10_000); // 1_000_000 × 1%（剩余目标为 0 时按最低倍率）
+    expect(h.state.surgeUpdates).toHaveLength(1);
+    expect(h.state.surgeUpdates[0].completedAt.getTime()).toBe(completedAt.getTime()); // 不重置达标时间
+    expect(h.state.surgeUpdates[0].effectEndsAt.getTime()).toBe(completedAt.getTime() + SURGE_BASE_DURATION_MS * 1.1);
+  });
+
+  it('overflow: loop continues to the next bot after target reached (no early break)', async () => {
+    h.state.newProgress = 100_000;
+    const res = await runBotSacrificeDonations(['p1', 'p2']);
+    expect(res.donatedBots).toBe(2);
+    expect(h.state.inserts).toHaveLength(2);
+  });
+
+  it('overflow: surge extension is capped at 8h total even for huge overflow', async () => {
+    const completedAt = new Date('2026-12-04T02:10:00Z');
+    h.state.round = { id: 'r1', resource_type: 'gold', target: 100_000, progress: 100_000, round_number: 1, completed_at: completedAt };
+    h.state.roundCompletedAt = completedAt;
+    h.state.newProgress = 1_000_000; // 溢出 900%
+    const res = await runBotSacrificeDonations(['p1']);
+    expect(res.donatedBots).toBe(1);
+    expect(h.state.surgeUpdates).toHaveLength(1);
+    expect(h.state.surgeUpdates[0].effectEndsAt.getTime()).toBe(completedAt.getTime() + 8 * 3600_000);
+  });
+
+  it('negative: outside window → no donation at all', async () => {
+    vi.setSystemTime(AFTER_WINDOW);
+    const res = await runBotSacrificeDonations(['p1']);
+    expect(res.donatedBots).toBe(0);
+    expect(h.state.inserts).toHaveLength(0);
+  });
+
+  it('negative: assets below minimum (99 gold at 1%) → skip', async () => {
+    h.state.assets = 99;
+    const res = await runBotSacrificeDonations(['p1']);
+    expect(res.donatedBots).toBe(0);
+    expect(h.state.inserts).toHaveLength(0);
+  });
+
+  it('negative: donation rate 0 → skip', async () => {
+    h.state.settings = { enabled: true, donationRatePercent: 0, windowHours: 1 };
+    const res = await runBotSacrificeDonations(['p1']);
+    expect(h.state.inserts).toHaveLength(0);
+  });
+
+  it('negative: bots disabled → skip', async () => {
+    h.state.settings = { enabled: false, donationRatePercent: 1, windowHours: 1 };
+    const res = await runBotSacrificeDonations(['p1']);
+    expect(h.state.inserts).toHaveLength(0);
+  });
+
+  it('negative: no open round → skip', async () => {
+    h.state.round = null;
+    const res = await runBotSacrificeDonations(['p1']);
+    expect(res.donatedBots).toBe(0);
+    expect(h.state.inserts).toHaveLength(0);
+  });
+
+  it('fish round: consumes market sell orders and scores by rarity', async () => {
+    h.state.round = { id: 'r2', resource_type: 'fish', target: 100_000, progress: 0, round_number: 1, completed_at: null };
+    h.state.orders = [
+      { orderId: 'o1', fishId: 'f1', rarity: 'common', remaining: 500, createdAt: new Date() },
+    ];
+    h.state.orderRemainingAfter = 0;
+    h.state.newProgress = 500;
+    const res = await runBotSacrificeDonations(['p1']);
+    expect(res.donatedBots).toBe(1);
+    expect(h.state.inserts[0]).toMatchObject({ roundId: 'r2', resourceType: 'fish', amount: 500, inputQuantity: 500 });
+    expect(h.state.cancellations).toHaveLength(1); // 挂单扣空后取消
+  });
+
+  it('negative fish round: no market orders (资产不够) → skip', async () => {
+    h.state.round = { id: 'r2', resource_type: 'fish', target: 100_000, progress: 0, round_number: 1, completed_at: null };
+    h.state.orders = [];
+    const res = await runBotSacrificeDonations(['p1']);
+    expect(h.state.inserts).toHaveLength(0);
+  });
+
+  it('round 2: window is 14:00 + surge extension (24min delay → 14:24–15:24)', async () => {
+    const completedAt = new Date('2026-12-04T02:10:00Z');
+    h.state.round = { id: 'r2', resource_type: 'gold', target: 100_000, progress: 0, round_number: 2, completed_at: null };
+    h.state.todayRounds = [{ completedAt, effectEndsAt: new Date(completedAt.getTime() + SURGE_BASE_DURATION_MS * 1.1) }];
+    h.state.newProgress = 50_000;
+
+    vi.setSystemTime(new Date('2026-12-04T06:10:00Z')); // 14:10 → 顺延窗口尚未开始（轮次不应开放，但即使开放也不接受）
+    // 窗口结束判定只看 end；开始由 jobs 控制。这里验证结束边界：
+    vi.setSystemTime(new Date('2026-12-04T07:00:00Z')); // 15:00 → 无顺延本应结束，顺延后仍在窗口内
+    const res = await runBotSacrificeDonations(['p1']);
+    expect(res.donatedBots).toBe(1);
+
+    h.state.inserts = [];
+    vi.setSystemTime(new Date('2026-12-04T07:30:00Z')); // 15:30 → 顺延窗口也已结束
+    const res2 = await runBotSacrificeDonations(['p1']);
+    expect(res2.donatedBots).toBe(0);
+    expect(h.state.inserts).toHaveLength(0);
+  });
+});

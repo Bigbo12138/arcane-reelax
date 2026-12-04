@@ -1,0 +1,59 @@
+import { eq } from 'drizzle-orm';
+import { db } from '../db/client.js';
+import * as schema from '../db/schema.js';
+
+export interface BotConfig {
+  enabled: boolean;
+  /** 难度倍率：缩放人机目标等级与成长上限（相对真人主流水平），1 = 原有行为 */
+  difficulty: number;
+  /** 市场售卖倍率：人机挂单价格 = 鱼基础售价 × 稀有度倍率 × 该倍率 */
+  marketSellMultiplier: number;
+  /** 捐赠倍率（百分比）：奥术献祭时人机至少捐出资产的该百分比，尽可能捐满目标；资产不足则不捐 */
+  donationRatePercent: number;
+}
+
+export const DEFAULT_BOT_CONFIG: BotConfig = {
+  enabled: true,
+  difficulty: 1,
+  marketSellMultiplier: 1,
+  donationRatePercent: 1,
+};
+
+export const BOT_CONFIG_LIMITS = {
+  difficulty: { min: 0.1, max: 5 },
+  marketSellMultiplier: { min: 0.1, max: 10 },
+  donationRatePercent: { min: 0, max: 100 },
+} as const;
+
+function clampNumber(raw: unknown, min: number, max: number, fallback: number): number {
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(max, Math.max(min, n));
+}
+
+export function sanitizeBotConfig(raw: unknown): BotConfig {
+  const obj = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
+  return {
+    enabled: typeof obj.enabled === 'boolean' ? obj.enabled : DEFAULT_BOT_CONFIG.enabled,
+    difficulty: clampNumber(obj.difficulty, BOT_CONFIG_LIMITS.difficulty.min, BOT_CONFIG_LIMITS.difficulty.max, DEFAULT_BOT_CONFIG.difficulty),
+    marketSellMultiplier: clampNumber(obj.marketSellMultiplier, BOT_CONFIG_LIMITS.marketSellMultiplier.min, BOT_CONFIG_LIMITS.marketSellMultiplier.max, DEFAULT_BOT_CONFIG.marketSellMultiplier),
+    donationRatePercent: clampNumber(obj.donationRatePercent, BOT_CONFIG_LIMITS.donationRatePercent.min, BOT_CONFIG_LIMITS.donationRatePercent.max, DEFAULT_BOT_CONFIG.donationRatePercent),
+  };
+}
+
+export async function loadBotConfig(): Promise<BotConfig> {
+  const row = (await db.select().from(schema.globalSettings).where(eq(schema.globalSettings.key, 'bot.config')))[0];
+  return sanitizeBotConfig(row?.value);
+}
+
+export async function updateBotConfig(patch: Partial<BotConfig>): Promise<BotConfig> {
+  const current = await loadBotConfig();
+  const next = sanitizeBotConfig({ ...current, ...patch });
+  const value = { ...next, updatedAt: new Date().toISOString() };
+  await db.insert(schema.globalSettings).values({ key: 'bot.config', value })
+    .onConflictDoUpdate({
+      target: schema.globalSettings.key,
+      set: { value, updatedAt: new Date() },
+    });
+  return next;
+}

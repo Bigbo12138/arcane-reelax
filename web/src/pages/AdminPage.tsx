@@ -785,12 +785,28 @@ function AdminEventsTab({ toast, onChanged }: { toast: (s: string) => void; onCh
   const [lightMinutes, setLightMinutes] = useState('60');
   const [broadcastMsg, setBroadcastMsg] = useState('');
   const [broadcastMin, setBroadcastMin] = useState('30');
+  const [windowHours, setWindowHours] = useState('1');
+  const [windowInfo, setWindowInfo] = useState<any>(null);
 
   const loadBuffs = async () => {
     const r = await apiGet<any>('/api/admin/global-buffs').catch(() => null);
     setActiveBuffs(r?.items ?? []);
   };
-  useEffect(() => { loadBuffs(); }, []);
+  const loadSacrificeWindow = async () => {
+    const r = await apiGet<any>('/api/admin/events/sacrifice/window').catch(() => null);
+    if (r) { setWindowHours(String(r.hours)); setWindowInfo(r); }
+  };
+  useEffect(() => { loadBuffs(); loadSacrificeWindow(); }, []);
+
+  const saveSacrificeWindow = async () => {
+    const hours = Number(windowHours);
+    if (!Number.isInteger(hours) || hours < 1 || hours > 24) { toast('窗口时长需为 1–24 的整数（小时）'); return; }
+    try {
+      const r = await apiPost<any>('/api/admin/events/sacrifice/window', { hours });
+      setWindowInfo(r);
+      toast(`奥术献祭窗口期已设为 ${hours} 小时`);
+    } catch (e: any) { toast(`设置失败：${e.message}`); }
+  };
 
   return (
     <div className="admin-panels">
@@ -812,6 +828,20 @@ function AdminEventsTab({ toast, onChanged }: { toast: (s: string) => void; onCh
             toast('已强制完成当前轮'); onChanged();
           }}>强制完成当前轮</button>
         </div>
+      </section>
+
+      <section className="admin-panel">
+        <h3>奥术献祭 · 窗口期</h3>
+        <div className="admin-toolbar">
+          <label>窗口时长（小时，1–24）<input style={{ width: 90 }} value={windowHours} onChange={(e) => setWindowHours(e.target.value)} /></label>
+          <button className="primary-button" type="button" onClick={saveSacrificeWindow}>保存窗口期</button>
+        </div>
+        <p className="muted" style={{ fontSize: 12, marginTop: 8 }}>
+          第一轮每日 10:00（北京时间）开启，持续 {windowInfo?.hours ?? windowHours} 小时（设 1 即 10:00–11:00）；
+          第二轮 14:00 开启、相同时长{windowInfo?.todayRound2Window ? `（今日：${fmtCnDateTime(windowInfo.todayRound2Window.startAt)} ~ ${fmtCnDateTime(windowInfo.todayRound2Window.endAt)}）` : ''}。
+          达标立即触发 4 小时奥秘涌流；窗口期内可继续溢出捐赠，溢出按「溢出/目标」百分比等比延长涌流（封顶 8 小时），第一轮延长多久第二轮就顺时延后多久（最晚 18:00 开始）。
+          奖励（含溢出贡献）在窗口结束时统一结算；未达标轮次窗口结束自动关闭。人机按「人机管理 → 捐赠倍率」参与，达标后按最低倍率继续溢出捐赠。
+        </p>
       </section>
 
       <section className="admin-panel">

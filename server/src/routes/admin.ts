@@ -18,6 +18,10 @@ import { playerProbabilityKey, ensurePlayerProbabilityOverrides, FISH_RARITY_WEI
 import { adminFishGrantInput, grantFishToPlayer } from '../services/adminFishGrant.js';
 import { extendConvenienceEntitlementsForLighthouseTx } from '../services/lighthouseConvenience.js';
 import { getAdminPlayerInspector, updateAdminPlayerAttributes, updateAdminPlayerGear } from '../services/adminPlayerInspector.js';
+import { updateBotConfig, BOT_CONFIG_LIMITS } from '../services/botConfig.js';
+import { loadSacrificeWindowHours, updateSacrificeWindowHours, sacrificeWindowBounds, extensionFromRounds, roundWindowBounds, SACRIFICE_START_HOUR_CHINA, SACRIFICE_ROUND2_START_HOUR_CHINA, SACRIFICE_WINDOW_HOURS_LIMITS } from '../services/sacrificeWindow.js';
+import { settleArcaneRound } from './competition.js';
+import { invalidateArcaneSurgeWeatherCache } from '../services/weather.js';
 
 // Admin auth: HMAC-signed, expiring session cookie. Set credentials in .env.
 const ADMIN_COOKIE = 'arcane-reelax-admin';
@@ -560,8 +564,15 @@ export async function registerAdminRoutes(app: FastifyInstance) {
       target: z.number().int().min(1),
       surgeHours: z.number().int().min(1).max(24).default(4),
     }).parse(req.body as any);
-    // close any open round
-    await db.update(schema.arcaneSacrificeRounds).set({ status: 'completed', completedAt: new Date(), effectEndsAt: new Date() }).where(eq(schema.arcaneSacrificeRounds.status, 'open'));
+    // 结束当前开放轮次：已达标（含溢出）的结算发奖，未达标的直接关闭
+    const openRounds = await db.select().from(schema.arcaneSacrificeRounds).where(eq(schema.arcaneSacrificeRounds.status, 'open'));
+    for (const r of openRounds) {
+      const reached = Boolean(r.completedAt) || Number(r.progress) >= Number(r.target);
+      await db.update(schema.arcaneSacrificeRounds)
+        .set({ status: reached ? 'completed' : 'closed', completedAt: r.completedAt ?? new Date() })
+        .where(eq(schema.arcaneSacrificeRounds.id, r.id));
+      if (reached) await settleArcaneRound(r.id);
+    }
     const today = chinaDate();
     const existing = await db.select().from(schema.arcaneSacrificeRounds).where(eq(schema.arcaneSacrificeRounds.dayDate, today));
     const roundNumber = existing.length + 1;
@@ -582,12 +593,50 @@ export async function registerAdminRoutes(app: FastifyInstance) {
     await requireAdmin(req, reply);
     const round = (await db.select().from(schema.arcaneSacrificeRounds).where(eq(schema.arcaneSacrificeRounds.status, 'open')).orderBy(asc(schema.arcaneSacrificeRounds.roundNumber)).limit(1))[0];
     if (!round) throw new AppError('NO_OPEN_ROUND', '当前没有进行中的轮次。');
+    const now = new Date();
     await db.update(schema.arcaneSacrificeRounds).set({
-      status: 'completed', completedAt: new Date(),
+      status: 'completed', completedAt: round.completedAt ?? now,
       progress: round.target,
-      effectEndsAt: new Date(Date.now() + 4 * 3600 * 1000),
+      effectEndsAt: new Date((round.completedAt ?? now).getTime() + 4 * 3600 * 1000),
     }).where(eq(schema.arcaneSacrificeRounds.id, round.id));
+    invalidateArcaneSurgeWeatherCache();
+    await settleArcaneRound(round.id);
     return { success: true };
+  });
+
+  app.get('/api/admin/events/sacrifice/window', async (req, reply) => {
+    await requireAdmin(req, reply);
+    const hours = await loadSacrificeWindowHours();
+    const today = chinaDate();
+    const bounds = sacrificeWindowBounds(today, hours);
+    const todayRounds = await db.select({
+      completedAt: schema.arcaneSacrificeRounds.completedAt,
+      effectEndsAt: schema.arcaneSacrificeRounds.effectEndsAt,
+    }).from(schema.arcaneSacrificeRounds)
+      .where(eq(schema.arcaneSacrificeRounds.dayDate, today))
+      .orderBy(asc(schema.arcaneSacrificeRounds.roundNumber));
+    const extensionMs = extensionFromRounds(todayRounds);
+    const round2 = roundWindowBounds(today, 2, hours, extensionMs);
+    return {
+      hours,
+      startHourChina: SACRIFICE_START_HOUR_CHINA,
+      round2StartHourChina: SACRIFICE_ROUND2_START_HOUR_CHINA,
+      limits: SACRIFICE_WINDOW_HOURS_LIMITS,
+      todayWindow: { startAt: bounds.startAt.toISOString(), endAt: bounds.endAt.toISOString() },
+      todayRound2Window: { startAt: round2.startAt.toISOString(), endAt: round2.endAt.toISOString() },
+      surgeExtensionMs: extensionMs,
+    };
+  });
+
+  app.post('/api/admin/events/sacrifice/window', async (req, reply) => {
+    await requireAdmin(req, reply);
+    const body = z.object({
+      hours: z.number().int().min(SACRIFICE_WINDOW_HOURS_LIMITS.min).max(SACRIFICE_WINDOW_HOURS_LIMITS.max),
+    }).parse(req.body as any);
+    const hours = await updateSacrificeWindowHours(body.hours);
+    await audit(ADMIN_USERNAME, 'events.sacrifice.window', 'event', 'arcane_sacrifice', { hours });
+    const bounds = sacrificeWindowBounds(chinaDate(), hours);
+    return { success: true, hours, todayWindow: { startAt: bounds.startAt.toISOString(), endAt: bounds.endAt.toISOString() } };
   });
 
   // ============ weather / content control ============
@@ -946,6 +995,18 @@ export async function registerAdminRoutes(app: FastifyInstance) {
     const res = await setBotSimulationEnabled(enabled);
     await audit(ADMIN_USERNAME, 'bots.toggle', 'bot_system', 'global', res);
     return { success: true, ...res };
+  });
+
+  app.post('/api/admin/bots/config', async (req, reply) => {
+    await requireAdmin(req, reply);
+    const body = z.object({
+      difficulty: z.number().min(BOT_CONFIG_LIMITS.difficulty.min).max(BOT_CONFIG_LIMITS.difficulty.max).optional(),
+      marketSellMultiplier: z.number().min(BOT_CONFIG_LIMITS.marketSellMultiplier.min).max(BOT_CONFIG_LIMITS.marketSellMultiplier.max).optional(),
+      donationRatePercent: z.number().min(BOT_CONFIG_LIMITS.donationRatePercent.min).max(BOT_CONFIG_LIMITS.donationRatePercent.max).optional(),
+    }).parse(req.body as any);
+    const config = await updateBotConfig(body);
+    await audit(ADMIN_USERNAME, 'bots.config.update', 'bot_system', 'global', body);
+    return { success: true, config };
   });
 
   app.post('/api/admin/bots/sync-now', async (req, reply) => {

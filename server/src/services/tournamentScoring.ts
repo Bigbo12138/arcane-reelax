@@ -257,6 +257,32 @@ export function computeGuildTournamentReward(
 
 export const WEEKLY_GROUP_MAX_SIZE = 10;
 
+export interface WeeklyGroupCount {
+  groupPublicId: number;
+  cnt: number;
+  realCnt: number;
+}
+
+/**
+ * 周赛分组选择（只影响新加入的玩家，不改动已有分组）：
+ * - 真人：优先进入「已有真人且未满」的组（真人越多越优先），让真人极易同组；
+ *   没有这样的组时新开一组（哪怕存在未满的纯人机组）。
+ * - 人机：只进入「无真人且未满」的组，避免稀释真人组；没有时新开一组。
+ */
+export function pickWeeklyGroupForPlayer(isBot: boolean, groupCounts: WeeklyGroupCount[]): number {
+  const sorted = [...groupCounts].sort((a, b) => a.groupPublicId - b.groupPublicId);
+  const open = sorted.filter((g) => g.cnt < WEEKLY_GROUP_MAX_SIZE);
+  const nextGroupId = sorted.length > 0 ? sorted[sorted.length - 1]!.groupPublicId + 1 : 1;
+  if (isBot) {
+    const pureBotGroup = open.find((g) => g.realCnt === 0);
+    return pureBotGroup ? pureBotGroup.groupPublicId : nextGroupId;
+  }
+  const realGroups = open
+    .filter((g) => g.realCnt > 0)
+    .sort((a, b) => b.realCnt - a.realCnt || a.groupPublicId - b.groupPublicId);
+  return realGroups.length > 0 ? realGroups[0]!.groupPublicId : nextGroupId;
+}
+
 export async function assignWeeklyTournamentGroupTx(tx: any, cycleSequence: number, playerId: string) {
   const existing = (await tx.select().from(schema.weeklyTournamentGroups).where(and(
     eq(schema.weeklyTournamentGroups.cycleSequence, cycleSequence),
@@ -264,23 +290,30 @@ export async function assignWeeklyTournamentGroupTx(tx: any, cycleSequence: numb
   )).limit(1))[0];
   if (existing) return existing;
 
-  const groupCounts = await tx
+  const accountRow = (await tx
+    .select({ email: schema.accounts.email })
+    .from(schema.players)
+    .innerJoin(schema.accounts, eq(schema.accounts.id, schema.players.accountId))
+    .where(eq(schema.players.id, playerId))
+    .limit(1))[0];
+  const email = String(accountRow?.email ?? '').toLowerCase();
+  const isBot = email.endsWith('@bot.reelax.local') || email.endsWith('@system.reelax.local');
+
+  const groupCounts: WeeklyGroupCount[] = (await tx
     .select({
       groupPublicId: schema.weeklyTournamentGroups.groupPublicId,
       cnt: sql<number>`count(*)::int`,
+      realCnt: sql<number>`count(*) FILTER (WHERE LOWER(${schema.accounts.email}) NOT LIKE '%@bot.reelax.local' AND LOWER(${schema.accounts.email}) NOT LIKE '%@system.reelax.local')::int`,
     })
     .from(schema.weeklyTournamentGroups)
+    .innerJoin(schema.players, eq(schema.players.id, schema.weeklyTournamentGroups.playerId))
+    .innerJoin(schema.accounts, eq(schema.accounts.id, schema.players.accountId))
     .where(eq(schema.weeklyTournamentGroups.cycleSequence, cycleSequence))
     .groupBy(schema.weeklyTournamentGroups.groupPublicId)
-    .orderBy(asc(schema.weeklyTournamentGroups.groupPublicId));
+    .orderBy(asc(schema.weeklyTournamentGroups.groupPublicId)))
+    .map((g: any) => ({ groupPublicId: Number(g.groupPublicId), cnt: Number(g.cnt), realCnt: Number(g.realCnt) }));
 
-  let targetGroupId = 1;
-  if (groupCounts.length > 0) {
-    const open = groupCounts.find((g: any) => Number(g.cnt) < WEEKLY_GROUP_MAX_SIZE);
-    targetGroupId = open
-      ? Number(open.groupPublicId)
-      : Number(groupCounts[groupCounts.length - 1].groupPublicId) + 1;
-  }
+  const targetGroupId = pickWeeklyGroupForPlayer(isBot, groupCounts);
 
   await tx.insert(schema.weeklyTournamentGroups).values({
     cycleSequence,

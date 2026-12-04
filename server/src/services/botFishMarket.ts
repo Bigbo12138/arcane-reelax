@@ -3,6 +3,7 @@ import { db } from '../db/client.js';
 import * as schema from '../db/schema.js';
 import { MARKET_CONFIG } from '../constants.js';
 import { matchFishBook } from '../routes/market.js';
+import { loadBotConfig } from './botConfig.js';
 
 export const BOT_EMAIL_SUFFIX = '@bot.reelax.local';
 
@@ -28,8 +29,10 @@ export function getBotFishListingMultiplier(rarity: string): number {
 
 export function getBotFishListingUnitPrice(
   fish: { rarity: string; sellPrice: number },
+  marketSellMultiplier = 1,
 ): number {
-  return Math.max(1, Math.round(fish.sellPrice * getBotFishListingMultiplier(fish.rarity)));
+  const mult = Number.isFinite(marketSellMultiplier) && marketSellMultiplier > 0 ? marketSellMultiplier : 1;
+  return Math.max(1, Math.round(fish.sellPrice * getBotFishListingMultiplier(fish.rarity) * mult));
 }
 
 /**
@@ -42,6 +45,7 @@ export async function listBotCaughtFishOnMarket(
 ): Promise<{ listedSpecies: number; listedQuantity: number }> {
   let listedSpecies = 0;
   let listedQuantity = 0;
+  const { marketSellMultiplier } = await loadBotConfig();
 
   for (const [fishId, entry] of entries) {
     const quantity = Math.floor(Number(entry.quantity ?? 0));
@@ -49,7 +53,7 @@ export async function listBotCaughtFishOnMarket(
     const fish = fishById.get(fishId);
     if (!fish || !Number.isFinite(fish.sellPrice) || fish.sellPrice <= 0) continue;
 
-    const unitPrice = getBotFishListingUnitPrice(fish);
+    const unitPrice = getBotFishListingUnitPrice(fish, marketSellMultiplier);
     const now = new Date();
     const expiresAt = new Date(now.getTime() + MARKET_CONFIG.orderDurationSeconds * 1000);
 

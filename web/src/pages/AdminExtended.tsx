@@ -397,10 +397,40 @@ export function AdminBotsTab({ toast }: { toast: Toast }) {
   const [guildFilter, setGuildFilter] = useState('');
   const [page, setPage] = useState(1);
   const [busy, setBusy] = useState(false);
+  const [cfgDifficulty, setCfgDifficulty] = useState('1');
+  const [cfgMarket, setCfgMarket] = useState('1');
+  const [cfgDonation, setCfgDonation] = useState('1');
+  const [cfgLoaded, setCfgLoaded] = useState(false);
 
   const loadOverview = async () => {
     try { setOverview(await apiGet<any>('/api/admin/bots/overview')); }
     catch (e: any) { toast(`读取人机总览失败：${e.message}`); }
+  };
+
+  useEffect(() => {
+    const cfg = overview?.status?.config;
+    if (cfg && !cfgLoaded) {
+      setCfgDifficulty(String(cfg.difficulty ?? 1));
+      setCfgMarket(String(cfg.marketSellMultiplier ?? 1));
+      setCfgDonation(String(cfg.donationRatePercent ?? 1));
+      setCfgLoaded(true);
+    }
+  }, [overview, cfgLoaded]);
+
+  const saveBotConfig = async () => {
+    const difficulty = Number(cfgDifficulty);
+    const marketSellMultiplier = Number(cfgMarket);
+    const donationRatePercent = Number(cfgDonation);
+    if (!Number.isFinite(difficulty) || difficulty < 0.1 || difficulty > 5) { toast('难度倍率需在 0.1–5 之间'); return; }
+    if (!Number.isFinite(marketSellMultiplier) || marketSellMultiplier < 0.1 || marketSellMultiplier > 10) { toast('市场售卖倍率需在 0.1–10 之间'); return; }
+    if (!Number.isFinite(donationRatePercent) || donationRatePercent < 0 || donationRatePercent > 100) { toast('捐赠倍率需在 0–100 之间'); return; }
+    setBusy(true);
+    try {
+      await apiPost('/api/admin/bots/config', { difficulty, marketSellMultiplier, donationRatePercent });
+      toast('人机参数已保存');
+      await loadOverview();
+    } catch (e: any) { toast(`保存失败：${e.message}`); }
+    finally { setBusy(false); }
   };
 
   const loadPlayers = async (nextPage = page, nextQ = query, nextGuild = guildFilter) => {
@@ -502,6 +532,21 @@ export function AdminBotsTab({ toast }: { toast: Toast }) {
                 {busy ? '处理中…' : '立即同步成长并执行钓鱼'}
               </button>
             </div>
+          </section>
+
+          <section className="admin-panel">
+            <h3>人机参数</h3>
+            <div className="admin-toolbar">
+              <label>难度倍率（0.1–5）<input style={{ width: 90 }} value={cfgDifficulty} onChange={(e) => setCfgDifficulty(e.target.value)} /></label>
+              <label>市场售卖倍率（0.1–10）<input style={{ width: 90 }} value={cfgMarket} onChange={(e) => setCfgMarket(e.target.value)} /></label>
+              <label>捐赠倍率（%，0–100）<input style={{ width: 90 }} value={cfgDonation} onChange={(e) => setCfgDonation(e.target.value)} /></label>
+              <button className="primary-button" type="button" disabled={busy} onClick={saveBotConfig}>保存参数</button>
+            </div>
+            <p className="muted" style={{ fontSize: 12, marginTop: 8 }}>
+              难度倍率：缩放人机目标等级与成长上限（1 = 跟随真人主流水平，越大人机越强，下次成长同步生效）。
+              市场售卖倍率：人机挂单价 = 鱼基础售价 × 稀有度倍率 × 该值。
+              捐赠倍率：奥术献祭窗口期内，人机尽可能捐满本轮目标，至少捐出资产的该百分比（默认 1%）；资产不足则不捐。鱼获轮消耗人机在市场挂单的鱼。
+            </p>
           </section>
         </>
       )}

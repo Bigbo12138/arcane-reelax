@@ -8,6 +8,8 @@ import { levelMultiplier } from './playerState.js';
 import { GUILD_TOP_MEMBERS_CAP, PERSONAL_UPPER_GROUP_IDS, personalGroupForPlayer, recordWeeklyTournamentScoresTx, resolveGroupConfigs } from './tournamentScoring.js';
 import { getWeatherForBiome } from './weather.js';
 import { listBotCaughtFishOnMarket } from './botFishMarket.js';
+import { loadBotConfig, updateBotConfig } from './botConfig.js';
+import { runBotSacrificeDonations } from './botSacrifice.js';
 
 const MAX_PLAYER_LEVEL = 20_000;
 const BOT_EMAIL_DOMAIN = '@bot.reelax.local';
@@ -293,7 +295,7 @@ interface BotRuntimeEntry {
   approxStats: { strength: number; intelligence: number; luck: number; endurance: number };
 }
 
-async function syncBotPopulation(initialBootstrap = false): Promise<Map<string, BotRuntimeEntry>> {
+async function syncBotPopulation(initialBootstrap = false, difficulty = 1): Promise<Map<string, BotRuntimeEntry>> {
   const [benchmark, allAvatars, allBiomes, allRods, allBaits, allTemplates, existingAccounts, existingPlayers, existingGuilds, realUnlockedRows] = await Promise.all([
     computeMainstreamBenchmark(),
     db.select().from(schema.avatars).orderBy(asc(schema.avatars.orderIndex)),
@@ -351,7 +353,9 @@ async function syncBotPopulation(initialBootstrap = false): Promise<Map<string, 
     const account = accountByEmail.get(email);
     if (!account) continue;
 
-    const targetLevel = Math.min(MAX_PLAYER_LEVEL, benchmark.maxBotLevel, Math.max(1, Math.round(benchmark.anchorLevel * spec.tierFactor)));
+    // 难度倍率缩放人机目标等级与成长上限（相对真人主流水平）
+    const scaledMaxBotLevel = Math.max(1, Math.floor(benchmark.maxBotLevel * difficulty));
+    const targetLevel = Math.min(MAX_PLAYER_LEVEL, scaledMaxBotLevel, Math.max(1, Math.round(benchmark.anchorLevel * spec.tierFactor * difficulty)));
     const maxBiomeCount = Math.max(1, Math.min(realUnlockedBiomes.length, Math.ceil(realUnlockedBiomes.length * Math.min(1, spec.tierFactor / 0.85))));
     const allowedBiomes = realUnlockedBiomes.slice(0, maxBiomeCount).filter((b) => b.id === 'b_001' || b.requiredLevel <= targetLevel);
     const existing = playerByAccount.get(account.id);
@@ -1248,54 +1252,44 @@ let cachedBots = new Map<string, BotRuntimeEntry>();
 let lastGrowthSyncMs = 0;
 let lastTickAtIso: string | null = null;
 
-async function loadBotConfigEnabled(): Promise<boolean> {
-  const row = (await db.select().from(schema.globalSettings).where(eq(schema.globalSettings.key, 'bot.config')))[0];
-  if (row?.value && typeof row.value === 'object' && typeof (row.value as any).enabled === 'boolean') {
-    botEnabled = Boolean((row.value as any).enabled);
-  }
-  return botEnabled;
-}
-
 export async function getBotSystemStatus() {
-  const [enabled, benchmark] = await Promise.all([loadBotConfigEnabled(), computeMainstreamBenchmark()]);
+  const [config, benchmark] = await Promise.all([loadBotConfig(), computeMainstreamBenchmark()]);
+  botEnabled = config.enabled;
   return {
-    enabled,
+    enabled: config.enabled,
     busy: botBusy,
     cachedBotCount: cachedBots.size,
     mainstreamAnchorLevel: benchmark.anchorLevel,
     mainstreamMedianLevel: benchmark.medianLevel,
     mainstreamTopLevel: benchmark.topLevel,
     lastTickAt: lastTickAtIso,
+    config,
   };
 }
 
 export async function setBotSimulationEnabled(enabled: boolean) {
-  botEnabled = Boolean(enabled);
-  await db.insert(schema.globalSettings).values({
-    key: 'bot.config',
-    value: { enabled: botEnabled, updatedAt: new Date().toISOString() },
-  }).onConflictDoUpdate({
-    target: schema.globalSettings.key,
-    set: { value: { enabled: botEnabled, updatedAt: new Date().toISOString() }, updatedAt: new Date() },
-  });
-  return { enabled: botEnabled };
+  const config = await updateBotConfig({ enabled: Boolean(enabled) });
+  botEnabled = config.enabled;
+  return { enabled: config.enabled };
 }
 
 export async function runBotBootstrapAndTick(forceGrowthSync = false) {
   if (botBusy) return;
-  const enabled = await loadBotConfigEnabled();
-  if (!enabled && !forceGrowthSync) return;
+  const config = await loadBotConfig();
+  botEnabled = config.enabled;
+  if (!config.enabled && !forceGrowthSync) return;
   botBusy = true;
   try {
     const nowMs = Date.now();
     const isInitial = cachedBots.size === 0;
     if (isInitial || forceGrowthSync || nowMs - lastGrowthSyncMs >= BOT_GROWTH_SYNC_INTERVAL_MS) {
-      cachedBots = await syncBotPopulation(isInitial);
+      cachedBots = await syncBotPopulation(isInitial, config.difficulty);
       lastGrowthSyncMs = nowMs;
     }
-    if (enabled) {
+    if (config.enabled) {
       await registerBotsForCompetitions(cachedBots);
       await simulateBotFishingTick(cachedBots);
+      await runBotSacrificeDonations([...cachedBots.values()].map((b) => b.playerId));
       lastTickAtIso = new Date().toISOString();
     }
   } catch (err) {

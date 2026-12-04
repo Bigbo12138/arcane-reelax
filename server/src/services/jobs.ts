@@ -13,6 +13,9 @@ import {
   TournamentGroupConfig,
 } from './tournamentScoring.js';
 import { startBotSimulation } from './botSimulation.js';
+import { canOpenRound, extensionFromRounds, loadSacrificeWindowHours, roundWindowBounds } from './sacrificeWindow.js';
+import { settleArcaneRound } from '../routes/competition.js';
+import { invalidateArcaneSurgeWeatherCache } from './weather.js';
 
 // Scheduled jobs: leaderboard snapshots, tournament finalization, event rotation.
 
@@ -509,30 +512,57 @@ async function finalizeEndedTournaments() {
 }
 
 async function rotateEvents() {
-  const today = chinaDate();
+  const now = new Date();
+  const today = chinaDate(now);
+  const windowHours = await loadSacrificeWindowHours();
   await db.update(schema.arcaneSacrificeRounds)
-    .set({ status: 'closed', completedAt: new Date() })
+    .set({ status: 'closed', completedAt: now })
     .where(sql`${schema.arcaneSacrificeRounds.status} = 'open' AND ${schema.arcaneSacrificeRounds.dayDate} < ${today}`);
 
-  const rounds = await db.select().from(schema.arcaneSacrificeRounds).where(eq(schema.arcaneSacrificeRounds.dayDate, today)).orderBy(desc(schema.arcaneSacrificeRounds.roundNumber));
-  const open = rounds.filter((r) => r.status === 'open');
-  const completed = rounds.filter((r) => r.status === 'completed');
-  if (open.length === 0 && completed.length < 2) {
-    const nextTypes = ['fish', 'gold', 'relic'];
-    const resourceType = nextTypes[completed.length % 3];
-    const baseTargets: Record<string, number> = { fish: 4862900, gold: 185403000, relic: 250000 };
-    await db.insert(schema.arcaneSacrificeRounds).values({
-      dayDate: today,
-      roundNumber: rounds.length + 1,
-      cycleOrdinal: rounds.length + 1,
-      resourceType,
-      target: baseTargets[resourceType],
-      progress: 0,
-      status: 'open',
-      opensAt: new Date(),
-    });
-    console.log('[job] sacrifice round opened:', resourceType);
+  const rounds = await db.select().from(schema.arcaneSacrificeRounds)
+    .where(eq(schema.arcaneSacrificeRounds.dayDate, today))
+    .orderBy(asc(schema.arcaneSacrificeRounds.roundNumber));
+  const extensionMs = extensionFromRounds(rounds);
+
+  // 窗口结束：达标轮次（含溢出捐赠）标记 completed 并结算奖励；未达标轮次关闭
+  const finalizedIds = new Set<string>();
+  for (const r of rounds) {
+    if (r.status !== 'open') continue;
+    const { endAt } = roundWindowBounds(today, r.roundNumber, windowHours, extensionMs);
+    if (now < endAt) continue;
+    const reached = Boolean(r.completedAt) || Number(r.progress) >= Number(r.target);
+    const [finalized] = await db.update(schema.arcaneSacrificeRounds)
+      .set({ status: reached ? 'completed' : 'closed', completedAt: r.completedAt ?? now })
+      .where(sql`${schema.arcaneSacrificeRounds.id} = ${r.id} AND ${schema.arcaneSacrificeRounds.status} = 'open'`)
+      .returning({ id: schema.arcaneSacrificeRounds.id });
+    if (!finalized) continue;
+    finalizedIds.add(r.id);
+    if (reached) {
+      invalidateArcaneSurgeWeatherCache();
+      await settleArcaneRound(r.id);
+      console.log('[job] sacrifice round settled at window end:', r.id);
+    }
   }
+
+  if (rounds.some((r) => r.status === 'open' && !finalizedIds.has(r.id))) return;
+  // 自动开轮：第一轮 10:00；第二轮 14:00 + 第一轮溢出导致的涌流顺延期；每天最多 2 轮
+  const nextRoundNumber = rounds.length + 1;
+  if (nextRoundNumber > 2) return;
+  if (!canOpenRound(now, today, nextRoundNumber, windowHours, nextRoundNumber === 2 ? extensionMs : 0)) return;
+  const nextTypes = ['fish', 'gold', 'relic'];
+  const resourceType = nextTypes[rounds.length % 3];
+  const baseTargets: Record<string, number> = { fish: 4862900, gold: 185403000, relic: 250000 };
+  await db.insert(schema.arcaneSacrificeRounds).values({
+    dayDate: today,
+    roundNumber: nextRoundNumber,
+    cycleOrdinal: nextRoundNumber,
+    resourceType,
+    target: baseTargets[resourceType],
+    progress: 0,
+    status: 'open',
+    opensAt: now,
+  });
+  console.log('[job] sacrifice round opened:', resourceType, 'round', nextRoundNumber);
 }
 
 let started = false;
@@ -549,9 +579,6 @@ export function startScheduledJobs() {
       await generateScheduledTournaments();
       await finalizeEndedWeeklyTournaments();
     } catch (e) { console.error('[job] tournament error', e); }
-    try {
-      await rotateEvents();
-    } catch (e) { console.error('[job] event error', e); }
   };
   const tournamentTick = async () => {
     try {
@@ -559,6 +586,10 @@ export function startScheduledJobs() {
       await finalizeEndedTournaments();
       await cancelMissedTournaments();
     } catch (e) { console.error('[job] tournament error', e); }
+    // 每分钟检查献祭窗口：窗口结束及时结算、第二轮准点（14:00+顺延）开启
+    try {
+      await rotateEvents();
+    } catch (e) { console.error('[job] event error', e); }
   };
   startBotSimulation();
   const gearExpiryTick = async () => {

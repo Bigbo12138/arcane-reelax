@@ -45,6 +45,14 @@ describe('botFishMarket', () => {
     expect(getBotFishListingUnitPrice({ rarity: 'unknown_rarity', sellPrice: 100 })).toBe(100);
   });
 
+  it('applies the admin market sell multiplier on top of the rarity multiplier', () => {
+    expect(getBotFishListingUnitPrice({ rarity: 'common', sellPrice: 100 }, 2)).toBe(200);
+    expect(getBotFishListingUnitPrice({ rarity: 'rare', sellPrice: 100 }, 0.5)).toBe(95);
+    expect(getBotFishListingUnitPrice({ rarity: 'common', sellPrice: 100 })).toBe(100);
+    expect(getBotFishListingUnitPrice({ rarity: 'common', sellPrice: 100 }, 0)).toBe(100);
+    expect(getBotFishListingUnitPrice({ rarity: 'common', sellPrice: 1 }, 0.1)).toBe(1);
+  });
+
   it('detects bot emails accurately', () => {
     expect(isBotAccountEmail('bot_001@bot.reelax.local')).toBe(true);
     expect(isBotAccountEmail('BOT_999@BOT.REELAX.LOCAL')).toBe(true);
