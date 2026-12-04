@@ -31,6 +31,28 @@
       })();
     </script>
     <title>奥术摸鱼大师｜Arcane Reelax</title>
+    <script>
+      // 非安全上下文（http + 内网IP/域名）下 crypto.randomUUID 不存在，
+      // 而前端所有写操作用它生成幂等键，缺失会抛 TypeError 导致全站“无法连接服务器”。
+      // 用 getRandomValues（非安全上下文仍可用）补齐 RFC4122 v4 UUID。
+      (() => {
+        try {
+          const c = window.crypto;
+          if (c && typeof c.randomUUID !== 'function' && typeof c.getRandomValues === 'function') {
+            c.randomUUID = function randomUUID() {
+              const b = c.getRandomValues(new Uint8Array(16));
+              b[6] = (b[6] & 0x0f) | 0x40;
+              b[8] = (b[8] & 0x3f) | 0x80;
+              const h = [];
+              for (let i = 0; i < 16; i++) h.push(b[i].toString(16).padStart(2, '0'));
+              return h[0] + h[1] + h[2] + h[3] + '-' + h[4] + h[5] + '-' + h[6] + h[7] + '-' + h[8] + h[9] + '-' + h[10] + h[11] + h[12] + h[13] + h[14] + h[15];
+            };
+          }
+        } catch {
+          // 补齐失败时保持原状，不影响安全上下文下的原生实现。
+        }
+      })();
+    </script>
     <script type="module" crossorigin src="https://static.reelax.cn/assets/index-barter-lock-82627974d0c8.js?v=20261202-3"></script>
     <link rel="stylesheet" crossorigin href="https://static.reelax.cn/assets/index-Ck9Srn7m.css">
   </head>
