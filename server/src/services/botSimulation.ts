@@ -12,6 +12,7 @@ import { listBotCaughtFishOnMarket } from './botFishMarket.js';
 import { loadBotConfig, updateBotConfig } from './botConfig.js';
 import { runBotSacrificeDonations } from './botSacrifice.js';
 import { runBotFragmentShopPurchases } from './botFragmentShop.js';
+import { broadcastRareCatchTx } from './rareCatchBroadcast.js';
 
 const MAX_PLAYER_LEVEL = 20_000;
 const BOT_EMAIL_DOMAIN = '@bot.reelax.local';
@@ -1204,6 +1205,9 @@ async function simulateBotFishingTick(botMap: Map<string, BotRuntimeEntry>) {
         }
 
         await recordWeeklyTournamentScoresTx(tx, info.playerId, results);
+
+        // 人机的珍稀钓获（exotic/arcane）同样写入全服播报与珍稀钓获记录
+        await broadcastRareCatchTx(tx, info.playerId, results);
 
         if (info.guildId && castsToRoll > 0) {
           const [gUpdated] = await tx.update(schema.guilds)
