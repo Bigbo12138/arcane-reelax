@@ -171,12 +171,29 @@ bash bin/backup.sh          # pg_dump -Fc -Z6，默认 /var/backups/reelax，保
 
 ```bash
 git pull
-npm install
-npm run db:migrate -w server   # 关键：老库补表/补列
-npm run build
+npm install                   # 无依赖变化时可跳过，跑了也无害
+npm run db:migrate -w server  # ★ 必须，且必须在重启新代码之前完成
+npm run build                 # ★ 必须，server + web 一起构建
 # 重启进程（systemctl restart reelax / pm2 restart reelax）
-curl http://127.0.0.1:3000/api/health
+curl http://127.0.0.1:3000/api/health   # version 应为当前发布版本（如 0.27.0）
 ```
+
+### 两步为什么是必须的（不是可选项）
+
+| 步骤 | 跳过的后果 |
+|---|---|
+| `db:migrate` | 新代码读老库缺失的表/列直接报错：如 0022 未跑时 `gear_items` 缺 `special_affixes` / `cultivation_revision`，`loadPlayerContext` 抛错 → `/api/me`、钓鱼、排行榜**全部 500，游戏不可玩**；0017 未补齐时公会相关接口报表不存在。drizzle 只执行未应用过的迁移，重复跑安全。 |
+| `npm run build` | 正式服跑的是 `node dist/index.js`：不构建 server，所有 TS 改动（玩法/修复/版本号）完全不生效；不构建 web，玩家前端更新日志（`information?section=updates`）、按钮禁用、polyfill 等 recovered 补丁不会组装进 dist，后台面板改动也不生效——玩家看不到新版本内容。 |
+
+**顺序铁律**：迁移完成 → 再重启新代码。新代码配老库结构会 500。
+
+### 升级后检查清单
+
+- [ ] `/api/health` 返回的 `version` 是本次发布版本。
+- [ ] **seed 不用重跑**（仅首次初始化静态数据用）。
+- [ ] **测试时钟**：偏移持久化在 `globalSettings('test.clock')`，重启也会恢复。若该库曾开过测试模式，升级后去后台确认已「复位真实时间」，否则日程类内容持续按偏移时间运行。
+- [ ] HTTPS 正式服：`COOKIE_SECURE` 保持默认（true），polyfill 自动休眠，无需额外操作。
+- [ ] 玩家侧抽查：信息页显示新版本号与更新日志；签到/钓鱼/周赛商店各操作一次正常。
 
 ## 12. 验证与巡检
 
