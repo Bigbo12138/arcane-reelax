@@ -460,9 +460,21 @@ export async function registerContentRoutes(app: FastifyInstance) {
   });
 
   app.get('/api/meta/frontend-release', async () => ({
-    version: '0.26.1',
-    releasedAt: '2026-10-27',
-    changes: [],
+    version: '0.27.0',
+    releasedAt: '2026-12-05',
+    changes: [
+      { kind: 'feature', description: '奥术献祭达标立即触发 4 小时奥秘涌流；窗口期内可继续溢出捐赠，按「溢出/目标」百分比等比延长涌流，最长 8 小时。第二轮每日 14:00 开启，随第一轮涌流延长顺时延后（最晚 18:00），奖励在窗口结束时统一结算。' },
+      { kind: 'feature', description: '每日签到奖励新增属性点、神器等级（随机一件未满级神器 +1，未拥有直接获得）、材料与稀有度鱼兑换券。兑换券永久保留，在周赛专精商店勾选后免积分、不扣每周次数兑换对应稀有度专精进度。' },
+      { kind: 'improvement', description: '周赛商店专精鱼下方显示各品级兑换券数量，兑换后地图专精进度实时刷新；某稀有度领先地图最低档 3 级时，显示该图最后一次兑换的鱼（还需 0）并暂停兑换，待最低档推进后自动恢复。' },
+      { kind: 'fix', description: '修复地图页比赛标记与实际参赛组不一致的问题（如新星组玩家被标到上级组地图）：计分、赛事面板与地图标记统一跟随报名组。比赛进行中升到 2000 级不再重分组，开赛前仍按实际等级分组。' },
+      { kind: 'improvement', description: '周赛匹配尽可能把真人玩家分进同一组，真人不足时由人机补位，不再稀释真人组；已分好的组不受影响。' },
+      { kind: 'fix', description: '修复奥秘涌流期间钓鱼页仍显示普通天气、经验加成不生效的问题；涌流现在正确覆盖全服天气与钓鱼收益。' },
+      { kind: 'improvement', description: '珍稀钓获记录与全服播报现在包含人机的奇异/奥秘钓获，展示规则与真人一致。' },
+      { kind: 'fix', description: '公会金库流水补记公会比赛金币奖励等入账记录；修复点击公会加成条跳转到无效公会页的问题。' },
+      { kind: 'improvement', description: 'CDK 兑换支持小写输入自动转大写（如 moyu666 按 MOYU666 兑换）；转生后每级属性点由 3 点调整为 2 点（未转生不变）。' },
+      { kind: 'improvement', description: '人机在献祭窗口开始时立即按全服目标的设定百分比捐赠（资产不足最低额不捐），并会不时购买万流共鸣/淘金热潮触发全服增益。' },
+      { kind: 'fix', description: '修复以 HTTP 内网地址访问时所有操作提示「无法连接服务器」的问题（非安全上下文缺少 crypto.randomUUID，现已内置兜底）。' },
+    ],
     documentation: 'script-api',
     serverTime: new Date().toISOString(),
   }));

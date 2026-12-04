@@ -1,0 +1,201 @@
+# 部署 Wiki — 奥术垂钓师 Arcane Reelax
+
+> 适用版本：0.27.x ｜ 技术栈：Node.js 20+ / Fastify 5 / Drizzle ORM / PostgreSQL 16+ / React（管理后台）
+> 本文档覆盖本地开发、生产部署、HTTP 内网部署、数据库迁移与备份、测试模式、升级流程与常见故障。
+
+---
+
+## 1. 环境要求
+
+| 依赖 | 版本 | 说明 |
+|---|---|---|
+| Node.js | 20+ | 含 npm workspaces（`server`、`web` 两个工作区） |
+| PostgreSQL | 16+（compose 默认 17-alpine） | 本地可用仓库自带 `docker-compose.yml` 一键启动 |
+| Python 3 | 可选 | 仅旧版 HTTP 补丁脚本 `bin/patch-insecure-context.py` 需要 |
+| Docker | 可选 | 仅本地快速起数据库用 |
+
+## 2. 本地开发快速开始
+
+```bash
+# 1) 环境变量
+cp .env.example .env        # Windows: Copy-Item .env.example .env
+# 按需修改 DATABASE_URL / ADMIN_PASSWORD / ADMIN_SESSION_SECRET
+
+# 2) 数据库（无本地 PG 时）
+docker compose up -d        # 默认账号 reelax / reelax_dev，库名 reelax，端口 5432
+
+# 3) 安装、迁移、种子、启动
+npm install
+npm run db:migrate -w server
+npm run seed                # 首次部署初始化鱼种/地图/商店等静态数据
+npm run dev                 # 同时起 server(3000) 与 admin 前端(5173)
+```
+
+访问入口：
+
+| 入口 | 地址 |
+|---|---|
+| 游戏（玩家前端） | http://localhost:3000 |
+| 管理后台 | http://localhost:3000/admin |
+| 健康检查 | http://localhost:3000/api/health |
+| 后台前端热更（dev） | http://localhost:5173/admin.html |
+
+> `npm run dev` 的 `predev` 钩子会先构建一次 web（组装玩家前端到 `web/dist`），服务端直接托管 `web/dist`。
+> 测试账号：在 `.env` 填 `TEST_USER_EMAIL` / `TEST_USER_PASSWORD` 后执行 `npm run seed` 自动创建；注册验证码默认 `123456`（未配 SMTP 时）。
+
+## 3. 环境变量一览（`.env`）
+
+| 变量 | 必填 | 默认 | 说明 |
+|---|---|---|---|
+| `DATABASE_URL` | ✅ | — | PG 连接串，生产务必强密码 |
+| `ADMIN_USERNAME` | ✅ | `admin` | 后台登录账号 |
+| `ADMIN_PASSWORD` | ✅ | — | 后台登录密码（生产用强密码） |
+| `ADMIN_SESSION_SECRET` | ✅ | — | 后台会话签名密钥（随机长字符串） |
+| `HOST` | — | `0.0.0.0` | 监听地址；反代后面建议 `127.0.0.1` |
+| `PORT` | — | `3000` | 监听端口 |
+| `NODE_ENV` | — | `development` | 生产设 `production` |
+| `LOG_LEVEL` | — | `warn` | Fastify 日志级别 |
+| `FRONTEND_ORIGIN` | 生产建议 | — | CORS 允许源（如 `https://your-domain.example.com`） |
+| `COOKIE_SECURE` | — | 生产自动 `true` | **纯 HTTP 内网部署必须显式设 `false`**，否则会话 Cookie 不下发、登录失效；上 HTTPS 后改回 `true` 或删除 |
+| `TEST_USER_EMAIL` / `TEST_USER_PASSWORD` | — | 空 | seed 时创建测试账号 |
+
+SMTP 邮件（注册验证码真实发信）在后台「站点配置」中配置，不在 `.env`。
+
+## 4. 生产部署（Linux + HTTPS 推荐）
+
+```bash
+# 1) .env（生产示例）
+DATABASE_URL=postgres://reelax:<强密码>@127.0.0.1:5432/reelax
+HOST=127.0.0.1
+PORT=3000
+NODE_ENV=production
+LOG_LEVEL=warn
+ADMIN_USERNAME=admin
+ADMIN_PASSWORD=[REDACTED]
+ADMIN_SESSION_SECRET=[REDACTED]
+FRONTEND_ORIGIN=https://your-domain.example.com
+
+# 2) 安装 → 迁移 → 种子（仅首次）→ 构建 → 启动
+npm install
+npm run db:migrate -w server
+npm run seed                # 仅首次初始化静态数据时执行
+npm run build               # server(tsc) + web(admin 构建 + 玩家前端组装)
+npm start                   # node server/dist/index.js
+```
+
+进程守护建议 `systemd` 或 PM2；前置 Nginx / Caddy / Nginx Proxy Manager 做 HTTPS 终结与反代。
+
+**反向代理注意**：服务端 `trustProxy: true`，登录 IP 记录按 `CF-Connecting-IP` / `X-Forwarded-For` 等头提取，反代请正确透传客户端 IP；不要改写 `Content-Encoding`（服务端自带 gzip，>1KB 的 JSON/JS/文本响应会压缩）。
+
+### 静态资源与缓存策略（服务端自动设置）
+
+- `index.html` / `admin.html` / `site-config.js`：`no-cache, must-revalidate`
+- `/assets/*`：`max-age=31536000, immutable`（文件名带哈希）
+- 其余静态文件：`max-age=604800`
+- SPA 回退：非 `/api` 的无扩展名 GET → `index.html`；`/admin*` → `admin.html`
+
+## 5. HTTP 内网部署（无 HTTPS）专项注意
+
+用 `http://内网IP:端口` 访问时浏览器处于**非安全上下文**，有两个坑：
+
+1. **Cookie**：`.env` 必须 `COOKIE_SECURE=false`（见上表）。
+2. **`crypto.randomUUID` 缺失**：该 API 仅在安全上下文可用，玩家前端所有写操作（签到/钓鱼/兑换等）用它生成幂等键，缺失时抛 TypeError，前端统一表现为「无法连接服务器，请检查网络后重试」（GET 读接口不受影响）。
+   - **当前版本已内置兜底**：`web/recovered/index.html` 在模块脚本前注入了基于 `crypto.getRandomValues`（CSPRNG，非安全上下文仍可用）的 `randomUUID` polyfill，`npm run build -w web` 后自动带上；HTTPS 下条件不成立、polyfill 休眠，零影响。`scripts/verify-current-frontend.mjs` 会守护断言其存在。
+   - 旧部署产物可用 `python3 bin/patch-insecure-context.py` 补打（配套 `bin/insecure-context-shim.html`）。
+
+> 安全提醒：纯 HTTP 下会话 Cookie 明文传输，同网段可被嗅探。内网测试可接受，正式对外务必 HTTPS。
+
+## 6. 数据库迁移
+
+- 迁移文件：`server/drizzle/0000_*.sql … 0022_*.sql`，由 drizzle-kit 按 `meta/_journal.json` 顺序执行：
+  ```bash
+  npm run db:migrate -w server
+  ```
+- **老库升级必须跑迁移**，两个关键修复迁移：
+  - `0017_tournament_alignment.sql`：幂等补建 `guild_trophies` / `guild_activities`（上游 0000 漏建约 20 张表，曾导致 0017 卡住、后续表全部缺失）。
+  - `0022_gear_special_affixes.sql`：补 `gear_items.special_affixes` / `cultivation_revision` 列（缺列时 `loadPlayerContext` 抛错，`/api/me`、钓鱼、排行榜全 500，游戏不可玩）。
+- 新增结构变更流程：改 `server/src/db/schema.ts` → `npm run db:generate -w server` 生成迁移 → 评审 SQL → 提交。**不要手改已发布的迁移文件**（修复型幂等补建除外，如 0017/0022 的做法）。
+
+## 7. 数据库备份与恢复
+
+```bash
+bash bin/backup.sh          # pg_dump -Fc -Z6，默认 /var/backups/reelax，保留 14 天
+```
+
+| 覆盖变量 | 默认 | 说明 |
+|---|---|---|
+| `REELAX_APP_DIR` | 脚本上级目录 | 仓库根 |
+| `REELAX_ENV_FILE` | `$APP_DIR/.env` | 从中读 `DATABASE_URL` |
+| `REELAX_BACKUP_DIR` | `/var/backups/reelax` | 备份目录 |
+| `REELAX_BACKUP_KEEP_DAYS` | `14` | 保留天数 |
+
+脚本自带 `pg_restore -l` 可读性校验。恢复：`pg_restore -d <库名> --clean --if-exists <dump文件>`（先停服）。建议 crontab 每日执行。
+
+## 8. 构建体系（重要：玩家前端是恢复产物）
+
+| 部分 | 来源 | 构建方式 |
+|---|---|---|
+| 服务端 | `server/src`（TS 源码） | `tsc` → `server/dist` |
+| 管理后台 | `web/src`（React 源码，`AdminPage.tsx` / `AdminExtended.tsx` / `AdminPlayerInspector.tsx`） | vite（`vite.admin.config.ts`）→ `web/dist/admin.html` + assets |
+| **玩家前端** | `web/recovered/`（**压缩恢复 bundle，无法从源码重建**） | `web/scripts/assemble-current-frontend.mjs` 组装到 `web/dist` |
+
+玩家前端补丁工作流（改玩家可见行为时）：
+
+1. 改 `web/recovered/assets/index-barter-lock-*.js`（或 `recovered/index.html`）——用 Node 脚本 + **唯一 ASCII 锚点** + 出现次数断言做替换（PowerShell 内联引号易翻车，写临时 `.mjs` 执行）。
+2. `npm run build -w web` 组装到 `dist`（组装时剥离 `static.reelax.cn` 等外链、注入刷新补丁）。
+3. `node scripts/verify-current-frontend.mjs` 守护校验（含 polyfill 断言）；`node --check` 验语法。
+4. `dist` 被 gitignore，**受版本控制的是 `recovered`**；提交 recovered 的改动。
+5. 玩家可见行为常需**服务端 + bundle 双侧同步**（例如新奖励类型：服务端发了但 bundle 不渲染＝用户看不到）。
+
+## 9. 定时任务与时间驱动（部署后自动运行）
+
+| 任务 | 周期 | 内容 |
+|---|---|---|
+| 人机模拟 tick | 60s（启动 5s 后首跑） | 成长同步（10min 一次）→ 报名比赛 → 钓鱼结算 → 奥术献祭捐赠 → 碎片商店购买 → 鱼获挂单 |
+| 比赛 tick | 60s（启动 15s 后首跑） | 激活到期比赛（个人赛开赛时按实际等级重分组）/ 结算结束比赛 / 取消错过比赛 / 献祭窗口轮换 |
+| 排行榜 & 日程 | 10min（启动 12s 后首跑） | 重算排行榜、生成未来比赛日程、周赛结算 |
+| 装备订单过期 | 30s（启动 5s 后首跑） | 结算过期装备订单 |
+
+献祭窗口节奏（北京时间）：第一轮 10:00 起、第二轮 14:00 + 第一轮涌流顺延期（最晚 18:00）；窗口时长后台可配 1–24h（默认 1）；达标即触发 4h 奥秘涌流，溢出按百分比延长、封顶 8h；奖励窗口结束统一结算。
+
+## 10. 测试模式（测试时钟）
+
+后台右上角「测试模式」锁：**默认隐藏测试区**，点击锁 → 重新输入后台账号密码 → 警告弹窗确认后才显示。
+
+- 能力：把服务器时间设定到指定时刻（如 10:00 触发比赛）、快进 X 天（刷新后续比赛日程）、复位真实时间。
+- 作用域：仅比赛 / 献祭 / 周赛 / 任务等时间驱动子系统（`serverNow()`）；天气、市场、会话仍走真实时间。
+- 偏移持久化在 `globalSettings('test.clock')`，上限 ±60 天，重启自动恢复；设定/快进会立即触发一次 `runTestClockTick`（复用既有任务，无新增常驻轮询）。
+- **正式服切勿开启**；测试完务必「复位真实时间」，否则日程类内容持续按偏移时间运行。
+
+## 11. 升级流程（已有部署）
+
+```bash
+git pull
+npm install
+npm run db:migrate -w server   # 关键：老库补表/补列
+npm run build
+# 重启进程（systemctl restart reelax / pm2 restart reelax）
+curl http://127.0.0.1:3000/api/health
+```
+
+## 12. 验证与巡检
+
+```bash
+npm test            # server vitest 全量 + 游戏素材校验 + 玩家前端守护校验
+npm run audit:ui    # 页面路由 / 关键接口异常审计
+```
+
+- 健康检查：`GET /api/health` 返回 `{ status: 'ok', version, serverTime }`（含 DB 连通性探测）。
+- 日志：`LOG_LEVEL` 控制；定时任务错误带 `[job]` / `[bot]` 前缀。
+
+## 13. 常见故障速查
+
+| 症状 | 根因 | 处置 |
+|---|---|---|
+| 全站写操作报「无法连接服务器」，读接口正常 | HTTP 非安全上下文缺 `crypto.randomUUID`（旧产物） | 重新构建前端（内置 polyfill）或跑 `bin/patch-insecure-context.py` |
+| 登录后立刻掉线 / Cookie 不下发 | 生产模式 HTTP 访问但 `COOKIE_SECURE` 未设 false | `.env` 设 `COOKIE_SECURE=false`（上 HTTPS 后改回） |
+| `/api/me`、钓鱼、排行榜全 500 | 老库缺 `gear_items` 新列（0022 未跑） | `npm run db:migrate -w server` |
+| 公会相关接口报表不存在 | 老库 0017 卡住缺 `guild_trophies` 等 | 同上，0017 已幂等补建 |
+| 后台手动开献祭轮后捐赠提示「窗口期已结束」 | 旧版窗口锚定 10:00 | 已修复：手动开轮按 `opensAt` 重锚窗口（升级即可） |
+| 快进/复位测试时间后签到报 500 | 旧版签到主键冲突 | 已修复：按日期精确去重 + `onConflictDoNothing`（升级即可） |
+| 反代后响应乱码/解压失败 | 反代改写了 `Content-Encoding` | 反代透传，勿二次压缩 |

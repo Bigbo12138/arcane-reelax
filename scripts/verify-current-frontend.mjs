@@ -25,3 +25,16 @@ const moduleAt=indexHtml.indexOf('<script type="module"');
 const hasPolyfill=indexHtml.includes('getRandomValues')&&polyfillAt>=0&&moduleAt>=0&&polyfillAt<moduleAt;
 console.log({insecureContextRandomUuidPolyfill:hasPolyfill});
 if(!hasPolyfill){console.error('missing crypto.randomUUID polyfill before module bundle in web/recovered/index.html');process.exit(1);}
+
+// 守护：更新日志首条版本（NS[0].version，即信息页显示的 v 号）必须与
+// 服务端 /api/meta/frontend-release 版本、根 package.json 版本一致，防止发版漏改。
+const bundle=fs.readFileSync(path.join(root,'web/recovered/assets/index-barter-lock-82627974d0c8.js'),'utf8');
+const nsMatch=bundle.match(/const NS=\[\{"?version"?:\s*"([^"]+)"/);
+const contentSrc=fs.readFileSync(path.join(root,'server/src/routes/content.ts'),'utf8');
+const relMatch=contentSrc.match(/frontend-release[\s\S]{0,80}?version: '([^']+)'/);
+const pkg=JSON.parse(fs.readFileSync(path.join(root,'package.json'),'utf8'));
+console.log({releaseVersionConsistency:{bundleLedger:nsMatch?.[1],frontendRelease:relMatch?.[1],package:pkg.version}});
+if(!nsMatch||!relMatch||nsMatch[1]!==relMatch[1]||pkg.version!==nsMatch[1]){
+  console.error('release version mismatch between bundle NS ledger, /api/meta/frontend-release and package.json');
+  process.exit(1);
+}
