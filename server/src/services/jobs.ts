@@ -466,6 +466,14 @@ async function finalizeEndedTournaments() {
                 await tx.update(schema.guilds).set({
                   treasuryGold: sql`${schema.guilds.treasuryGold} + ${reward.treasuryGoldReward}`,
                 }).where(eq(schema.guilds.id, entry.guildId));
+                // 金库流水：记录公会赛金币奖励入账，供金库流水页展示
+                await tx.insert(schema.guildActivities).values({
+                  guildId: entry.guildId,
+                  type: 'guild_tournament_reward',
+                  actorPlayerId: null,
+                  targetPlayerId: null,
+                  data: { amount: reward.treasuryGoldReward, tournamentId: t.id, rank, groupId: entry.reg.groupId ?? groupKey },
+                });
               }
 
               await tx.insert(schema.guildTrophies).values({

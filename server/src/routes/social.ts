@@ -8,6 +8,7 @@ import { requireAuth } from '../services/auth.js';
 import { AppError } from '../util/errors.js';
 import { parseOffsetCursor, paginateSlice, finalizePage } from '../util/pagination.js';
 import { GUILD_CONFIG, guildNumericId } from '../constants.js';
+import { GUILD_TREASURY_ACTIVITY_TYPES, guildTreasuryTypeAndAmount } from '../services/guildTreasury.js';
 import { randomUUID } from 'node:crypto';
 import { withPlayersLock } from '../services/playerLock.js';
 import { settleAllRunsTx, buildFishingState, summarizeSettlement, startFishingRunTx } from './fishing.js';
@@ -477,6 +478,7 @@ export async function registerSocialRoutes(app: FastifyInstance) {
         nameStyleAngle: body.angle ?? 35,
       }).where(eq(schema.guilds.id, membership.guildId));
       await tx.insert(schema.guildNameStyleLogs).values({ guildId: membership.guildId, mode: body.mode!, colors, costGold: cost });
+      if (cost > 0) await logGuildActivity(tx, membership.guildId, 'guild_name_style_update', { actorId: player.id, data: { amount: cost } });
     });
     return { success: true, serverTime: new Date().toISOString() };
   });
@@ -630,9 +632,33 @@ export async function registerSocialRoutes(app: FastifyInstance) {
     const membership = (await db.select().from(schema.guildMembers).where(eq(schema.guildMembers.playerId, player.id)))[0];
     if (!membership) throw new AppError('NOT_IN_GUILD', '你不在公会中。');
     const g = (await db.select().from(schema.guilds).where(eq(schema.guilds.id, membership.guildId)))[0];
+    const q = (req.query ?? {}) as any;
+    const limit = Math.min(100, Math.max(1, Number(q.limit ?? 30)));
+    const offset = parseOffsetCursor(q.cursor);
+    // 金库流水：从公会动态中筛选与金库金币收支相关的记录（存入/公会赛奖励/区域增益/公会定制）
+    const rows = await db.select().from(schema.guildActivities)
+      .where(and(eq(schema.guildActivities.guildId, membership.guildId), inArray(schema.guildActivities.type, [...GUILD_TREASURY_ACTIVITY_TYPES])))
+      .orderBy(desc(schema.guildActivities.occurredAt), asc(schema.guildActivities.id))
+      .limit(limit + 1).offset(offset);
+    const { items: pageRows, nextCursor } = finalizePage(rows, offset, limit);
+    const actorIds = [...new Set(pageRows.map((row) => row.actorPlayerId).filter(Boolean) as string[])];
+    const actorRows = actorIds.length
+      ? await db.select({ id: schema.players.id, nickname: schema.players.nickname }).from(schema.players).where(inArray(schema.players.id, actorIds))
+      : [];
+    const nameMap = new Map(actorRows.map((p) => [p.id, p.nickname]));
+    const entries = pageRows.map((row) => {
+      const { type, amount } = guildTreasuryTypeAndAmount(row);
+      return {
+        id: row.id,
+        type,
+        actorNickname: row.actorPlayerId ? nameMap.get(row.actorPlayerId) ?? null : null,
+        createdAt: row.occurredAt.toISOString(),
+        amount,
+      };
+    });
     return {
-      entries: [],
-      nextCursor: null,
+      entries,
+      nextCursor,
       treasuryGold: g.treasuryGold,
       taxRatePercent: g.taxRatePercent,
       memberCount: (await db.select({ count: sql<number>`count(*)::int` }).from(schema.guildMembers).where(eq(schema.guildMembers.guildId, g.id)))[0]?.count ?? 0,
