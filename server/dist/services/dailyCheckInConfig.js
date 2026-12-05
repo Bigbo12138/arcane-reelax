@@ -1,0 +1,197 @@
+import { and, eq, sql } from 'drizzle-orm';
+import { db } from '../db/client.js';
+import * as schema from '../db/schema.js';
+import { AppError } from '../util/errors.js';
+import { INVENTORY_ITEMS, RARITIES } from '../constants.js';
+import { addFishVouchers } from './fishVouchers.js';
+const RARITY_NAME_MAP = Object.fromEntries(RARITIES.map((r) => [r.id, r.name]));
+const VALID_RARITIES = new Set(RARITIES.map((r) => r.id));
+export const CHECKIN_CYCLE_DAYS = 7;
+const SETTINGS_KEY = 'dailyCheckIn.rewards';
+export const DEFAULT_CHECKIN_REWARDS = [
+    { gold: 100000, relics: 50, fragments: 0, statPoints: 0, artifactLevels: 0, chest: null, item: null, fish: null },
+    { gold: 100000, relics: 0, fragments: 10, statPoints: 0, artifactLevels: 0, chest: null, item: null, fish: null },
+    { gold: 0, relics: 0, fragments: 0, statPoints: 0, artifactLevels: 0, chest: { definitionId: 'magic_gear_chest', quantity: 1 }, item: null, fish: null },
+    { gold: 0, relics: 200, fragments: 0, statPoints: 0, artifactLevels: 0, chest: null, item: null, fish: null },
+    { gold: 0, relics: 0, fragments: 0, statPoints: 0, artifactLevels: 0, chest: { definitionId: 'mysterious_gear_chest', quantity: 1 }, item: null, fish: null },
+    { gold: 0, relics: 0, fragments: 25, statPoints: 0, artifactLevels: 0, chest: null, item: null, fish: null },
+    { gold: 0, relics: 0, fragments: 0, statPoints: 0, artifactLevels: 0, chest: { definitionId: 'arcane_gear_chest', quantity: 1 }, item: null, fish: null },
+];
+export const CHECKIN_REWARD_LIMITS = {
+    gold: { min: 0, max: 100_000_000 },
+    relics: { min: 0, max: 100_000_000 },
+    fragments: { min: 0, max: 100_000_000 },
+    statPoints: { min: 0, max: 10_000 },
+    artifactLevels: { min: 0, max: 100 },
+    chestQuantity: { min: 1, max: 10_000 },
+    itemQuantity: { min: 1, max: 100_000 },
+    fishQuantity: { min: 1, max: 100_000 },
+};
+function clampInt(raw, min, max, fallback) {
+    const n = Number(raw);
+    if (!Number.isFinite(n))
+        return fallback;
+    return Math.min(max, Math.max(min, Math.floor(n)));
+}
+function sanitizeRef(raw, key, limits) {
+    if (!raw || typeof raw !== 'object')
+        return null;
+    const obj = raw;
+    const id = String(obj[key] ?? '').trim().slice(0, 64);
+    if (!id)
+        return null;
+    return { [key]: id, quantity: clampInt(obj.quantity, limits.min, limits.max, limits.min) };
+}
+function sanitizeReward(raw) {
+    const obj = (raw && typeof raw === 'object' ? raw : {});
+    return {
+        gold: clampInt(obj.gold, CHECKIN_REWARD_LIMITS.gold.min, CHECKIN_REWARD_LIMITS.gold.max, 0),
+        relics: clampInt(obj.relics, CHECKIN_REWARD_LIMITS.relics.min, CHECKIN_REWARD_LIMITS.relics.max, 0),
+        fragments: clampInt(obj.fragments, CHECKIN_REWARD_LIMITS.fragments.min, CHECKIN_REWARD_LIMITS.fragments.max, 0),
+        statPoints: clampInt(obj.statPoints, CHECKIN_REWARD_LIMITS.statPoints.min, CHECKIN_REWARD_LIMITS.statPoints.max, 0),
+        artifactLevels: clampInt(obj.artifactLevels, CHECKIN_REWARD_LIMITS.artifactLevels.min, CHECKIN_REWARD_LIMITS.artifactLevels.max, 0),
+        chest: sanitizeRef(obj.chest, 'definitionId', CHECKIN_REWARD_LIMITS.chestQuantity),
+        item: sanitizeRef(obj.item, 'itemId', CHECKIN_REWARD_LIMITS.itemQuantity),
+        fish: sanitizeVoucher(obj.fish),
+    };
+}
+/** 清洗稀有度兑换券：稀有度必须合法，数量按 fishQuantity 限制 */
+function sanitizeVoucher(raw) {
+    if (!raw || typeof raw !== 'object')
+        return null;
+    const obj = raw;
+    const rarity = String(obj.rarity ?? '').trim();
+    if (!VALID_RARITIES.has(rarity))
+        return null;
+    return { rarity, quantity: clampInt(obj.quantity, CHECKIN_REWARD_LIMITS.fishQuantity.min, CHECKIN_REWARD_LIMITS.fishQuantity.max, CHECKIN_REWARD_LIMITS.fishQuantity.min) };
+}
+/** 纯结构清洗：必须恰好 7 天，否则整体回退默认值 */
+export function sanitizeCheckInRewards(raw) {
+    if (!Array.isArray(raw) || raw.length !== CHECKIN_CYCLE_DAYS) {
+        return DEFAULT_CHECKIN_REWARDS.map((reward) => ({
+            ...reward,
+            chest: reward.chest ? { ...reward.chest } : null,
+            item: reward.item ? { ...reward.item } : null,
+            fish: reward.fish ? { ...reward.fish } : null,
+        }));
+    }
+    return raw.map(sanitizeReward);
+}
+/** 读取配置并解析名称；引用的宝箱若已被删除则对应组件置 null（货币照常发放） */
+export async function loadCheckInRewards(conn = db) {
+    const row = (await conn.select().from(schema.globalSettings).where(eq(schema.globalSettings.key, SETTINGS_KEY)))[0];
+    const config = sanitizeCheckInRewards(row?.value?.rewards);
+    const chests = await conn.select({ id: schema.chests.id, name: schema.chests.name }).from(schema.chests);
+    const chestMap = new Map(chests.map((c) => [c.id, c.name]));
+    const itemMap = new Map(INVENTORY_ITEMS.map((item) => [item.itemId, item.name]));
+    return config.map((reward, index) => {
+        const chestName = reward.chest ? chestMap.get(reward.chest.definitionId) : undefined;
+        const itemName = reward.item ? itemMap.get(reward.item.itemId) : undefined;
+        const rarityName = reward.fish ? RARITY_NAME_MAP[reward.fish.rarity] : undefined;
+        return {
+            dayIndex: index + 1,
+            gold: reward.gold,
+            relics: reward.relics,
+            fragments: reward.fragments,
+            statPoints: reward.statPoints,
+            artifactLevels: reward.artifactLevels,
+            chest: reward.chest && chestName !== undefined ? { ...reward.chest, name: chestName } : null,
+            item: reward.item && itemName !== undefined ? { ...reward.item, name: itemName } : null,
+            fish: reward.fish && rarityName !== undefined ? { ...reward.fish, name: `${rarityName}鱼兑换券` } : null,
+        };
+    });
+}
+/** 校验并保存配置：引用的宝箱/材料必须存在，兑换券稀有度必须合法 */
+export async function updateCheckInRewards(raw) {
+    const config = sanitizeCheckInRewards(raw);
+    const chests = await db.select({ id: schema.chests.id }).from(schema.chests);
+    const chestIds = new Set(chests.map((c) => c.id));
+    const itemIds = new Set(INVENTORY_ITEMS.map((item) => item.itemId));
+    config.forEach((reward, index) => {
+        const day = index + 1;
+        if (reward.chest && !chestIds.has(reward.chest.definitionId)) {
+            throw new AppError('INVALID_CHECKIN_REWARD', `第 ${day} 天宝箱不存在：${reward.chest.definitionId}`, 400);
+        }
+        if (reward.item && !itemIds.has(reward.item.itemId)) {
+            throw new AppError('INVALID_CHECKIN_REWARD', `第 ${day} 天材料不存在：${reward.item.itemId}`, 400);
+        }
+        if (reward.fish && !VALID_RARITIES.has(reward.fish.rarity)) {
+            throw new AppError('INVALID_CHECKIN_REWARD', `第 ${day} 天兑换券稀有度无效：${reward.fish.rarity}`, 400);
+        }
+    });
+    const value = { rewards: config, updatedAt: new Date().toISOString() };
+    await db.insert(schema.globalSettings).values({ key: SETTINGS_KEY, value })
+        .onConflictDoUpdate({ target: schema.globalSettings.key, set: { value, updatedAt: new Date() } });
+    return config;
+}
+/** 签到判重与周期计算（纯函数，便于守护测试）。
+ * rows 需按 claimedAt 倒序。判重必须按 date 精确匹配，不能只看 rows[0]：
+ * 测试时钟会让 date（偏移时间）与 claimedAt（真实时间）desync，
+ * 快进后签到的「未来日期」那条 claimedAt 最新，复位后若只看 rows[0]
+ * 会漏判今天已存在记录，导致 insert 触发 (player_id,date) 主键冲突而永久 500。 */
+export function resolveCheckInClaim(rows, today) {
+    if (rows.some((row) => row.date === today))
+        return { alreadyClaimed: true, cycleIndex: 0 };
+    const last = rows[0];
+    let cycleIndex = 1;
+    if (last) {
+        const diff = Math.round((Date.parse(`${today}T00:00:00+08:00`) - Date.parse(`${last.date}T00:00:00+08:00`)) / 86_400_000);
+        cycleIndex = diff === 1 ? (last.cycleIndex % CHECKIN_CYCLE_DAYS) + 1 : 1;
+    }
+    return { alreadyClaimed: false, cycleIndex };
+}
+/** 在玩家锁事务内发放单日奖励，返回宝箱余额（无宝箱时为 null） */
+export async function grantCheckInReward(tx, playerId, reward) {
+    let chestBalance = null;
+    if (reward.chest) {
+        const { definitionId, quantity } = reward.chest;
+        await tx.insert(schema.playerChests).values({ playerId, chestId: definitionId, quantity })
+            .onConflictDoUpdate({ target: [schema.playerChests.playerId, schema.playerChests.chestId], set: { quantity: sql `${schema.playerChests.quantity} + ${quantity}` } });
+        const row = (await tx.select().from(schema.playerChests).where(and(eq(schema.playerChests.playerId, playerId), eq(schema.playerChests.chestId, definitionId))))[0];
+        chestBalance = row ? { chestId: row.chestId, quantity: row.quantity } : null;
+    }
+    if (reward.item) {
+        const key = `player-items:${playerId}`;
+        const row = (await tx.select().from(schema.globalSettings).where(eq(schema.globalSettings.key, key)))[0];
+        const counts = row?.value && typeof row.value === 'object' ? { ...row.value } : {};
+        counts[reward.item.itemId] = Number(counts[reward.item.itemId] ?? 0) + reward.item.quantity;
+        await tx.insert(schema.globalSettings).values({ key, value: counts })
+            .onConflictDoUpdate({ target: schema.globalSettings.key, set: { value: counts, updatedAt: new Date() } });
+    }
+    if (reward.fish) {
+        // 发放稀有度鱼兑换券（永久保留），玩家可在周赛专精商店免积分、不扣次数兑换该稀有度专精进度
+        if (!VALID_RARITIES.has(reward.fish.rarity)) {
+            throw new AppError('INVALID_CHECKIN_REWARD', '签到兑换券稀有度无效，请刷新后台配置。', 400);
+        }
+        await addFishVouchers(tx, playerId, reward.fish.rarity, reward.fish.quantity);
+    }
+    // 与钓鱼神器掉落同语义：每次从未满级神器中随机一件 +1，未拥有则直接获得（1 级）
+    if (reward.artifactLevels > 0) {
+        const [defs, owned] = await Promise.all([
+            tx.select().from(schema.lighthouseArtifacts).where(eq(schema.lighthouseArtifacts.isActive, true)),
+            tx.select().from(schema.playerArtifacts).where(eq(schema.playerArtifacts.playerId, playerId)),
+        ]);
+        const levelMap = new Map(owned.map((a) => [a.artifactId, Number(a.level)]));
+        const changed = new Map();
+        for (let i = 0; i < reward.artifactLevels; i++) {
+            const unmaxed = defs.filter((def) => (levelMap.get(def.id) ?? 0) < Number(def.maxLevel));
+            if (!unmaxed.length)
+                break;
+            const picked = unmaxed[Math.floor(Math.random() * unmaxed.length)];
+            const nextLevel = (levelMap.get(picked.id) ?? 0) + 1;
+            levelMap.set(picked.id, nextLevel);
+            changed.set(picked.id, nextLevel);
+        }
+        for (const [artifactId, level] of changed) {
+            await tx.insert(schema.playerArtifacts).values({ playerId, artifactId, level })
+                .onConflictDoUpdate({ target: [schema.playerArtifacts.playerId, schema.playerArtifacts.artifactId], set: { level } });
+        }
+    }
+    await tx.update(schema.players).set({
+        gold: sql `${schema.players.gold} + ${reward.gold}`,
+        relics: sql `${schema.players.relics} + ${reward.relics}`,
+        fragments: sql `${schema.players.fragments} + ${reward.fragments}`,
+        unspentStatPoints: sql `${schema.players.unspentStatPoints} + ${reward.statPoints}`,
+    }).where(eq(schema.players.id, playerId));
+    return chestBalance;
+}
