@@ -2,7 +2,7 @@ import { and, eq, inArray, sql } from 'drizzle-orm';
 import { db } from '../db/client.js';
 import * as schema from '../db/schema.js';
 import { loadBotConfig } from './botConfig.js';
-import { loadSacrificeWindowHours, extensionFromRounds, roundWindowBounds, surgeEndsAtForProgress } from './sacrificeWindow.js';
+import { loadSacrificeWindowHours, extensionFromRounds, latestOtherSurgeEnd, roundWindowBounds, surgeEndsAtForProgress } from './sacrificeWindow.js';
 import { ARCANE_SACRIFICE_FISH_POINTS, planFishContribution } from './routeAssistantSacrifice.js';
 import { invalidateArcaneSurgeWeatherCache } from './weather.js';
 import { serverNow } from './testClock.js';
@@ -101,8 +101,9 @@ export async function runBotSacrificeDonations(botPlayerIds: string[]): Promise<
         const round: any = (lockedRoundRes as any).rows?.[0] ?? (Array.isArray(lockedRoundRes) ? lockedRoundRes[0] : null);
         if (!round) return { stop: true as const };
 
-        // 按轮次校验窗口期（第二轮 14:00 + 第一轮涌流顺延期）
+        // 按轮次校验窗口期（第二轮 max(14:00, 第一轮涌流结束)）
         const todayRounds = await tx.select({
+          id: schema.arcaneSacrificeRounds.id,
           completedAt: schema.arcaneSacrificeRounds.completedAt,
           effectEndsAt: schema.arcaneSacrificeRounds.effectEndsAt,
         }).from(schema.arcaneSacrificeRounds)
@@ -241,11 +242,13 @@ export async function runBotSacrificeDonations(botPlayerIds: string[]): Promise<
         let completed = false;
         if (updatedRound && Number(updatedRound.progress) >= Number(updatedRound.target)) {
           completed = true;
-          // 达标立即触发涌流；保持 open 供窗口期内溢出捐赠，溢出按百分比延长涌流
+          // 达标立即触发涌流；保持 open 供窗口期内溢出捐赠，溢出按百分比延长涌流。
+          // 其他轮次涌流仍在生效时在其结束时间之上叠加（+4h 起），不重新起算。
           const completedAt = updatedRound.completedAt ?? serverNow();
+          const otherSurgeEnd = latestOtherSurgeEnd(todayRounds, String(round.id));
           await tx.update(schema.arcaneSacrificeRounds).set({
             completedAt,
-            effectEndsAt: surgeEndsAtForProgress(completedAt, Number(updatedRound.target), Number(updatedRound.progress)),
+            effectEndsAt: surgeEndsAtForProgress(completedAt, Number(updatedRound.target), Number(updatedRound.progress), otherSurgeEnd),
           }).where(eq(schema.arcaneSacrificeRounds.id, round.id));
         }
         return { value, completed, roundId: round.id as string };

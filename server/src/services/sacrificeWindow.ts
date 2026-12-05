@@ -39,13 +39,31 @@ export function sacrificeWindowExpired(now: Date, dayDate: string, windowHours: 
   return now >= endAt;
 }
 
-/** 达标即触发涌流（4h）；溢出部分按「溢出/目标」的百分比等比延长涌流时长，封顶 8h */
-export function surgeEndsAtForProgress(completedAt: Date, target: number, progress: number): Date {
+/** 涌流时长：4h 基础，溢出部分按「溢出/目标」的百分比等比延长，封顶 8h */
+export function surgeDurationMs(target: number, progress: number): number {
   const overflowRatio = Number.isFinite(target) && target > 0
     ? Math.max(0, Number(progress) - target) / target
     : 0;
-  const duration = Math.min(SURGE_MAX_DURATION_MS, SURGE_BASE_DURATION_MS * (1 + overflowRatio));
-  return new Date(completedAt.getTime() + duration);
+  return Math.min(SURGE_MAX_DURATION_MS, SURGE_BASE_DURATION_MS * (1 + overflowRatio));
+}
+
+/** 达标涌流结束时间。若其他轮次的涌流仍在生效（结束时间晚于本轮达标时间），
+ *  在其结束时间之上叠加本轮时长（+4h 起）——而不是从本轮达标时间重新计 4h，
+ *  否则新轮次达标对现有涌流「毫无反应」。无其他生效涌流时从达标时间起算。 */
+export function surgeEndsAtForProgress(completedAt: Date, target: number, progress: number, otherSurgeEnd?: Date | null): Date {
+  const base = Math.max(completedAt.getTime(), otherSurgeEnd?.getTime() ?? 0);
+  return new Date(base + surgeDurationMs(target, progress));
+}
+
+/** 取其他轮次（排除自身）中最晚的涌流结束时间；没有则 null。
+ *  是否「仍在生效」由 surgeEndsAtForProgress 的 max 处理，这里不做时间过滤。 */
+export function latestOtherSurgeEnd(rounds: Array<{ id: string; effectEndsAt: Date | null }>, selfId: string): Date | null {
+  let best: Date | null = null;
+  for (const r of rounds) {
+    if (r.id === selfId || !r.effectEndsAt) continue;
+    if (!best || r.effectEndsAt.getTime() > best.getTime()) best = r.effectEndsAt;
+  }
+  return best;
 }
 
 /** 第二轮相对 14:00 的顺延量：第二轮开始 = max(14:00, 第一轮涌流结束时间)。

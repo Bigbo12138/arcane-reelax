@@ -15,7 +15,7 @@ import { withPlayerLock } from '../services/playerLock.js';
 import { ensureNextMasteryTarget, recomputePlayerBiomeMastery, selectShopMasteryTargets, biomeMasteryCounts, MAX_RARITY_LEAD } from '../services/mastery.js';
 import { invalidateArcaneSurgeWeatherCache } from '../services/weather.js';
 import { ARCANE_SACRIFICE_FISH_POINTS, contributionCapacity } from '../services/routeAssistantSacrifice.js';
-import { loadSacrificeWindowHours, extensionFromRounds, roundWindowExpired, roundWindowBounds, surgeEndsAtForProgress } from '../services/sacrificeWindow.js';
+import { loadSacrificeWindowHours, extensionFromRounds, latestOtherSurgeEnd, roundWindowExpired, roundWindowBounds, surgeEndsAtForProgress } from '../services/sacrificeWindow.js';
 import { loadFishVouchers, consumeFishVoucher } from '../services/fishVouchers.js';
 import {
   assignWeeklyTournamentGroupTx,
@@ -1287,6 +1287,7 @@ export async function registerCompetitionRoutes(app: FastifyInstance) {
 
       // 窗口期校验（按轮次：第一轮 10:00 起，第二轮 max(14:00, 第一轮涌流结束) 起）；窗口内达标后仍可溢出捐赠
       const todayRoundRows = await tx.select({
+        id: schema.arcaneSacrificeRounds.id,
         completedAt: schema.arcaneSacrificeRounds.completedAt,
         effectEndsAt: schema.arcaneSacrificeRounds.effectEndsAt,
       }).from(schema.arcaneSacrificeRounds)
@@ -1388,10 +1389,12 @@ export async function registerCompetitionRoutes(app: FastifyInstance) {
         roundCompleted = true;
         // 达标立即触发奥秘涌流（4h）；轮次保持 open，窗口期内可继续溢出捐赠，
         // 溢出按「溢出/目标」百分比等比延长涌流。奖励在窗口结束时统一结算。
+        // 若其他轮次涌流仍在生效，在其结束时间之上叠加（+4h 起），不重新起算。
         const completedAt = updatedRound.completedAt ?? serverNow();
+        const otherSurgeEnd = latestOtherSurgeEnd(todayRoundRows, roundRow.id);
         await tx.update(schema.arcaneSacrificeRounds).set({
           completedAt,
-          effectEndsAt: surgeEndsAtForProgress(completedAt, Number(updatedRound.target), Number(updatedRound.progress)),
+          effectEndsAt: surgeEndsAtForProgress(completedAt, Number(updatedRound.target), Number(updatedRound.progress), otherSurgeEnd),
         }).where(eq(schema.arcaneSacrificeRounds.id, roundRow.id));
       }
 

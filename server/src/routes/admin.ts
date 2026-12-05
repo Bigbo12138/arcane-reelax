@@ -19,7 +19,7 @@ import { adminFishGrantInput, grantFishToPlayer } from '../services/adminFishGra
 import { extendConvenienceEntitlementsForLighthouseTx } from '../services/lighthouseConvenience.js';
 import { getAdminPlayerInspector, updateAdminPlayerAttributes, updateAdminPlayerGear } from '../services/adminPlayerInspector.js';
 import { updateBotConfig, BOT_CONFIG_LIMITS } from '../services/botConfig.js';
-import { loadSacrificeWindowHours, updateSacrificeWindowHours, sacrificeWindowBounds, extensionFromRounds, roundWindowBounds, SACRIFICE_START_HOUR_CHINA, SACRIFICE_ROUND2_START_HOUR_CHINA, SACRIFICE_WINDOW_HOURS_LIMITS } from '../services/sacrificeWindow.js';
+import { loadSacrificeWindowHours, updateSacrificeWindowHours, sacrificeWindowBounds, extensionFromRounds, latestOtherSurgeEnd, roundWindowBounds, surgeEndsAtForProgress, SACRIFICE_START_HOUR_CHINA, SACRIFICE_ROUND2_START_HOUR_CHINA, SACRIFICE_WINDOW_HOURS_LIMITS } from '../services/sacrificeWindow.js';
 import { loadCheckInRewards, updateCheckInRewards, DEFAULT_CHECKIN_REWARDS, CHECKIN_REWARD_LIMITS } from '../services/dailyCheckInConfig.js';
 import { INVENTORY_ITEMS } from '../constants.js';
 import { settleArcaneRound } from './competition.js';
@@ -630,10 +630,14 @@ export async function registerAdminRoutes(app: FastifyInstance) {
     const round = (await db.select().from(schema.arcaneSacrificeRounds).where(eq(schema.arcaneSacrificeRounds.status, 'open')).orderBy(asc(schema.arcaneSacrificeRounds.roundNumber)).limit(1))[0];
     if (!round) throw new AppError('NO_OPEN_ROUND', '当前没有进行中的轮次。');
     const now = new Date();
+    // 其他轮次涌流仍在生效时在其结束时间之上叠加 4h，不重新起算
+    const todayRounds = await db.select({ id: schema.arcaneSacrificeRounds.id, effectEndsAt: schema.arcaneSacrificeRounds.effectEndsAt })
+      .from(schema.arcaneSacrificeRounds).where(eq(schema.arcaneSacrificeRounds.dayDate, chinaDate()));
+    const completedAt = round.completedAt ?? now;
     await db.update(schema.arcaneSacrificeRounds).set({
-      status: 'completed', completedAt: round.completedAt ?? now,
+      status: 'completed', completedAt,
       progress: round.target,
-      effectEndsAt: new Date((round.completedAt ?? now).getTime() + 4 * 3600 * 1000),
+      effectEndsAt: surgeEndsAtForProgress(completedAt, Number(round.target), Number(round.target), latestOtherSurgeEnd(todayRounds, round.id)),
     }).where(eq(schema.arcaneSacrificeRounds.id, round.id));
     invalidateArcaneSurgeWeatherCache();
     await settleArcaneRound(round.id);

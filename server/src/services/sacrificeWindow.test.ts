@@ -3,6 +3,7 @@ import {
   canOpenRound,
   canOpenSacrificeRound,
   extensionFromRounds,
+  latestOtherSurgeEnd,
   pickActiveSurgeRound,
   roundWindowBounds,
   roundWindowExpired,
@@ -125,6 +126,48 @@ describe('extensionFromRounds — round 2 deferral = max(14:00, surge end)', () 
     expect(oldStart.toISOString()).toBe('2026-12-04T09:06:00.000Z'); // 17:06 北京 — 错误行为
     // 新实现：涌流 14:00 前已结束 → 第二轮回到 14:00
     expect(extensionFromRounds([{ completedAt: midnightCompleted, effectEndsAt: midnightEnds }], DAY)).toBe(0);
+  });
+});
+
+describe('surge stacking on completion (other round surge still active)', () => {
+  it('stacks +4h on top of the existing surge end instead of restarting', () => {
+    // 现有涌流 17:30 结束，本轮 12:05 达标 → 21:30 结束（17:30+4h），而非 16:05
+    const ends = surgeEndsAtForProgress(atChinaHour(12, 5), 1000, 1000, atChinaHour(17, 30));
+    expect(ends.toISOString()).toBe(atChinaHour(21, 30).toISOString());
+  });
+
+  it('negative control: unstacked end (16:05) is before existing end (17:30) — completion appears to do nothing', () => {
+    const otherEnd = atChinaHour(17, 30);
+    const oldBehavior = surgeEndsAtForProgress(atChinaHour(12, 5), 1000, 1000); // 不传叠加基准 = 旧行为
+    expect(oldBehavior.toISOString()).toBe(atChinaHour(16, 5).toISOString());
+    expect(oldBehavior.getTime()).toBeLessThan(otherEnd.getTime()); // 旧：天气取最晚结束时间 → 毫无反应
+    const stacked = surgeEndsAtForProgress(atChinaHour(12, 5), 1000, 1000, otherEnd);
+    expect(stacked.getTime()).toBeGreaterThan(otherEnd.getTime()); // 新：可见地延长
+  });
+
+  it('expired other surge does not stack (starts from own completion)', () => {
+    const ends = surgeEndsAtForProgress(atChinaHour(12, 5), 1000, 1000, atChinaHour(11));
+    expect(ends.toISOString()).toBe(atChinaHour(16, 5).toISOString());
+    expect(surgeEndsAtForProgress(atChinaHour(12, 5), 1000, 1000, null).toISOString()).toBe(atChinaHour(16, 5).toISOString());
+  });
+
+  it('overflow extends the stacked duration proportionally, capped at 8h', () => {
+    const otherEnd = atChinaHour(17, 30);
+    expect(surgeEndsAtForProgress(atChinaHour(12, 5), 1000, 1500, otherEnd).toISOString()).toBe(atChinaHour(23, 30).toISOString()); // +6h
+    expect(surgeEndsAtForProgress(atChinaHour(12, 5), 1000, 99_999, otherEnd).getTime()).toBe(otherEnd.getTime() + SURGE_MAX_DURATION_MS);
+  });
+
+  it('latestOtherSurgeEnd excludes self and picks the latest', () => {
+    const a = atChinaHour(15);
+    const b = atChinaHour(18);
+    expect(latestOtherSurgeEnd([
+      { id: 'self', effectEndsAt: atChinaHour(23) },
+      { id: 'r1', effectEndsAt: a },
+      { id: 'r2', effectEndsAt: b },
+      { id: 'r3', effectEndsAt: null },
+    ], 'self')?.toISOString()).toBe(b.toISOString());
+    expect(latestOtherSurgeEnd([{ id: 'self', effectEndsAt: a }], 'self')).toBeNull();
+    expect(latestOtherSurgeEnd([], 'self')).toBeNull();
   });
 });
 

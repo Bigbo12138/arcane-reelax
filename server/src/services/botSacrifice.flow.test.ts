@@ -7,7 +7,7 @@ const h = vi.hoisted(() => ({
   state: {
     settings: { enabled: true, donationRatePercent: 1, windowHours: 1 } as Record<string, unknown>,
     round: null as null | { id: string; resource_type: string; target: number; progress: number; round_number: number; completed_at: Date | null },
-    todayRounds: [] as Array<{ completedAt: Date | null; effectEndsAt: Date | null }>,
+    todayRounds: [] as Array<{ id?: string; completedAt: Date | null; effectEndsAt: Date | null }>,
     roundCompletedAt: null as Date | null,
     assets: 0,
     deductOk: true,
@@ -280,5 +280,21 @@ describe('runBotSacrificeDonations flow', () => {
     const res = await runBotSacrificeDonations(['p1', 'p2']);
     expect(res.donatedBots).toBe(2);
     expect(h.state.inserts).toHaveLength(2);
+  });
+
+  it('stacking: completing while another round surge is active adds 4h on top of that surge end', async () => {
+    // 另一轮涌流生效至 15:00 北京；本轮 10:55 达标 → 涌流应到 19:00（15:00+4h），
+    // 而不是 14:55（10:55+4h，早于现有涌流结束 → 天气毫无反应）
+    h.state.todayRounds = [
+      { id: 'r0', completedAt: new Date('2026-12-04T02:00:00Z'), effectEndsAt: new Date('2026-12-04T07:00:00Z') },
+      { id: 'r1', completedAt: null, effectEndsAt: null },
+    ];
+    h.state.newProgress = 100_000; // 达标
+    const res = await runBotSacrificeDonations(['p1']);
+    expect(res.roundCompleted).toBe(true);
+    expect(h.state.surgeUpdates[0].effectEndsAt.toISOString()).toBe('2026-12-04T11:00:00.000Z'); // 19:00 北京
+    // 负向对照：不叠加（旧行为）会早于现有涌流结束时间
+    const unstacked = new Date(WITHIN_WINDOW.getTime() + SURGE_BASE_DURATION_MS);
+    expect(unstacked.getTime()).toBeLessThan(new Date('2026-12-04T07:00:00Z').getTime());
   });
 });
