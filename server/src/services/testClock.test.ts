@@ -40,7 +40,8 @@ describe('testClock', () => {
     const delta = serverNowMs() - Date.now();
     expect(delta).toBeGreaterThanOrEqual(3_600_000);
     expect(delta).toBeLessThan(3_600_000 + 1000);
-    expect(serverNow().getTime()).toBe(serverNowMs());
+    // 两次取时可能跨毫秒边界，允许微小误差
+    expect(Math.abs(serverNow().getTime() - serverNowMs())).toBeLessThan(50);
   });
 
   it('skipTestClockDays accumulates days on top of the current offset', async () => {

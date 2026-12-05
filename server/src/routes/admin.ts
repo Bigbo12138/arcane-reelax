@@ -19,7 +19,7 @@ import { adminFishGrantInput, grantFishToPlayer } from '../services/adminFishGra
 import { extendConvenienceEntitlementsForLighthouseTx } from '../services/lighthouseConvenience.js';
 import { getAdminPlayerInspector, updateAdminPlayerAttributes, updateAdminPlayerGear } from '../services/adminPlayerInspector.js';
 import { updateBotConfig, BOT_CONFIG_LIMITS } from '../services/botConfig.js';
-import { loadSacrificeWindowHours, updateSacrificeWindowHours, sacrificeWindowBounds, extensionFromRounds, latestOtherSurgeEnd, roundWindowBounds, surgeEndsAtForProgress, SACRIFICE_START_HOUR_CHINA, SACRIFICE_ROUND2_START_HOUR_CHINA, SACRIFICE_WINDOW_HOURS_LIMITS } from '../services/sacrificeWindow.js';
+import { loadSacrificeWindowHours, updateSacrificeWindowHours, sacrificeWindowBounds, extensionFromRounds, latestOtherSurgeEnd, roundWindowBounds, surgeEndsAtOnComplete, SACRIFICE_START_HOUR_CHINA, SACRIFICE_ROUND2_START_HOUR_CHINA, SACRIFICE_WINDOW_HOURS_LIMITS } from '../services/sacrificeWindow.js';
 import { loadCheckInRewards, updateCheckInRewards, DEFAULT_CHECKIN_REWARDS, CHECKIN_REWARD_LIMITS } from '../services/dailyCheckInConfig.js';
 import { INVENTORY_ITEMS } from '../constants.js';
 import { settleArcaneRound } from './competition.js';
@@ -637,7 +637,7 @@ export async function registerAdminRoutes(app: FastifyInstance) {
     await db.update(schema.arcaneSacrificeRounds).set({
       status: 'completed', completedAt,
       progress: round.target,
-      effectEndsAt: surgeEndsAtForProgress(completedAt, Number(round.target), Number(round.target), latestOtherSurgeEnd(todayRounds, round.id)),
+      effectEndsAt: surgeEndsAtOnComplete(completedAt, latestOtherSurgeEnd(todayRounds, round.id)),
     }).where(eq(schema.arcaneSacrificeRounds.id, round.id));
     invalidateArcaneSurgeWeatherCache();
     await settleArcaneRound(round.id);

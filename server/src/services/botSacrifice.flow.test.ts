@@ -2,7 +2,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import * as schema from '../db/schema.js';
 
 // 脚本化假 DB：真实执行 runBotSacrificeDonations 的完整流程
-//（窗口判定→资产扣减→贡献入账→达标触发涌流→溢出延长涌流；结算已移至窗口结束的定时任务）
+//（窗口判定→资产扣减→贡献入账→达标立即 +4h 涌流（可叠加）；溢出延长与奖励结算均在窗口结束的定时任务）
 const h = vi.hoisted(() => ({
   state: {
     settings: { enabled: true, donationRatePercent: 1, windowHours: 1 } as Record<string, unknown>,
@@ -142,7 +142,7 @@ describe('runBotSacrificeDonations flow', () => {
     expect(h.state.surgeUpdates).toHaveLength(0);
   });
 
-  it('overflow: after target reached bots keep donating the minimum rate and extend the surge proportionally', async () => {
+  it('overflow: after target reached bots keep donating the minimum rate; surge end untouched (extension happens at settlement)', async () => {
     const completedAt = new Date('2026-12-04T02:10:00Z');
     h.state.round = { id: 'r1', resource_type: 'gold', target: 100_000, progress: 100_000, round_number: 1, completed_at: completedAt };
     h.state.roundCompletedAt = completedAt;
@@ -150,9 +150,16 @@ describe('runBotSacrificeDonations flow', () => {
     const res = await runBotSacrificeDonations(['p1']);
     expect(res.donatedBots).toBe(1);
     expect(h.state.inserts[0].amount).toBe(1_000); // 全服目标 100_000 × 1%（此随机源偏移为 0）
+    // 溢出不再即时改变涌流时间（旧行为会立刻 +24min），延长留到窗口结束结算时一次性追加
+    expect(h.state.surgeUpdates).toHaveLength(0);
+  });
+
+  it('first completion with overshoot grants exactly +4h — overflow part deferred to settlement', async () => {
+    h.state.newProgress = 110_000; // 一笔跨过目标且溢出 10%
+    const res = await runBotSacrificeDonations(['p1']);
+    expect(res.roundCompleted).toBe(true);
     expect(h.state.surgeUpdates).toHaveLength(1);
-    expect(h.state.surgeUpdates[0].completedAt.getTime()).toBe(completedAt.getTime()); // 不重置达标时间
-    expect(h.state.surgeUpdates[0].effectEndsAt.getTime()).toBe(completedAt.getTime() + SURGE_BASE_DURATION_MS * 1.1);
+    expect(h.state.surgeUpdates[0].effectEndsAt.getTime()).toBe(WITHIN_WINDOW.getTime() + SURGE_BASE_DURATION_MS);
   });
 
   it('overflow: loop continues to the next bot after target reached (no early break)', async () => {
@@ -162,15 +169,14 @@ describe('runBotSacrificeDonations flow', () => {
     expect(h.state.inserts).toHaveLength(2);
   });
 
-  it('overflow: surge extension is capped at 8h total even for huge overflow', async () => {
+  it('overflow: even huge overflow does not touch the surge before settlement (cap applies at settlement)', async () => {
     const completedAt = new Date('2026-12-04T02:10:00Z');
     h.state.round = { id: 'r1', resource_type: 'gold', target: 100_000, progress: 100_000, round_number: 1, completed_at: completedAt };
     h.state.roundCompletedAt = completedAt;
     h.state.newProgress = 1_000_000; // 溢出 900%
     const res = await runBotSacrificeDonations(['p1']);
     expect(res.donatedBots).toBe(1);
-    expect(h.state.surgeUpdates).toHaveLength(1);
-    expect(h.state.surgeUpdates[0].effectEndsAt.getTime()).toBe(completedAt.getTime() + 8 * 3600_000);
+    expect(h.state.surgeUpdates).toHaveLength(0);
   });
 
   it('negative: outside window → no donation at all', async () => {

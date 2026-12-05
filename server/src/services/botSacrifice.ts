@@ -2,7 +2,7 @@ import { and, eq, inArray, sql } from 'drizzle-orm';
 import { db } from '../db/client.js';
 import * as schema from '../db/schema.js';
 import { loadBotConfig } from './botConfig.js';
-import { loadSacrificeWindowHours, extensionFromRounds, latestOtherSurgeEnd, roundWindowBounds, surgeEndsAtForProgress } from './sacrificeWindow.js';
+import { loadSacrificeWindowHours, extensionFromRounds, latestOtherSurgeEnd, roundWindowBounds, surgeEndsAtOnComplete } from './sacrificeWindow.js';
 import { ARCANE_SACRIFICE_FISH_POINTS, planFishContribution } from './routeAssistantSacrifice.js';
 import { invalidateArcaneSurgeWeatherCache } from './weather.js';
 import { serverNow } from './testClock.js';
@@ -71,7 +71,7 @@ interface DonationOutcome {
  * - 窗口开始后的首个 tick 立即捐赠，不做时刻分散——允许一瞬间捐满；
  * - 金币/遗物轮：直接扣减对应资产；鱼获轮：从市场在售挂单中扣减并按稀有度计分；
  * - 资产不够最低捐赠额（目标×倍率%）的人机跳过，之后资产补足仍可捐（仍只一次）；
- * - 达标后窗口期内未捐过的人机仍可捐赠（溢出），溢出按百分比延长奥秘涌流；
+ * - 达标后窗口期内未捐过的人机仍可捐赠（溢出）；溢出延长在窗口结束结算时一次性追加；
  * - 奖励由定时任务在窗口结束时统一结算。
  */
 export async function runBotSacrificeDonations(botPlayerIds: string[]): Promise<BotSacrificeTickResult> {
@@ -242,14 +242,16 @@ export async function runBotSacrificeDonations(botPlayerIds: string[]): Promise<
         let completed = false;
         if (updatedRound && Number(updatedRound.progress) >= Number(updatedRound.target)) {
           completed = true;
-          // 达标立即触发涌流；保持 open 供窗口期内溢出捐赠，溢出按百分比延长涌流。
-          // 其他轮次涌流仍在生效时在其结束时间之上叠加（+4h 起），不重新起算。
-          const completedAt = updatedRound.completedAt ?? serverNow();
-          const otherSurgeEnd = latestOtherSurgeEnd(todayRounds, String(round.id));
-          await tx.update(schema.arcaneSacrificeRounds).set({
-            completedAt,
-            effectEndsAt: surgeEndsAtForProgress(completedAt, Number(updatedRound.target), Number(updatedRound.progress), otherSurgeEnd),
-          }).where(eq(schema.arcaneSacrificeRounds.id, round.id));
+          // 首次达标：立即 +4h 涌流，其他轮次涌流仍在生效时在其结束时间之上叠加。
+          // 保持 open 供窗口期内溢出捐赠；溢出延长在窗口结束结算时一次性追加。
+          if (!updatedRound.completedAt) {
+            const completedAt = serverNow();
+            const otherSurgeEnd = latestOtherSurgeEnd(todayRounds, String(round.id));
+            await tx.update(schema.arcaneSacrificeRounds).set({
+              completedAt,
+              effectEndsAt: surgeEndsAtOnComplete(completedAt, otherSurgeEnd),
+            }).where(eq(schema.arcaneSacrificeRounds.id, round.id));
+          }
         }
         return { value, completed, roundId: round.id as string };
       });

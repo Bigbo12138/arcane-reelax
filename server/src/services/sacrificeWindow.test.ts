@@ -10,7 +10,9 @@ import {
   sacrificeWindowBounds,
   sacrificeWindowExpired,
   sanitizeSacrificeWindowHours,
-  surgeEndsAtForProgress,
+  surgeEndsAtOnComplete,
+  overflowExtensionMs,
+  extendSurgeEndAtSettlement,
   SURGE_BASE_DURATION_MS,
   SURGE_MAX_DURATION_MS,
 } from './sacrificeWindow.js';
@@ -57,28 +59,41 @@ describe('sacrificeWindow', () => {
 describe('surge duration & overflow extension', () => {
   const completedAt = atChinaHour(10, 30);
 
-  it('reaching target triggers exactly 4h surge', () => {
-    expect(surgeEndsAtForProgress(completedAt, 1000, 1000).getTime())
+  it('reaching target triggers exactly 4h surge immediately (overflow NOT included yet)', () => {
+    // 达标瞬间只给 4h——即使进度已略超目标，溢出部分也留到结算时再加
+    expect(surgeEndsAtOnComplete(completedAt).getTime())
       .toBe(completedAt.getTime() + SURGE_BASE_DURATION_MS);
   });
 
-  it('overflow extends surge proportionally (10% overflow → 4.4h, 100% → 8h)', () => {
-    expect(surgeEndsAtForProgress(completedAt, 1000, 1100).getTime())
-      .toBe(completedAt.getTime() + SURGE_BASE_DURATION_MS * 1.1);
-    expect(surgeEndsAtForProgress(completedAt, 1000, 2000).getTime())
-      .toBe(completedAt.getTime() + SURGE_BASE_DURATION_MS * 2);
+  it('overflow extension is proportional (10% overflow → +24min, 100% → +4h)', () => {
+    expect(overflowExtensionMs(1000, 1100)).toBe(Math.round(SURGE_BASE_DURATION_MS * 0.1));
+    expect(overflowExtensionMs(1000, 2000)).toBe(SURGE_BASE_DURATION_MS);
   });
 
-  it('surge duration is capped at 8h no matter how large the overflow is', () => {
-    expect(surgeEndsAtForProgress(completedAt, 1000, 3000).getTime())
-      .toBe(completedAt.getTime() + SURGE_MAX_DURATION_MS);
-    expect(surgeEndsAtForProgress(completedAt, 1000, 1_000_000).getTime())
-      .toBe(completedAt.getTime() + SURGE_MAX_DURATION_MS);
+  it('overflow extension is capped at +4h (single-round total 8h) no matter how large the overflow is', () => {
+    expect(overflowExtensionMs(1000, 3000)).toBe(SURGE_MAX_DURATION_MS - SURGE_BASE_DURATION_MS);
+    expect(overflowExtensionMs(1000, 1_000_000)).toBe(SURGE_MAX_DURATION_MS - SURGE_BASE_DURATION_MS);
   });
 
-  it('progress below target never shortens the base 4h', () => {
-    expect(surgeEndsAtForProgress(completedAt, 1000, 500).getTime())
-      .toBe(completedAt.getTime() + SURGE_BASE_DURATION_MS);
+  it('progress below target gives no overflow extension', () => {
+    expect(overflowExtensionMs(1000, 500)).toBe(0);
+    expect(overflowExtensionMs(1000, 1000)).toBe(0);
+  });
+
+  it('settlement appends the overflow extension on top of the end granted at completion', () => {
+    const endAtCompletion = surgeEndsAtOnComplete(completedAt); // 14:30
+    const settled = extendSurgeEndAtSettlement(endAtCompletion, 1000, 1500); // 50% 溢出 → +2h
+    expect(settled.toISOString()).toBe(atChinaHour(16, 30).toISOString());
+    // 无溢出 → 结算不改变结束时间
+    expect(extendSurgeEndAtSettlement(endAtCompletion, 1000, 1000).getTime()).toBe(endAtCompletion.getTime());
+  });
+
+  it('negative control: old immediate-overflow behavior granted 4.4h at completion; new behavior grants 4h now and +24min only at settlement', () => {
+    const oldImmediate = completedAt.getTime() + SURGE_BASE_DURATION_MS * 1.1; // 旧：达标即 4.4h
+    const newAtCompletion = surgeEndsAtOnComplete(completedAt).getTime();
+    expect(newAtCompletion).toBeLessThan(oldImmediate);
+    const newAtSettlement = extendSurgeEndAtSettlement(surgeEndsAtOnComplete(completedAt), 1000, 1100).getTime();
+    expect(newAtSettlement).toBe(oldImmediate); // 结算后总量与旧规则一致，只是时点后移
   });
 });
 
@@ -94,9 +109,9 @@ describe('extensionFromRounds — round 2 deferral = max(14:00, surge end)', () 
   });
 
   it('defers round 2 to the surge end when it runs past 14:00', () => {
-    // 10:30 达标、50% 溢出 → 涌流 6h → 16:30 结束 → 第二轮 16:30 开始
+    // 10:30 达标、50% 溢出（结算时追加）→ 涌流 6h → 16:30 结束 → 第二轮 16:30 开始
     const c = atChinaHour(10, 30);
-    const ends = surgeEndsAtForProgress(c, 1000, 1500);
+    const ends = extendSurgeEndAtSettlement(surgeEndsAtOnComplete(c), 1000, 1500);
     const deferral = extensionFromRounds([{ completedAt: c, effectEndsAt: ends }], DAY);
     expect(deferral).toBe(2.5 * 3600_000);
     const b = roundWindowBounds(DAY, 2, 1, deferral);
@@ -105,7 +120,7 @@ describe('extensionFromRounds — round 2 deferral = max(14:00, surge end)', () 
 
   it('uses the first round of the day; rounds without surge give no deferral', () => {
     const c = atChinaHour(10, 30);
-    const ends = surgeEndsAtForProgress(c, 1000, 1500);
+    const ends = extendSurgeEndAtSettlement(surgeEndsAtOnComplete(c), 1000, 1500);
     expect(extensionFromRounds([{ completedAt: c, effectEndsAt: ends }], DAY)).toBe(2.5 * 3600_000);
     expect(extensionFromRounds([{ completedAt: null, effectEndsAt: null }], DAY)).toBe(0);
     expect(extensionFromRounds([], DAY)).toBe(0);
@@ -132,29 +147,30 @@ describe('extensionFromRounds — round 2 deferral = max(14:00, surge end)', () 
 describe('surge stacking on completion (other round surge still active)', () => {
   it('stacks +4h on top of the existing surge end instead of restarting', () => {
     // 现有涌流 17:30 结束，本轮 12:05 达标 → 21:30 结束（17:30+4h），而非 16:05
-    const ends = surgeEndsAtForProgress(atChinaHour(12, 5), 1000, 1000, atChinaHour(17, 30));
+    const ends = surgeEndsAtOnComplete(atChinaHour(12, 5), atChinaHour(17, 30));
     expect(ends.toISOString()).toBe(atChinaHour(21, 30).toISOString());
   });
 
   it('negative control: unstacked end (16:05) is before existing end (17:30) — completion appears to do nothing', () => {
     const otherEnd = atChinaHour(17, 30);
-    const oldBehavior = surgeEndsAtForProgress(atChinaHour(12, 5), 1000, 1000); // 不传叠加基准 = 旧行为
+    const oldBehavior = surgeEndsAtOnComplete(atChinaHour(12, 5)); // 不传叠加基准 = 旧行为
     expect(oldBehavior.toISOString()).toBe(atChinaHour(16, 5).toISOString());
     expect(oldBehavior.getTime()).toBeLessThan(otherEnd.getTime()); // 旧：天气取最晚结束时间 → 毫无反应
-    const stacked = surgeEndsAtForProgress(atChinaHour(12, 5), 1000, 1000, otherEnd);
+    const stacked = surgeEndsAtOnComplete(atChinaHour(12, 5), otherEnd);
     expect(stacked.getTime()).toBeGreaterThan(otherEnd.getTime()); // 新：可见地延长
   });
 
   it('expired other surge does not stack (starts from own completion)', () => {
-    const ends = surgeEndsAtForProgress(atChinaHour(12, 5), 1000, 1000, atChinaHour(11));
+    const ends = surgeEndsAtOnComplete(atChinaHour(12, 5), atChinaHour(11));
     expect(ends.toISOString()).toBe(atChinaHour(16, 5).toISOString());
-    expect(surgeEndsAtForProgress(atChinaHour(12, 5), 1000, 1000, null).toISOString()).toBe(atChinaHour(16, 5).toISOString());
+    expect(surgeEndsAtOnComplete(atChinaHour(12, 5), null).toISOString()).toBe(atChinaHour(16, 5).toISOString());
   });
 
-  it('overflow extends the stacked duration proportionally, capped at 8h', () => {
+  it('settlement overflow extends the stacked end proportionally, single-round total capped at 8h', () => {
     const otherEnd = atChinaHour(17, 30);
-    expect(surgeEndsAtForProgress(atChinaHour(12, 5), 1000, 1500, otherEnd).toISOString()).toBe(atChinaHour(23, 30).toISOString()); // +6h
-    expect(surgeEndsAtForProgress(atChinaHour(12, 5), 1000, 99_999, otherEnd).getTime()).toBe(otherEnd.getTime() + SURGE_MAX_DURATION_MS);
+    const stacked = surgeEndsAtOnComplete(atChinaHour(12, 5), otherEnd); // 21:30
+    expect(extendSurgeEndAtSettlement(stacked, 1000, 1500).toISOString()).toBe(atChinaHour(23, 30).toISOString()); // +2h 溢出
+    expect(extendSurgeEndAtSettlement(stacked, 1000, 99_999).getTime()).toBe(otherEnd.getTime() + SURGE_MAX_DURATION_MS); // 封顶 +4h
   });
 
   it('latestOtherSurgeEnd excludes self and picks the latest', () => {

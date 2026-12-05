@@ -15,7 +15,7 @@ import { withPlayerLock } from '../services/playerLock.js';
 import { ensureNextMasteryTarget, recomputePlayerBiomeMastery, selectShopMasteryTargets, biomeMasteryCounts, MAX_RARITY_LEAD } from '../services/mastery.js';
 import { invalidateArcaneSurgeWeatherCache } from '../services/weather.js';
 import { ARCANE_SACRIFICE_FISH_POINTS, contributionCapacity } from '../services/routeAssistantSacrifice.js';
-import { loadSacrificeWindowHours, extensionFromRounds, latestOtherSurgeEnd, roundWindowExpired, roundWindowBounds, surgeEndsAtForProgress } from '../services/sacrificeWindow.js';
+import { loadSacrificeWindowHours, extensionFromRounds, latestOtherSurgeEnd, roundWindowExpired, roundWindowBounds, surgeEndsAtOnComplete, extendSurgeEndAtSettlement } from '../services/sacrificeWindow.js';
 import { loadFishVouchers, consumeFishVoucher } from '../services/fishVouchers.js';
 import {
   assignWeeklyTournamentGroupTx,
@@ -1387,15 +1387,17 @@ export async function registerCompetitionRoutes(app: FastifyInstance) {
       let roundCompleted = false;
       if (updatedRound && Number(updatedRound.progress) >= Number(updatedRound.target)) {
         roundCompleted = true;
-        // 达标立即触发奥秘涌流（4h）；轮次保持 open，窗口期内可继续溢出捐赠，
-        // 溢出按「溢出/目标」百分比等比延长涌流。奖励在窗口结束时统一结算。
-        // 若其他轮次涌流仍在生效，在其结束时间之上叠加（+4h 起），不重新起算。
-        const completedAt = updatedRound.completedAt ?? serverNow();
-        const otherSurgeEnd = latestOtherSurgeEnd(todayRoundRows, roundRow.id);
-        await tx.update(schema.arcaneSacrificeRounds).set({
-          completedAt,
-          effectEndsAt: surgeEndsAtForProgress(completedAt, Number(updatedRound.target), Number(updatedRound.progress), otherSurgeEnd),
-        }).where(eq(schema.arcaneSacrificeRounds.id, roundRow.id));
+        // 首次达标：立即 +4h 奥秘涌流，若其他轮次涌流仍在生效则在其结束时间之上叠加。
+        // 轮次保持 open，窗口期内可继续溢出捐赠；溢出不再即时改变涌流时间，
+        // 溢出延长在窗口结束结算时一次性追加（settleArcaneRound）。
+        if (!updatedRound.completedAt) {
+          const completedAt = serverNow();
+          const otherSurgeEnd = latestOtherSurgeEnd(todayRoundRows, roundRow.id);
+          await tx.update(schema.arcaneSacrificeRounds).set({
+            completedAt,
+            effectEndsAt: surgeEndsAtOnComplete(completedAt, otherSurgeEnd),
+          }).where(eq(schema.arcaneSacrificeRounds.id, roundRow.id));
+        }
       }
 
       return { roundId: roundRow.id, resourceType, inputQuantity, contributionValue, roundCompleted };
@@ -2120,6 +2122,18 @@ export async function settleArcaneRound(roundId: string): Promise<ArcaneRoundSet
     return empty;
   }
 
+  // 溢出延长在结算时一次性追加：达标已给 +4h（含叠加），此处按「溢出/目标」百分比
+  // 再延长（单轮总时长封顶 8h）。settleArcaneRound 有幂等守卫，只会追加一次。
+  if (round.effectEndsAt) {
+    const extendedEnd = extendSurgeEndAtSettlement(round.effectEndsAt, Number(round.target), Number(round.progress));
+    if (extendedEnd.getTime() > round.effectEndsAt.getTime()) {
+      await db.update(schema.arcaneSacrificeRounds)
+        .set({ effectEndsAt: extendedEnd })
+        .where(eq(schema.arcaneSacrificeRounds.id, roundId));
+      invalidateArcaneSurgeWeatherCache();
+    }
+  }
+
   const target = Math.max(1, Number(round.target));
   const leaderWinnerId = sorted[0]![0];
   const randomCandidates = sorted
@@ -2201,7 +2215,7 @@ async function buildSacrificeOverview(playerId: string) {
   }
   const current = rounds.find((r) => r.status === 'open') ?? null;
   const nextTypes = ['fish', 'gold', 'relic'];
-  // 涌流展示与 weather.ts 一致：取 effectEndsAt 最晚且仍在生效的轮次（达标后立即生效，溢出会延长）
+  // 涌流展示与 weather.ts 一致：取 effectEndsAt 最晚且仍在生效的轮次（达标立即 +4h，溢出在结算时追加）
   const nowDate = serverNow();
   const surge = rounds
     .filter((r) => r.effectEndsAt && r.effectEndsAt > nowDate)

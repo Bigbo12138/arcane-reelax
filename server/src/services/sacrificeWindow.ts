@@ -39,7 +39,7 @@ export function sacrificeWindowExpired(now: Date, dayDate: string, windowHours: 
   return now >= endAt;
 }
 
-/** 涌流时长：4h 基础，溢出部分按「溢出/目标」的百分比等比延长，封顶 8h */
+/** 单轮涌流总时长：4h 基础，溢出部分按「溢出/目标」的百分比等比延长，封顶 8h */
 export function surgeDurationMs(target: number, progress: number): number {
   const overflowRatio = Number.isFinite(target) && target > 0
     ? Math.max(0, Number(progress) - target) / target
@@ -47,16 +47,27 @@ export function surgeDurationMs(target: number, progress: number): number {
   return Math.min(SURGE_MAX_DURATION_MS, SURGE_BASE_DURATION_MS * (1 + overflowRatio));
 }
 
-/** 达标涌流结束时间。若其他轮次的涌流仍在生效（结束时间晚于本轮达标时间），
- *  在其结束时间之上叠加本轮时长（+4h 起）——而不是从本轮达标时间重新计 4h，
- *  否则新轮次达标对现有涌流「毫无反应」。无其他生效涌流时从达标时间起算。 */
-export function surgeEndsAtForProgress(completedAt: Date, target: number, progress: number, otherSurgeEnd?: Date | null): Date {
+/** 达标瞬间的涌流结束时间：立即 +4h。若其他轮次的涌流仍在生效（结束时间晚于本轮达标时间），
+ *  在其结束时间之上叠加（+4h）——而不是从本轮达标时间重新计 4h，
+ *  否则新轮次达标对现有涌流「毫无反应」。无其他生效涌流时从达标时间起算。
+ *  溢出部分不在此刻计入，由结算时 extendSurgeEndAtSettlement 一次性追加。 */
+export function surgeEndsAtOnComplete(completedAt: Date, otherSurgeEnd?: Date | null): Date {
   const base = Math.max(completedAt.getTime(), otherSurgeEnd?.getTime() ?? 0);
-  return new Date(base + surgeDurationMs(target, progress));
+  return new Date(base + SURGE_BASE_DURATION_MS);
+}
+
+/** 溢出应追加的涌流时长（0..4h，整毫秒）：单轮总时长封顶 8h，故追加量 = 总时长 - 4h 基础 */
+export function overflowExtensionMs(target: number, progress: number): number {
+  return Math.round(surgeDurationMs(target, progress) - SURGE_BASE_DURATION_MS);
+}
+
+/** 结算时一次性追加溢出延长：在达标已给的结束时间之上加溢出部分 */
+export function extendSurgeEndAtSettlement(effectEndsAt: Date, target: number, progress: number): Date {
+  return new Date(effectEndsAt.getTime() + overflowExtensionMs(target, progress));
 }
 
 /** 取其他轮次（排除自身）中最晚的涌流结束时间；没有则 null。
- *  是否「仍在生效」由 surgeEndsAtForProgress 的 max 处理，这里不做时间过滤。 */
+ *  是否「仍在生效」由 surgeEndsAtOnComplete 的 max 处理，这里不做时间过滤。 */
 export function latestOtherSurgeEnd(rounds: Array<{ id: string; effectEndsAt: Date | null }>, selfId: string): Date | null {
   let best: Date | null = null;
   for (const r of rounds) {
