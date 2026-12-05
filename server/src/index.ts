@@ -32,7 +32,7 @@ import { registerProgressionRoutes } from './routes/progression.js';
 import { registerShopRoutes } from './routes/shop.js';
 import { registerMarketRoutes } from './routes/market.js';
 import { registerSocialRoutes } from './routes/social.js';
-import { registerCompetitionRoutes } from './routes/competition.js';
+import { registerCompetitionRoutes, repairArcaneTrophiesOnce } from './routes/competition.js';
 import { registerLeaderboardsRoutes } from './routes/leaderboards.js';
 import { registerAdminRoutes } from './routes/admin.js';
 import { registerLighthouseRoutes } from './routes/lighthouse.js';
@@ -235,7 +235,7 @@ export async function buildServer() {
 
   app.get('/api/health', async () => {
     await db.execute(sql`SELECT 1`);
-    return { status: 'ok', version: '0.27.2', serverTime: new Date().toISOString() };
+    return { status: 'ok', version: '0.27.3', serverTime: new Date().toISOString() };
   });
 
   await registerAuthRoutes(app);
@@ -254,6 +254,13 @@ export async function buildServer() {
   await registerWorldBossRoutes(app);
 
   await initTestClock();
+  // 一次性补发历史奥术献祭奖杯（全局标记守卫，幂等；失败不阻断启动，下次启动重试）
+  try {
+    const repair = await repairArcaneTrophiesOnce();
+    if (repair.repaired > 0) console.log('[startup] arcane trophy repair completed:', repair);
+  } catch (e) {
+    console.error('[startup] arcane trophy repair failed (will retry next boot):', e);
+  }
   startScheduledJobs();
 
   app.setNotFoundHandler((req, reply) => {

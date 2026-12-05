@@ -2017,6 +2017,8 @@ type ArcaneRoundSettlement = {
   leaderWinnerId: string | null;
   randomWinnerIds: string[];
   participationWinnerIds: string[];
+  /** 奖杯已成功发放标记（原子结算写入；历史失败记录无此标记，由补发逻辑处理） */
+  trophiesAwarded?: boolean;
 };
 
 type ArcaneTrophyCounts = {
@@ -2069,20 +2071,20 @@ function aggregateArcaneContribs(contribs: Array<typeof schema.arcaneSacrificeCo
   return { totals, sorted };
 }
 
-async function loadArcaneRoundSettlement(roundId: string): Promise<ArcaneRoundSettlement | null> {
+async function loadArcaneRoundSettlement(roundId: string, conn: any = db): Promise<ArcaneRoundSettlement | null> {
   const key = `arcane-sacrifice-settlement:${roundId}`;
-  const row = (await db.select().from(schema.globalSettings).where(eq(schema.globalSettings.key, key)))[0];
+  const row = (await conn.select().from(schema.globalSettings).where(eq(schema.globalSettings.key, key)))[0];
   if (row?.value && typeof row.value === 'object') {
     return row.value as ArcaneRoundSettlement;
   }
   return null;
 }
 
-async function getPlayerArcaneTrophyCounts(playerId: string): Promise<ArcaneTrophyCounts> {
+async function getPlayerArcaneTrophyCounts(playerId: string, conn: any = db): Promise<ArcaneTrophyCounts> {
   const key = `arcane-trophies:${playerId}`;
   const [settingRow, trophyRows] = await Promise.all([
-    db.select().from(schema.globalSettings).where(eq(schema.globalSettings.key, key)),
-    db.select().from(schema.playerTrophies).where(eq(schema.playerTrophies.playerId, playerId)),
+    conn.select().from(schema.globalSettings).where(eq(schema.globalSettings.key, key)),
+    conn.select().from(schema.playerTrophies).where(eq(schema.playerTrophies.playerId, playerId)),
   ]);
   if (settingRow[0]?.value && typeof settingRow[0].value === 'object') {
     const v = settingRow[0].value as Record<string, unknown>;
@@ -2099,101 +2101,179 @@ async function getPlayerArcaneTrophyCounts(playerId: string): Promise<ArcaneTrop
   return counts;
 }
 
+export interface ArcaneTrophyAward {
+  /** 应累加到玩家现有计数上的增量（叠加制：每结算一次 +=1） */
+  counts: ArcaneTrophyCounts;
+  /** 应确保存在的奖杯行（幂等插入，PK 每类一行） */
+  trophyIds: string[];
+}
+
+/** 计算一轮结算应发放的奖杯（纯函数，正常结算与历史补发共用）。
+ * leaderAlreadyCounted=true 用于补发：历史失败结算已把榜首计数写入 settings（但奖杯行未插入），
+ * 故榜首只补行、不再累加计数；其他获得者补行+计数。榜首永远同时是参与者（追逐者+研究员）。 */
+export function planArcaneTrophyAwards(
+  winner: { leaderWinnerId: string | null; randomWinnerIds: string[]; participationWinnerIds: string[] },
+  opts: { leaderAlreadyCounted?: boolean } = {},
+): Map<string, ArcaneTrophyAward> {
+  const { leaderWinnerId, randomWinnerIds, participationWinnerIds } = winner;
+  const randomSet = new Set(randomWinnerIds);
+  const partSet = new Set(participationWinnerIds);
+  const recipients = new Set<string>([
+    ...(leaderWinnerId ? [leaderWinnerId] : []),
+    ...randomWinnerIds,
+    ...participationWinnerIds,
+  ]);
+  const out = new Map<string, ArcaneTrophyAward>();
+  for (const pid of recipients) {
+    const isLeader = pid === leaderWinnerId;
+    const leaderCounted = isLeader && Boolean(opts.leaderAlreadyCounted);
+    const counts: ArcaneTrophyCounts = { arcane_chaser: 0, arcane_chased: 0, arcane_researcher: 0 };
+    const trophyIds: string[] = [];
+    if (isLeader) {
+      if (!leaderCounted) counts.arcane_chaser += 1;
+      trophyIds.push('arcane_chaser');
+    }
+    if (randomSet.has(pid)) {
+      counts.arcane_chased += 1;
+      trophyIds.push('arcane_chased');
+    }
+    if (partSet.has(pid)) {
+      if (!leaderCounted) counts.arcane_researcher += 1;
+      trophyIds.push('arcane_researcher');
+    }
+    out.set(pid, { counts, trophyIds });
+  }
+  return out;
+}
+
+async function applyArcaneTrophyAwards(awards: Map<string, ArcaneTrophyAward>, conn: any): Promise<void> {
+  for (const [pid, award] of awards) {
+    const d = award.counts;
+    if (d.arcane_chaser || d.arcane_chased || d.arcane_researcher) {
+      const counts = await getPlayerArcaneTrophyCounts(pid, conn);
+      counts.arcane_chaser += d.arcane_chaser;
+      counts.arcane_chased += d.arcane_chased;
+      counts.arcane_researcher += d.arcane_researcher;
+      await conn.insert(schema.globalSettings).values({ key: `arcane-trophies:${pid}`, value: counts })
+        .onConflictDoUpdate({ target: schema.globalSettings.key, set: { value: counts, updatedAt: new Date() } });
+    }
+    if (award.trophyIds.length > 0) {
+      await conn.insert(schema.playerTrophies)
+        .values(award.trophyIds.map((trophyId) => ({ playerId: pid, trophyId })))
+        .onConflictDoNothing();
+    }
+  }
+}
+
 export async function settleArcaneRound(roundId: string): Promise<ArcaneRoundSettlement> {
   const existing = await loadArcaneRoundSettlement(roundId);
   if (existing) return existing;
 
-  const [roundRows, contribs] = await Promise.all([
-    db.select().from(schema.arcaneSacrificeRounds).where(eq(schema.arcaneSacrificeRounds.id, roundId)),
-    db.select().from(schema.arcaneSacrificeContributions).where(eq(schema.arcaneSacrificeContributions.roundId, roundId)),
-  ]);
-  const round = roundRows[0];
-  const { sorted } = aggregateArcaneContribs(contribs);
-  const settledAt = (round?.completedAt ?? new Date()).toISOString();
+  const settlement = await db.transaction(async (tx) => {
+    // 串行化同一轮次的并发结算（jobs 窗口结束 / events 懒结算 / 后台手动完成），防止双重发奖
+    await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${'arcane-settle:' + roundId})::bigint)`);
+    const inLock = await loadArcaneRoundSettlement(roundId, tx);
+    if (inLock) return inLock;
 
-  if (!round || sorted.length === 0) {
-    const empty: ArcaneRoundSettlement = {
-      roundId,
-      settledAt,
-      leaderWinnerId: null,
-      randomWinnerIds: [],
-      participationWinnerIds: [],
+    const [roundRows, contribs] = await Promise.all([
+      tx.select().from(schema.arcaneSacrificeRounds).where(eq(schema.arcaneSacrificeRounds.id, roundId)),
+      tx.select().from(schema.arcaneSacrificeContributions).where(eq(schema.arcaneSacrificeContributions.roundId, roundId)),
+    ]);
+    const round = roundRows[0];
+    const { sorted } = aggregateArcaneContribs(contribs);
+    const settledAt = (round?.completedAt ?? serverNow()).toISOString();
+
+    if (!round || sorted.length === 0) {
+      const empty: ArcaneRoundSettlement = {
+        roundId, settledAt, leaderWinnerId: null, randomWinnerIds: [], participationWinnerIds: [], trophiesAwarded: true,
+      };
+      await tx.insert(schema.globalSettings).values({ key: `arcane-sacrifice-settlement:${roundId}`, value: empty })
+        .onConflictDoUpdate({ target: schema.globalSettings.key, set: { value: empty, updatedAt: new Date() } });
+      return empty;
+    }
+
+    // 溢出延长在事务内一次性追加（达标已给 +4h 含叠加，此处按「溢出/目标」百分比再延长，单轮封顶 8h）。
+    // 与奖杯发放同事务：任何失败整体回滚，不会留下"已延长但没发奖"的半成品。
+    if (round.effectEndsAt) {
+      const extendedEnd = extendSurgeEndAtSettlement(round.effectEndsAt, Number(round.target), Number(round.progress));
+      if (extendedEnd.getTime() > round.effectEndsAt.getTime()) {
+        await tx.update(schema.arcaneSacrificeRounds)
+          .set({ effectEndsAt: extendedEnd })
+          .where(eq(schema.arcaneSacrificeRounds.id, roundId));
+      }
+    }
+
+    const target = Math.max(1, Number(round.target));
+    const leaderWinnerId = sorted[0]![0];
+    const randomCandidates = sorted
+      .slice(1)
+      .filter(([, stats]) => Math.round((stats.amount / target) * 10000) >= 100)
+      .map(([pid]) => pid);
+    const randomCount = randomCandidates.length <= 3
+      ? randomCandidates.length
+      : Math.max(3, Math.ceil(randomCandidates.length / 15));
+    for (let i = randomCandidates.length - 1; i > 0; i -= 1) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [randomCandidates[i], randomCandidates[j]] = [randomCandidates[j]!, randomCandidates[i]!];
+    }
+    const randomWinnerIds = randomCandidates.slice(0, randomCount);
+    const participationWinnerIds = sorted
+      .filter(([pid, stats]) => pid === leaderWinnerId || Math.round((stats.amount / target) * 10000) >= 50)
+      .map(([pid]) => pid);
+
+    const result: ArcaneRoundSettlement = {
+      roundId, settledAt, leaderWinnerId, randomWinnerIds, participationWinnerIds, trophiesAwarded: true,
     };
-    await db.insert(schema.globalSettings).values({ key: `arcane-sacrifice-settlement:${roundId}`, value: empty })
-      .onConflictDoUpdate({ target: schema.globalSettings.key, set: { value: empty, updatedAt: new Date() } });
-    return empty;
-  }
 
-  // 溢出延长在结算时一次性追加：达标已给 +4h（含叠加），此处按「溢出/目标」百分比
-  // 再延长（单轮总时长封顶 8h）。settleArcaneRound 有幂等守卫，只会追加一次。
-  if (round.effectEndsAt) {
-    const extendedEnd = extendSurgeEndAtSettlement(round.effectEndsAt, Number(round.target), Number(round.progress));
-    if (extendedEnd.getTime() > round.effectEndsAt.getTime()) {
-      await db.update(schema.arcaneSacrificeRounds)
-        .set({ effectEndsAt: extendedEnd })
-        .where(eq(schema.arcaneSacrificeRounds.id, roundId));
-      invalidateArcaneSurgeWeatherCache();
-    }
-  }
+    // 先发放奖杯，全部成功后才写结算记录 → 失败时事务回滚、无记录残留，下次调用可重试
+    await applyArcaneTrophyAwards(planArcaneTrophyAwards(result), tx);
+    await tx.insert(schema.globalSettings).values({ key: `arcane-sacrifice-settlement:${roundId}`, value: result })
+      .onConflictDoUpdate({ target: schema.globalSettings.key, set: { value: result, updatedAt: new Date() } });
+    return result;
+  });
 
-  const target = Math.max(1, Number(round.target));
-  const leaderWinnerId = sorted[0]![0];
-  const randomCandidates = sorted
-    .slice(1)
-    .filter(([, stats]) => Math.round((stats.amount / target) * 10000) >= 100)
-    .map(([pid]) => pid);
-
-  const randomCount = randomCandidates.length <= 3
-    ? randomCandidates.length
-    : Math.max(3, Math.ceil(randomCandidates.length / 15));
-  for (let i = randomCandidates.length - 1; i > 0; i -= 1) {
-    const j = Math.floor(Math.random() * (i + 1));
-    [randomCandidates[i], randomCandidates[j]] = [randomCandidates[j]!, randomCandidates[i]!];
-  }
-  const randomWinnerIds = randomCandidates.slice(0, randomCount);
-
-  const participationWinnerIds = sorted
-    .filter(([pid, stats]) => pid === leaderWinnerId || Math.round((stats.amount / target) * 10000) >= 50)
-    .map(([pid]) => pid);
-
-  const settlement: ArcaneRoundSettlement = {
-    roundId,
-    settledAt,
-    leaderWinnerId,
-    randomWinnerIds,
-    participationWinnerIds,
-  };
-
-  await db.insert(schema.globalSettings).values({ key: `arcane-sacrifice-settlement:${roundId}`, value: settlement })
-    .onConflictDoUpdate({ target: schema.globalSettings.key, set: { value: settlement, updatedAt: new Date() } });
-
-  const randomSet = new Set(randomWinnerIds);
-  const partSet = new Set(participationWinnerIds);
-  const recipients = new Set<string>([leaderWinnerId, ...randomWinnerIds, ...participationWinnerIds]);
-
-  for (const pid of recipients) {
-    const counts = await getPlayerArcaneTrophyCounts(pid);
-    const trophyInserts: Array<{ playerId: string; trophyId: string }> = [];
-    if (pid === leaderWinnerId) {
-      counts.arcane_chaser += 1;
-      trophyInserts.push({ playerId: pid, trophyId: 'arcane_chaser' });
-    }
-    if (randomSet.has(pid)) {
-      counts.arcane_chased += 1;
-      trophyInserts.push({ playerId: pid, trophyId: 'arcane_chased' });
-    }
-    if (partSet.has(pid)) {
-      counts.arcane_researcher += 1;
-      trophyInserts.push({ playerId: pid, trophyId: 'arcane_researcher' });
-    }
-    await db.insert(schema.globalSettings).values({ key: `arcane-trophies:${pid}`, value: counts })
-      .onConflictDoUpdate({ target: schema.globalSettings.key, set: { value: counts, updatedAt: new Date() } });
-    if (trophyInserts.length > 0) {
-      await db.insert(schema.playerTrophies).values(trophyInserts).onConflictDoNothing();
-    }
-  }
-
+  invalidateArcaneSurgeWeatherCache();
   return settlement;
+}
+
+const ARCANE_TROPHY_REPAIR_FLAG = 'arcane-trophy-repair:v1';
+
+/** 一次性补发历史失败结算丢失的奖杯（启动时调用，全局标记守卫，幂等，非常驻任务）。
+ * 历史 bug：arcane_researcher 定义缺失 → 发放 insert 撞外键失败，但结算记录已先写入、
+ * 榜首计数已先累加（奖杯行未插入），其他获得者一无所获，且幂等守卫使其永不重试。
+ * 本函数按已存结算记录差分补发：榜首只补行（计数已在失败时累加），其他获得者补行+计数。
+ * 前提：历史结算均因定义缺失而失败（本仓库 seed 初始化的库皆如此）；已成功发放的新记录带 trophiesAwarded 标记，跳过。 */
+export async function repairArcaneTrophiesOnce(): Promise<{ repaired: number; skipped: number }> {
+  const flag = (await db.select().from(schema.globalSettings).where(eq(schema.globalSettings.key, ARCANE_TROPHY_REPAIR_FLAG)))[0];
+  if (flag) return { repaired: 0, skipped: 0 };
+
+  const rows = await db.select().from(schema.globalSettings)
+    .where(sql`${schema.globalSettings.key} LIKE 'arcane-sacrifice-settlement:%'`);
+  let repaired = 0;
+  let skipped = 0;
+  for (const row of rows) {
+    const settlement = row.value as ArcaneRoundSettlement;
+    if (!settlement || typeof settlement !== 'object' || settlement.trophiesAwarded) { skipped += 1; continue; }
+    const marked: ArcaneRoundSettlement = { ...settlement, trophiesAwarded: true };
+    if (!settlement.leaderWinnerId) {
+      await db.insert(schema.globalSettings).values({ key: row.key, value: marked })
+        .onConflictDoUpdate({ target: schema.globalSettings.key, set: { value: marked, updatedAt: new Date() } });
+      skipped += 1;
+      continue;
+    }
+    await db.transaction(async (tx) => {
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${'arcane-settle:' + settlement.roundId})::bigint)`);
+      await applyArcaneTrophyAwards(planArcaneTrophyAwards(settlement, { leaderAlreadyCounted: true }), tx);
+      await tx.insert(schema.globalSettings).values({ key: row.key, value: marked })
+        .onConflictDoUpdate({ target: schema.globalSettings.key, set: { value: marked, updatedAt: new Date() } });
+    });
+    repaired += 1;
+  }
+
+  const summary = { repairedAt: new Date().toISOString(), repaired, skipped };
+  await db.insert(schema.globalSettings).values({ key: ARCANE_TROPHY_REPAIR_FLAG, value: summary })
+    .onConflictDoUpdate({ target: schema.globalSettings.key, set: { value: summary, updatedAt: new Date() } });
+  return { repaired, skipped };
 }
 
 async function buildSacrificeOverview(playerId: string) {

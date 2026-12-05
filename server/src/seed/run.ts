@@ -109,6 +109,7 @@ const BOAT_DEFINITIONS = [
 const TROPHIES = [
   { id: 'arcane_chaser', name: '奥术追逐者', allStatBonus: 5 },
   { id: 'arcane_chased', name: '被奥术追逐者', allStatBonus: 5 },
+  { id: 'arcane_researcher', name: '奥术研究员', allStatBonus: 2 },
   { id: 'diamond', name: '钻石奖杯', allStatBonus: 20 },
   { id: 'platinum', name: '白金奖杯', allStatBonus: 16 },
   { id: 'gold', name: '黄金奖杯', allStatBonus: 12 },

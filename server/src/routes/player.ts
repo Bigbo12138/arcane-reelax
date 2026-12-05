@@ -81,10 +81,7 @@ export async function registerPlayerRoutes(app: FastifyInstance) {
     };
     const biomesAll = await db.select().from(schema.biomes);
     const biomeNameMap = new Map(biomesAll.map((b) => [b.id, b.name]));
-    const [personalMedalRows, playerTrophyRows] = await Promise.all([
-      db.select({ medalType: schema.playerTournamentMedals.medalType }).from(schema.playerTournamentMedals).where(eq(schema.playerTournamentMedals.playerId, player.id)),
-      db.select({ trophyId: schema.playerTrophies.trophyId }).from(schema.playerTrophies).where(eq(schema.playerTrophies.playerId, player.id)),
-    ]);
+    const personalMedalRows = await db.select({ medalType: schema.playerTournamentMedals.medalType }).from(schema.playerTournamentMedals).where(eq(schema.playerTournamentMedals.playerId, player.id));
     const personalMedalDefs = [
       { type: 'diamond', bonusPerMedal: PERSONAL_MEDAL_BONUS.diamond },
       { type: 'platinum', bonusPerMedal: PERSONAL_MEDAL_BONUS.platinum },
@@ -96,7 +93,6 @@ export async function registerPlayerRoutes(app: FastifyInstance) {
     const personalMedalCounts: Record<string, number> = Object.fromEntries(personalMedalDefs.map((d) => [d.type, 0]));
     for (const m of personalMedalRows) personalMedalCounts[m.medalType] = (personalMedalCounts[m.medalType] ?? 0) + 1;
     const personalRawBonus = personalMedalDefs.reduce((sum, d) => sum + (personalMedalCounts[d.type] ?? 0) * d.bonusPerMedal, 0);
-    const ownedTrophyIds = new Set(playerTrophyRows.map((r) => r.trophyId));
     const sacrificeTrophyDefs = [
       { type: 'arcane_chaser', name: '奥术追逐者', bonusPerTrophy: 5 },
       { type: 'arcane_chased', name: '被奥术追逐者', bonusPerTrophy: 5 },
@@ -142,8 +138,9 @@ export async function registerPlayerRoutes(app: FastifyInstance) {
           { type: 'fifth', count: 0, bonusPerMedal: 12 }, { type: 'participation', count: 0, bonusPerMedal: 10 },
         ], rawStatBonus: 0, effectiveStatBonus: 0, statBonusCap: 1000 },
         arcaneSacrifice: {
-          trophies: sacrificeTrophyDefs.map((d) => ({ ...d, count: ownedTrophyIds.has(d.type) ? 1 : 0 })),
-          totalStatBonus: sacrificeTrophyDefs.filter((d) => ownedTrophyIds.has(d.type)).reduce((sum, d) => sum + d.bonusPerTrophy, 0),
+          // 与 events 页/实际钓鱼加成同源：叠加计数（每结算一次 +=1），不再按行存在性封顶 1
+          trophies: sacrificeTrophyDefs.map((d) => ({ ...d, count: ctx.arcaneTrophyCounts[d.type as keyof typeof ctx.arcaneTrophyCounts] ?? 0 })),
+          totalStatBonus: sacrificeTrophyDefs.reduce((sum, d) => sum + (ctx.arcaneTrophyCounts[d.type as keyof typeof ctx.arcaneTrophyCounts] ?? 0) * d.bonusPerTrophy, 0),
         },
       },
       achievements: showcasedAchievements,
