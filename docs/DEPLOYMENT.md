@@ -180,30 +180,71 @@ bash bin/backup.sh          # pg_dump -Fc -Z6，默认 /var/backups/reelax，保
 
 ### 方式 B（推荐）：GitHub Actions 预构建，服务器免 build
 
-仓库内置 `.github/workflows/release-build.yml`：**push 到 main 自动跑全量测试 + 构建**，然后把「源码 + `server/dist` + `web/dist`」强制推到 **`release` 分支**。服务器直接下载该分支 tarball 部署，不再执行 `npm run build`。
+仓库内置 `.github/workflows/release-build.yml`（工作流名 **Build & Publish Release**）：**push 到 main 自动跑全量测试 + 构建**，然后把「源码 + `server/dist` + `web/dist`」强制推到 **`release` 分支**。服务器直接下载该分支 tarball 部署，不再执行 `npm run build`。构建全程约 1–2 分钟，比服务器自举快且不吃服务器内存。
+
+#### 流水线工作机制
+
+| 环节 | 行为 |
+|---|---|
+| 触发 | ① push 到 `main` 自动触发；② Actions 页 → Build & Publish Release → **Run workflow**（可选任意分支手动试跑） |
+| 步骤 | `npm ci` → `npm test`（vitest 全量 + 素材守护 + 前端守护）→ `npm run build`（server tsc + web vite/assemble）→ 把 `server/dist`、`web/dist` 用 `git add -f` 提交并 **force-push 到 release 分支** |
+| 质量门 | 测试或构建任一步失败即中断，**不会发布 release**——release 分支上永远是测试通过的构建；服务器拉到的最差是上一版（安全默认） |
+| 提交标记 | release 分支每次更新的提交信息为 `build: <main 的 commit SHA>`，用于核对产物对应的源码版本 |
+| 并发保护 | 同一时刻只跑一条（`concurrency: release-build`）；期间再 push main 会**取消进行中的旧构建**，只有最后一次会发布 |
+| 权限 | 仅 `contents: write`（够推分支），无 secrets、无部署密钥 |
+
+#### ⚠️ 注册规则（首次部署必踩的坑）
+
+GitHub 只把**存在于默认分支（main）上的工作流文件**注册进 Actions——`.github/workflows/*.yml` 若只提交在功能分支并推送，**Actions 页看不到该工作流、也不会被触发、Run workflow 按钮也不出现**。新建或改名工作流后，必须先合并到 main 才生效。
+
+#### 确认构建状态与产物
 
 ```bash
-# 1. 下载预构建产物（公开仓库，匿名即可；release 分支由 CI 维护，勿在其上开发）
+# 方法一：浏览器打开
+# https://github.com/Bigbo12138/arcane-reelax/actions
+
+# 方法二：API（公开仓库匿名可查）
+curl -s https://api.github.com/repos/Bigbo12138/arcane-reelax/actions/runs?per_page=1 \
+  | grep -E '"name"|"status"|"conclusion"'
+
+# 方法三：核对 release 分支是否指向最新 main 的构建
+git ls-remote --heads origin main release
+# release SHA 对应提交信息应为 build: <main 最新 SHA>
+
+# 方法四：抽查产物存在（web 前端 + server 入口）
+# https://github.com/Bigbo12138/arcane-reelax/tree/release/server/dist
+# https://github.com/Bigbo12138/arcane-reelax/tree/release/web/dist
+```
+
+#### 服务器部署步骤
+
+```bash
+# 1. 下载预构建产物（公开仓库，匿名即可；release 分支由 CI 维护，勿在其上开发——会被 force-push 覆盖）
 curl -L https://codeload.github.com/Bigbo12138/arcane-reelax/tar.gz/refs/heads/release -o release.tar.gz
-tar -xzf release.tar.gz
+tar -xzf release.tar.gz          # 解出 arcane-reelax-release/
 cd arcane-reelax-release
 
 # 2. 沿用现有 .env（tarball 不含 .env，务必从旧目录复制）
 cp /path/to/old/.env .env
 
-# 3. 依赖 + 迁移（package-lock.json 无变化时 npm ci 可跳过；db:migrate 需要 devDependencies，不能 --omit=dev）
+# 3. 依赖 + 迁移
+#    tarball 不含 node_modules。注意 db:migrate 用的 drizzle-kit 是 devDependency，
+#    所以只要本次版本有新迁移，就必须完整 npm ci（不能 --omit=dev）。
+#    若本次 release 既无依赖变化也无新迁移，node_modules 可从旧目录整体复制过去。
 npm ci
-npm run db:migrate -w server  # ★ 必须在重启新代码之前完成
+npm run db:migrate -w server     # ★ 有新迁移时必须，且必须在重启新代码之前完成
 
 # 4. 重启（无需 npm run build，dist 已由 CI 构建并测试通过）
-pm2 restart reelax            # 或 systemctl restart reelax
+pm2 restart reelax               # 或 systemctl restart reelax
 curl http://127.0.0.1:3000/api/health   # version 应为当前发布版本
 ```
 
-要点：
-- **构建质量门**：CI 先跑 `npm test`（vitest 全量 + 素材守护 + 前端守护），失败不会发布 release 分支——服务器拉到的永远是测试通过的构建。
-- **核对版本**：release 分支最新提交信息为 `build: <main 的 commit SHA>`，可与 GitHub main 对照确认产物新旧。
-- **手动触发**：Actions 页 → Build & Publish Release → Run workflow（可选任意分支试跑）。
+#### 红线与注意
+
+- **不要在 `release` 分支上开发或提交**——CI 每次都会 force-push 覆盖。
+- **不要把 dist 提交进 main**——`server/dist`、`web/dist` 保持 gitignore，构建产物只存在于 release 分支。
+- **修改 `release-build.yml` 本身也要走 main** 合并才生效（同上注册规则）。
+- CI 的 Node 版本固定 **20**（与服务器要求一致）；升级运行时需同步改 yml。
 - 迁移与重启的顺序铁律、升级后检查清单与方式 A 相同（见下）。
 
 ### 方式 A（备用）：服务器上自行构建
@@ -218,6 +259,8 @@ curl http://127.0.0.1:3000/api/health   # version 应为当前发布版本（如
 ```
 
 ### 两步为什么是必须的（不是可选项）
+
+> 方式 B 下「构建」由 CI 代劳（release 分支自带 dist），但 `db:migrate` 两步仍然都在服务器上执行；下表说明跳过后果。
 
 | 步骤 | 跳过的后果 |
 |---|---|
@@ -259,3 +302,5 @@ npm run audit:ui    # 页面路由 / 关键接口异常审计
 | 信息页版本号/更新日志停在旧版，重新构建部署也不刷新 | 玩家 bundle 文件名固定 + `?v=` 参数未变，immutable 一年强缓存永远命中旧 URL | 0.27.2 起 `?v=` 绑定发布版本并有守护断言；升级后老玩家需一次强制刷新（Ctrl+F5）或等 index.html 协商缓存生效后自动带新 `?v=` 加载 |
 | 献祭第二轮被多余推迟（涌流上午已结束，第二轮却拖到下午晚些） | 旧公式无条件 14:00 + 全部溢出延长量 | 0.27.2 已修复：第二轮 = max(14:00, 第一轮涌流结束时间)，涌流 14:00 前结束则不顺延 |
 | 涌流生效期间新轮次达标，天气/时长毫无反应 | 旧逻辑从本轮达标时间重新起算 4h，新结束时间早于现有涌流 → 天气取最晚者不变 | 0.27.2 已修复：在现有涌流结束时间之上叠加 4h 起（玩家捐赠/人机捐赠/后台手动完成三路径一致） |
+| Actions 页看不到 Build & Publish Release / push main 没触发构建 | 工作流 yml 只存在于非默认分支——GitHub 只注册默认分支（main）上的工作流文件 | 把含 `.github/workflows/release-build.yml` 的分支合并进 main 并推送，即刻注册并触发 |
+| 部署拉到的 release 不是最新版本 | CI 还没跑完，或测试/构建失败导致未发布（release 停留在上一次成功构建） | 看 Actions 页最新 run 的结论；failed 先修代码重推 main，成功 release 才会更新。可对照 release HEAD 提交信息 `build: <SHA>` 确认 |
