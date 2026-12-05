@@ -172,7 +172,7 @@ export async function registerCompetitionRoutes(app: FastifyInstance) {
     const now = serverNow();
     const [current, upcoming, registrations, biomes, fish, playerBiomes, reincRows] = await Promise.all([
       db.select().from(schema.tournaments).where(sql`${schema.tournaments.type} = 'personal' AND ${schema.tournaments.status} = 'active'`).orderBy(desc(schema.tournaments.startAt)).limit(1),
-      db.select().from(schema.tournaments).where(sql`${schema.tournaments.type} = 'personal' AND ${schema.tournaments.status} = 'scheduled' AND ${schema.tournaments.startAt} > ${now}`).orderBy(asc(schema.tournaments.startAt)).limit(8),
+      db.select().from(schema.tournaments).where(sql`${schema.tournaments.type} = 'personal' AND ${schema.tournaments.status} = 'scheduled' AND ${schema.tournaments.startAt} > ${now.toISOString()}`).orderBy(asc(schema.tournaments.startAt)).limit(8),
       db.select().from(schema.tournamentRegistrations).where(eq(schema.tournamentRegistrations.playerId, player.id)),
       db.select().from(schema.biomes),
       db.select().from(schema.fish),
@@ -204,7 +204,7 @@ export async function registerCompetitionRoutes(app: FastifyInstance) {
     const player = await requireAuth(req, reply);
     if (await isLeaderboardExcluded(player.id)) throw new AppError('COMPETITION_EXCLUDED', '你已被取消比赛资格。');
     const [candidates, biomes, allBiomes, allFish, reincRows] = await Promise.all([
-      db.select().from(schema.tournaments).where(sql`${schema.tournaments.type} = 'personal' AND (${schema.tournaments.status} = 'active' OR (${schema.tournaments.status} = 'scheduled' AND ${schema.tournaments.startAt} > ${serverNow()}))`).orderBy(asc(schema.tournaments.startAt)).limit(10),
+      db.select().from(schema.tournaments).where(sql`${schema.tournaments.type} = 'personal' AND (${schema.tournaments.status} = 'active' OR (${schema.tournaments.status} = 'scheduled' AND ${schema.tournaments.startAt} > ${serverNow().toISOString()}))`).orderBy(asc(schema.tournaments.startAt)).limit(10),
       db.select().from(schema.playerBiomes).where(eq(schema.playerBiomes.playerId, player.id)),
       db.select().from(schema.biomes),
       db.select().from(schema.fish),
@@ -238,7 +238,7 @@ export async function registerCompetitionRoutes(app: FastifyInstance) {
     const player = await requireAuth(req, reply);
     const [current, upcoming, guilds, allBiomes, allFish] = await Promise.all([
       db.select().from(schema.tournaments).where(sql`${schema.tournaments.type} = 'guild' AND ${schema.tournaments.status} = 'active'`).orderBy(desc(schema.tournaments.startAt)).limit(1),
-      db.select().from(schema.tournaments).where(sql`${schema.tournaments.type} = 'guild' AND ${schema.tournaments.status} = 'scheduled' AND ${schema.tournaments.startAt} > ${serverNow()}`).orderBy(asc(schema.tournaments.startAt)).limit(8),
+      db.select().from(schema.tournaments).where(sql`${schema.tournaments.type} = 'guild' AND ${schema.tournaments.status} = 'scheduled' AND ${schema.tournaments.startAt} > ${serverNow().toISOString()}`).orderBy(asc(schema.tournaments.startAt)).limit(8),
       db.select().from(schema.guildMembers).where(eq(schema.guildMembers.playerId, player.id)),
       db.select().from(schema.biomes),
       db.select().from(schema.fish),

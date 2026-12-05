@@ -1748,10 +1748,10 @@ async function applyCastRewardsTx(tx: any, playerId: string, results: any[]) {
   }
   if (firstLegendary || firstMythic || firstExotic || firstArcane) {
     await tx.update(schema.playerStats).set({
-      ...(firstLegendary ? { firstLegendaryAt: sql`COALESCE(${schema.playerStats.firstLegendaryAt}, ${firstLegendary})` } : {}),
-      ...(firstMythic ? { firstMythicAt: sql`COALESCE(${schema.playerStats.firstMythicAt}, ${firstMythic})` } : {}),
-      ...(firstExotic ? { firstExoticAt: sql`COALESCE(${schema.playerStats.firstExoticAt}, ${firstExotic})` } : {}),
-      ...(firstArcane ? { firstArcaneAt: sql`COALESCE(${schema.playerStats.firstArcaneAt}, ${firstArcane})` } : {}),
+      ...(firstLegendary ? { firstLegendaryAt: sql`COALESCE(${schema.playerStats.firstLegendaryAt}, ${firstLegendary.toISOString()})` } : {}),
+      ...(firstMythic ? { firstMythicAt: sql`COALESCE(${schema.playerStats.firstMythicAt}, ${firstMythic.toISOString()})` } : {}),
+      ...(firstExotic ? { firstExoticAt: sql`COALESCE(${schema.playerStats.firstExoticAt}, ${firstExotic.toISOString()})` } : {}),
+      ...(firstArcane ? { firstArcaneAt: sql`COALESCE(${schema.playerStats.firstArcaneAt}, ${firstArcane.toISOString()})` } : {}),
     }).where(eq(schema.playerStats.playerId, playerId));
   }
 

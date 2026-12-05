@@ -723,7 +723,7 @@ async function registerBotsForCompetitions(botMap: Map<string, BotRuntimeEntry>)
   if (!botPlayerIds.length) return;
 
   const [tournaments, botPlayers, botBiomes, botReincs] = await Promise.all([
-    db.select().from(schema.tournaments).where(sql`${schema.tournaments.status} IN ('active', 'scheduled') AND ${schema.tournaments.endAt} > ${now}`),
+    db.select().from(schema.tournaments).where(sql`${schema.tournaments.status} IN ('active', 'scheduled') AND ${schema.tournaments.endAt} > ${now.toISOString()}`),
     db.select({ id: schema.players.id, level: schema.players.level }).from(schema.players).where(inArray(schema.players.id, botPlayerIds)),
     db.select({ playerId: schema.playerBiomes.playerId, biomeId: schema.playerBiomes.biomeId, isUnlocked: schema.playerBiomes.isUnlocked })
       .from(schema.playerBiomes)
@@ -820,7 +820,7 @@ async function simulateBotFishingTick(botMap: Map<string, BotRuntimeEntry>) {
   if (!allBots.length) return;
 
   const [activeTournaments, allBiomes, allFish, allBaits] = await Promise.all([
-    db.select().from(schema.tournaments).where(and(eq(schema.tournaments.status, 'active'), sql`${schema.tournaments.endAt} > ${now}`)),
+    db.select().from(schema.tournaments).where(and(eq(schema.tournaments.status, 'active'), sql`${schema.tournaments.endAt} > ${now.toISOString()}`)),
     db.select().from(schema.biomes).orderBy(asc(schema.biomes.orderIndex)),
     db.select().from(schema.fish),
     db.select().from(schema.baits),

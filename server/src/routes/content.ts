@@ -460,9 +460,11 @@ export async function registerContentRoutes(app: FastifyInstance) {
   });
 
   app.get('/api/meta/frontend-release', async () => ({
-    version: '0.27.0',
+    version: '0.27.1',
     releasedAt: '2026-12-05',
     changes: [
+      { kind: 'fix', description: '修复时区语义分裂导致的定时误触发：个人赛/公会赛不再在凌晨提前 8 小时激活，奥术献祭按 10:00/14:00 正常节奏运行；赛程显示与实际运行一致。' },
+      { kind: 'fix', description: '修复首次传说/神话/奇异/奥秘钓获里程碑时间与封禁到期时间按本地时区写入产生的 8 小时偏差。' },
       { kind: 'feature', description: '奥术献祭达标立即触发 4 小时奥秘涌流；窗口期内可继续溢出捐赠，按「溢出/目标」百分比等比延长涌流，最长 8 小时。第二轮每日 14:00 开启，随第一轮涌流延长顺时延后（最晚 18:00），奖励在窗口结束时统一结算。' },
       { kind: 'feature', description: '每日签到奖励新增属性点、神器等级（随机一件未满级神器 +1，未拥有直接获得）、材料与稀有度鱼兑换券。兑换券永久保留，在周赛专精商店勾选后免积分、不扣每周次数兑换对应稀有度专精进度。' },
       { kind: 'improvement', description: '周赛商店专精鱼下方显示各品级兑换券数量，兑换后地图专精进度实时刷新；某稀有度领先地图最低档 3 级时，显示该图最后一次兑换的鱼（还需 0）并暂停兑换，待最低档推进后自动恢复。' },

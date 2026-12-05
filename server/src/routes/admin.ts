@@ -466,7 +466,7 @@ export async function registerAdminRoutes(app: FastifyInstance) {
     // ban = revoke sessions + restrict market
     await db.update(schema.players).set({ marketAccessStatus: 'banned' }).where(eq(schema.players.id, playerId));
     await db.delete(schema.sessions).where(eq(schema.sessions.accountId, p.accountId));
-    await db.execute(sql`INSERT INTO banned_players (player_id, reason, expires_at, created_at) VALUES (${playerId}, ${body.reason}, ${body.expiresAt ? new Date(body.expiresAt) : null}, now()) ON CONFLICT (player_id) DO UPDATE SET reason = EXCLUDED.reason, expires_at = EXCLUDED.expires_at`);
+    await db.execute(sql`INSERT INTO banned_players (player_id, reason, expires_at, created_at) VALUES (${playerId}, ${body.reason}, ${body.expiresAt ? new Date(body.expiresAt).toISOString() : null}, now()) ON CONFLICT (player_id) DO UPDATE SET reason = EXCLUDED.reason, expires_at = EXCLUDED.expires_at`);
     return { success: true };
   });
 

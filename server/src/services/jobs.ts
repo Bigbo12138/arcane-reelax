@@ -182,7 +182,9 @@ async function activateDueTournaments() {
   const now = serverNow();
   const activated = await db.update(schema.tournaments)
     .set({ status: 'active' })
-    .where(sql`${schema.tournaments.status} = 'scheduled' AND ${schema.tournaments.startAt} <= ${now} AND ${schema.tournaments.endAt} > ${now}`)
+    // 时间列是 naive timestamp，drizzle 按 UTC 墙钟写入；原生 sql 里必须绑 ISO 字符串，
+    // 直接绑 Date 会被 node-pg 按本地时区序列化、PG 丢弃偏移，导致比较整体偏移（服务器 +8 时提前 8 小时）。
+    .where(sql`${schema.tournaments.status} = 'scheduled' AND ${schema.tournaments.startAt} <= ${now.toISOString()} AND ${schema.tournaments.endAt} > ${now.toISOString()}`)
     .returning({ id: schema.tournaments.id, type: schema.tournaments.type, groupConfigs: schema.tournaments.groupConfigs });
   for (const t of activated) {
     if (t.type === 'personal') {
@@ -195,7 +197,7 @@ async function cancelMissedTournaments() {
   const now = serverNow();
   const canceled = await db.update(schema.tournaments)
     .set({ status: 'canceled' })
-    .where(sql`${schema.tournaments.status} = 'scheduled' AND ${schema.tournaments.endAt} <= ${now}`)
+    .where(sql`${schema.tournaments.status} = 'scheduled' AND ${schema.tournaments.endAt} <= ${now.toISOString()}`)
     .returning({ id: schema.tournaments.id, type: schema.tournaments.type });
   for (const t of canceled) {
     console.log('[job] tournament window missed while offline, canceled:', t.type, t.id);
@@ -329,7 +331,7 @@ export function personalTournamentRewardForRank(rank: number, score = 10) {
 
 async function finalizeEndedTournaments() {
   const now = serverNow();
-  const ended = await db.select().from(schema.tournaments).where(sql`${schema.tournaments.status} = 'active' AND ${schema.tournaments.endAt} <= ${now}`);
+  const ended = await db.select().from(schema.tournaments).where(sql`${schema.tournaments.status} = 'active' AND ${schema.tournaments.endAt} <= ${now.toISOString()}`);
   for (const t of ended) {
     const regs = await db.select().from(schema.tournamentRegistrations).where(eq(schema.tournamentRegistrations.tournamentId, t.id));
     const settleTx = async (tx: any) => {
