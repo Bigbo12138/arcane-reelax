@@ -460,7 +460,7 @@ export async function registerContentRoutes(app: FastifyInstance) {
   });
 
   app.get('/api/meta/frontend-release', async () => ({
-    version: '0.27.2',
+    version: '0.28.0',
     releasedAt: '2026-12-05',
     changes: [
       { kind: 'fix', description: '修复时区语义分裂导致的定时误触发：个人赛/公会赛不再在凌晨提前 8 小时激活，奥术献祭按 10:00/14:00 正常节奏运行；赛程显示与实际运行一致。' },

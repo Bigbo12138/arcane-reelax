@@ -823,9 +823,10 @@ function AdminCdkTab({ cdks, toast, onChanged }: { cdks: any[]; toast: (s: strin
   );
 }
 
+type CheckInEntryForm = { id: string; qty: string };
 type CheckInDayForm = {
   gold: string; relics: string; fragments: string; statPoints: string; artifactLevels: string;
-  chestId: string; chestQty: string; itemId: string; itemQty: string; fishRarity: string; fishQty: string;
+  chests: CheckInEntryForm[]; items: CheckInEntryForm[]; fish: CheckInEntryForm[];
 };
 
 const CHECKIN_RARITY_OPTIONS = [
@@ -834,13 +835,18 @@ const CHECKIN_RARITY_OPTIONS = [
   { id: 'mythic', name: '神话' }, { id: 'exotic', name: '奇异' }, { id: 'arcane', name: '奥秘' },
 ];
 
+function checkInEntriesOf(arr: any, legacy: any, idKey: string): CheckInEntryForm[] {
+  const list = Array.isArray(arr) && arr.length > 0 ? arr : legacy ? [legacy] : [];
+  return list.map((e: any) => ({ id: String(e?.[idKey] ?? ''), qty: String(e?.quantity ?? 1) }));
+}
+
 function checkInRewardToForm(reward: any): CheckInDayForm {
   return {
     gold: String(reward.gold ?? 0), relics: String(reward.relics ?? 0), fragments: String(reward.fragments ?? 0), statPoints: String(reward.statPoints ?? 0),
     artifactLevels: String(reward.artifactLevels ?? 0),
-    chestId: reward.chest?.definitionId ?? '', chestQty: String(reward.chest?.quantity ?? 1),
-    itemId: reward.item?.itemId ?? '', itemQty: String(reward.item?.quantity ?? 1),
-    fishRarity: reward.fish?.rarity ?? '', fishQty: String(reward.fish?.quantity ?? 1),
+    chests: checkInEntriesOf(reward.chests, reward.chest, 'definitionId'),
+    items: checkInEntriesOf(reward.items, reward.item, 'itemId'),
+    fish: checkInEntriesOf(reward.fishVouchers, reward.fish, 'rarity'),
   };
 }
 
@@ -937,6 +943,18 @@ function AdminEventsTab({ toast, onChanged, testUnlock }: { toast: (s: string) =
     setCheckInForm((prev) => prev ? prev.map((day, i) => (i === index ? { ...day, ...patch } : day)) : prev);
   };
 
+  const updateCheckInEntry = (dayIndex: number, kind: 'chests' | 'items' | 'fish', entryIndex: number, patch: Partial<CheckInEntryForm>) => {
+    setCheckInForm((prev) => prev ? prev.map((day, i) => (i === dayIndex
+      ? { ...day, [kind]: day[kind].map((entry, j) => (j === entryIndex ? { ...entry, ...patch } : entry)) }
+      : day)) : prev);
+  };
+  const addCheckInEntry = (dayIndex: number, kind: 'chests' | 'items' | 'fish') => {
+    setCheckInForm((prev) => prev ? prev.map((day, i) => (i === dayIndex ? { ...day, [kind]: [...day[kind], { id: '', qty: '1' }] } : day)) : prev);
+  };
+  const removeCheckInEntry = (dayIndex: number, kind: 'chests' | 'items' | 'fish', entryIndex: number) => {
+    setCheckInForm((prev) => prev ? prev.map((day, i) => (i === dayIndex ? { ...day, [kind]: day[kind].filter((_, j) => j !== entryIndex) } : day)) : prev);
+  };
+
   const saveCheckIn = async () => {
     if (!checkInForm || !checkInLimits) return;
     const intIn = (v: string, min: number, max: number) => { const n = Number(v); return Number.isInteger(n) && n >= min && n <= max; };
@@ -949,14 +967,20 @@ function AdminEventsTab({ toast, onChanged, testUnlock }: { toast: (s: string) =
       if (!intIn(day.fragments, checkInLimits.fragments.min, checkInLimits.fragments.max)) { toast(`${label}碎片需为 ${checkInLimits.fragments.min}–${checkInLimits.fragments.max} 的整数`); return; }
       if (!intIn(day.statPoints, checkInLimits.statPoints.min, checkInLimits.statPoints.max)) { toast(`${label}属性点需为 ${checkInLimits.statPoints.min}–${checkInLimits.statPoints.max} 的整数`); return; }
       if (!intIn(day.artifactLevels, checkInLimits.artifactLevels.min, checkInLimits.artifactLevels.max)) { toast(`${label}神器等级需为 ${checkInLimits.artifactLevels.min}–${checkInLimits.artifactLevels.max} 的整数`); return; }
-      if (day.chestId && !intIn(day.chestQty, checkInLimits.chestQuantity.min, checkInLimits.chestQuantity.max)) { toast(`${label}宝箱数量需为 ${checkInLimits.chestQuantity.min}–${checkInLimits.chestQuantity.max} 的整数`); return; }
-      if (day.itemId && !intIn(day.itemQty, checkInLimits.itemQuantity.min, checkInLimits.itemQuantity.max)) { toast(`${label}材料数量需为 ${checkInLimits.itemQuantity.min}–${checkInLimits.itemQuantity.max} 的整数`); return; }
-      if (day.fishRarity && !intIn(day.fishQty, checkInLimits.fishQuantity.min, checkInLimits.fishQuantity.max)) { toast(`${label}兑换券数量需为 ${checkInLimits.fishQuantity.min}–${checkInLimits.fishQuantity.max} 的整数`); return; }
+      for (const entry of day.chests) {
+        if (entry.id && !intIn(entry.qty, checkInLimits.chestQuantity.min, checkInLimits.chestQuantity.max)) { toast(`${label}宝箱数量需为 ${checkInLimits.chestQuantity.min}–${checkInLimits.chestQuantity.max} 的整数`); return; }
+      }
+      for (const entry of day.items) {
+        if (entry.id && !intIn(entry.qty, checkInLimits.itemQuantity.min, checkInLimits.itemQuantity.max)) { toast(`${label}材料数量需为 ${checkInLimits.itemQuantity.min}–${checkInLimits.itemQuantity.max} 的整数`); return; }
+      }
+      for (const entry of day.fish) {
+        if (entry.id && !intIn(entry.qty, checkInLimits.fishQuantity.min, checkInLimits.fishQuantity.max)) { toast(`${label}兑换券数量需为 ${checkInLimits.fishQuantity.min}–${checkInLimits.fishQuantity.max} 的整数`); return; }
+      }
       rewards.push({
         gold: Number(day.gold), relics: Number(day.relics), fragments: Number(day.fragments), statPoints: Number(day.statPoints), artifactLevels: Number(day.artifactLevels),
-        chest: day.chestId ? { definitionId: day.chestId, quantity: Number(day.chestQty) } : null,
-        item: day.itemId ? { itemId: day.itemId, quantity: Number(day.itemQty) } : null,
-        fish: day.fishRarity ? { rarity: day.fishRarity, quantity: Number(day.fishQty) } : null,
+        chests: day.chests.filter((e) => e.id).map((e) => ({ definitionId: e.id, quantity: Number(e.qty) })),
+        items: day.items.filter((e) => e.id).map((e) => ({ itemId: e.id, quantity: Number(e.qty) })),
+        fishVouchers: day.fish.filter((e) => e.id).map((e) => ({ rarity: e.id, quantity: Number(e.qty) })),
       });
     }
     setCheckInSaving(true);
@@ -972,6 +996,25 @@ function AdminEventsTab({ toast, onChanged, testUnlock }: { toast: (s: string) =
     if (!checkInDefaults) return;
     setCheckInForm(checkInDefaults.map(checkInRewardToForm));
     toast('已填入默认签到奖励，点击「保存签到奖励」后生效');
+  };
+
+  const renderCheckInEntries = (dayIndex: number, kind: 'chests' | 'items' | 'fish', options: Array<{ id: string; name: string }>, qtyTitle: string) => {
+    const day = checkInForm![dayIndex];
+    return (
+      <td>
+        {day[kind].map((entry, j) => (
+          <div key={j} style={{ display: 'flex', gap: 4, alignItems: 'center', marginBottom: 4 }}>
+            <select style={{ maxWidth: 150 }} value={entry.id} onChange={(e) => updateCheckInEntry(dayIndex, kind, j, { id: e.target.value })}>
+              <option value="">选择…</option>
+              {options.map((o) => <option key={o.id} value={o.id}>{o.name}</option>)}
+            </select>
+            <input style={{ width: 60 }} title={qtyTitle} value={entry.qty} onChange={(e) => updateCheckInEntry(dayIndex, kind, j, { qty: e.target.value })} />
+            <button className="danger-button" type="button" title="移除该项" onClick={() => removeCheckInEntry(dayIndex, kind, j)}>✕</button>
+          </div>
+        ))}
+        <button className="secondary-button" type="button" onClick={() => addCheckInEntry(dayIndex, kind)}>+ 添加</button>
+      </td>
+    );
   };
 
   return (
@@ -1054,34 +1097,17 @@ function AdminEventsTab({ toast, onChanged, testUnlock }: { toast: (s: string) =
                       <td><input style={{ width: 80 }} value={day.fragments} onChange={(e) => updateCheckInDay(i, { fragments: e.target.value })} /></td>
                       <td><input style={{ width: 70 }} value={day.statPoints} onChange={(e) => updateCheckInDay(i, { statPoints: e.target.value })} /></td>
                       <td><input style={{ width: 70 }} title="随机神器 +1 次数" value={day.artifactLevels} onChange={(e) => updateCheckInDay(i, { artifactLevels: e.target.value })} /></td>
-                      <td>
-                        <select value={day.chestId} onChange={(e) => updateCheckInDay(i, { chestId: e.target.value })}>
-                          <option value="">不发放</option>
-                          {checkInCatalogs.chests.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
-                        </select>
-                        {day.chestId && <input style={{ width: 70, marginTop: 4 }} title="宝箱数量" value={day.chestQty} onChange={(e) => updateCheckInDay(i, { chestQty: e.target.value })} />}
-                      </td>
-                      <td>
-                        <select value={day.itemId} onChange={(e) => updateCheckInDay(i, { itemId: e.target.value })}>
-                          <option value="">不发放</option>
-                          {checkInCatalogs.items.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
-                        </select>
-                        {day.itemId && <input style={{ width: 70, marginTop: 4 }} title="材料数量" value={day.itemQty} onChange={(e) => updateCheckInDay(i, { itemQty: e.target.value })} />}
-                      </td>
-                      <td>
-                        <select style={{ maxWidth: 220 }} value={day.fishRarity} onChange={(e) => updateCheckInDay(i, { fishRarity: e.target.value })}>
-                          <option value="">不发放</option>
-                          {CHECKIN_RARITY_OPTIONS.map((r) => <option key={r.id} value={r.id}>{r.name}鱼兑换券</option>)}
-                        </select>
-                        {day.fishRarity && <input style={{ width: 70, marginTop: 4 }} title="兑换券数量" value={day.fishQty} onChange={(e) => updateCheckInDay(i, { fishQty: e.target.value })} />}
-                      </td>
+                      {renderCheckInEntries(i, 'chests', checkInCatalogs.chests, '宝箱数量')}
+                      {renderCheckInEntries(i, 'items', checkInCatalogs.items, '材料数量')}
+                      {renderCheckInEntries(i, 'fish', CHECKIN_RARITY_OPTIONS.map((r) => ({ id: r.id, name: `${r.name}鱼兑换券` })), '兑换券数量')}
                     </tr>
                   ))}
                 </tbody>
               </table>
             </div>
             <p className="muted" style={{ fontSize: 12, marginTop: 8 }}>
-              每天可组合发放金币 / 遗物 / 奥秘碎片 / 属性点 / 神器等级 / 宝箱 / 材料 / 鱼兑换券，0 或「不发放」即跳过该项。
+              每天可组合发放金币 / 遗物 / 奥秘碎片 / 属性点 / 神器等级 / 宝箱 / 材料 / 鱼兑换券，0 即跳过该项。
+              宝箱 / 材料 / 鱼兑换券支持「+ 添加」多项同类型奖励（如普通鱼兑换券×1 + 罕见鱼兑换券×1）；同一种宝箱/材料/稀有度券会自动合并数量。
               神器等级：每 1 点随机使一件未满级神器等级 +1（未拥有的神器直接获得），与钓鱼神器掉落同规则，全部满级时自动跳过。
               保存后即时生效：玩家签到领取与签到面板展示都读取该配置；断签重置回第 1 天，连续签到按 7 天循环。
               鱼兑换券：按稀有度发放（如「奥秘鱼兑换券」），永久保留直到用完；玩家在周赛专精商店勾选「使用兑换券」即可免周赛积分、不扣每周次数兑换该稀有度专精进度（普通 1000 / 罕见 600，依此类推）。

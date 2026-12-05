@@ -58,3 +58,14 @@ if(!hasWaitText||!oldFallbackGone||!railScheduled){
   console.error('sacrifice display guards failed (wait-text helper / conditional fallback / scheduled rail time)');
   process.exit(1);
 }
+
+// 守护：签到卡片渲染器必须支持同类型多项奖励（chests/items/fishVouchers 数组），
+// 否则后台配置了「普通券+罕见券」等多项奖励时玩家端只显示第一项。
+const multiChest=bundle.includes('...(t.chests??(t.chest?[t.chest]:[])).map');
+const multiItem=bundle.includes('...(t.items??(t.item?[t.item]:[])).map');
+const multiVoucher=bundle.includes('...(t.fishVouchers??(t.fish?[t.fish]:[])).map');
+console.log({checkInMultiRewardRenderer:{multiChest,multiItem,multiVoucher}});
+if(!multiChest||!multiItem||!multiVoucher){
+  console.error('check-in reward renderer must map chests/items/fishVouchers arrays (multi-entry support)');
+  process.exit(1);
+}
