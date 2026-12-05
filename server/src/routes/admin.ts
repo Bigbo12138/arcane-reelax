@@ -24,7 +24,7 @@ import { loadCheckInRewards, updateCheckInRewards, DEFAULT_CHECKIN_REWARDS, CHEC
 import { INVENTORY_ITEMS } from '../constants.js';
 import { settleArcaneRound } from './competition.js';
 import { invalidateArcaneSurgeWeatherCache } from '../services/weather.js';
-import { getTestClockState, setTestClockTo, skipTestClockDays, resetTestClock } from '../services/testClock.js';
+import { getTestClockState, setTestClockTo, skipTestClockDays, resetTestClock, serverNow } from '../services/testClock.js';
 import { runTestClockTick } from '../services/jobs.js';
 
 // Admin auth: HMAC-signed, expiring session cookie. Set credentials in .env.
@@ -605,11 +605,11 @@ export async function registerAdminRoutes(app: FastifyInstance) {
     for (const r of openRounds) {
       const reached = Boolean(r.completedAt) || Number(r.progress) >= Number(r.target);
       await db.update(schema.arcaneSacrificeRounds)
-        .set({ status: reached ? 'completed' : 'closed', completedAt: r.completedAt ?? new Date() })
+        .set({ status: reached ? 'completed' : 'closed', completedAt: r.completedAt ?? serverNow() })
         .where(eq(schema.arcaneSacrificeRounds.id, r.id));
       if (reached) await settleArcaneRound(r.id);
     }
-    const today = chinaDate();
+    const today = chinaDate(serverNow());
     const existing = await db.select().from(schema.arcaneSacrificeRounds).where(eq(schema.arcaneSacrificeRounds.dayDate, today));
     const roundNumber = existing.length + 1;
     await db.insert(schema.arcaneSacrificeRounds).values({
@@ -620,7 +620,7 @@ export async function registerAdminRoutes(app: FastifyInstance) {
       target: body.target,
       progress: 0,
       status: 'open',
-      opensAt: new Date(),
+      opensAt: serverNow(),
     });
     return { success: true, roundNumber };
   });
@@ -629,10 +629,10 @@ export async function registerAdminRoutes(app: FastifyInstance) {
     await requireAdmin(req, reply);
     const round = (await db.select().from(schema.arcaneSacrificeRounds).where(eq(schema.arcaneSacrificeRounds.status, 'open')).orderBy(asc(schema.arcaneSacrificeRounds.roundNumber)).limit(1))[0];
     if (!round) throw new AppError('NO_OPEN_ROUND', '当前没有进行中的轮次。');
-    const now = new Date();
+    const now = serverNow();
     // 其他轮次涌流仍在生效时在其结束时间之上叠加 4h，不重新起算
     const todayRounds = await db.select({ id: schema.arcaneSacrificeRounds.id, effectEndsAt: schema.arcaneSacrificeRounds.effectEndsAt })
-      .from(schema.arcaneSacrificeRounds).where(eq(schema.arcaneSacrificeRounds.dayDate, chinaDate()));
+      .from(schema.arcaneSacrificeRounds).where(eq(schema.arcaneSacrificeRounds.dayDate, chinaDate(serverNow())));
     const completedAt = round.completedAt ?? now;
     await db.update(schema.arcaneSacrificeRounds).set({
       status: 'completed', completedAt,
@@ -647,7 +647,7 @@ export async function registerAdminRoutes(app: FastifyInstance) {
   app.get('/api/admin/events/sacrifice/window', async (req, reply) => {
     await requireAdmin(req, reply);
     const hours = await loadSacrificeWindowHours();
-    const today = chinaDate();
+    const today = chinaDate(serverNow());
     const bounds = sacrificeWindowBounds(today, hours);
     const todayRounds = await db.select({
       completedAt: schema.arcaneSacrificeRounds.completedAt,
@@ -675,7 +675,7 @@ export async function registerAdminRoutes(app: FastifyInstance) {
     }).parse(req.body as any);
     const hours = await updateSacrificeWindowHours(body.hours);
     await audit(ADMIN_USERNAME, 'events.sacrifice.window', 'event', 'arcane_sacrifice', { hours });
-    const bounds = sacrificeWindowBounds(chinaDate(), hours);
+    const bounds = sacrificeWindowBounds(chinaDate(serverNow()), hours);
     return { success: true, hours, todayWindow: { startAt: bounds.startAt.toISOString(), endAt: bounds.endAt.toISOString() } };
   });
 
