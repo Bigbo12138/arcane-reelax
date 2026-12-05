@@ -178,6 +178,36 @@ bash bin/backup.sh          # pg_dump -Fc -Z6，默认 /var/backups/reelax，保
 
 ## 11. 升级流程（已有部署）
 
+### 方式 B（推荐）：GitHub Actions 预构建，服务器免 build
+
+仓库内置 `.github/workflows/release-build.yml`：**push 到 main 自动跑全量测试 + 构建**，然后把「源码 + `server/dist` + `web/dist`」强制推到 **`release` 分支**。服务器直接下载该分支 tarball 部署，不再执行 `npm run build`。
+
+```bash
+# 1. 下载预构建产物（公开仓库，匿名即可；release 分支由 CI 维护，勿在其上开发）
+curl -L https://codeload.github.com/Bigbo12138/arcane-reelax/tar.gz/refs/heads/release -o release.tar.gz
+tar -xzf release.tar.gz
+cd arcane-reelax-release
+
+# 2. 沿用现有 .env（tarball 不含 .env，务必从旧目录复制）
+cp /path/to/old/.env .env
+
+# 3. 依赖 + 迁移（package-lock.json 无变化时 npm ci 可跳过；db:migrate 需要 devDependencies，不能 --omit=dev）
+npm ci
+npm run db:migrate -w server  # ★ 必须在重启新代码之前完成
+
+# 4. 重启（无需 npm run build，dist 已由 CI 构建并测试通过）
+pm2 restart reelax            # 或 systemctl restart reelax
+curl http://127.0.0.1:3000/api/health   # version 应为当前发布版本
+```
+
+要点：
+- **构建质量门**：CI 先跑 `npm test`（vitest 全量 + 素材守护 + 前端守护），失败不会发布 release 分支——服务器拉到的永远是测试通过的构建。
+- **核对版本**：release 分支最新提交信息为 `build: <main 的 commit SHA>`，可与 GitHub main 对照确认产物新旧。
+- **手动触发**：Actions 页 → Build & Publish Release → Run workflow（可选任意分支试跑）。
+- 迁移与重启的顺序铁律、升级后检查清单与方式 A 相同（见下）。
+
+### 方式 A（备用）：服务器上自行构建
+
 ```bash
 git pull
 npm install                   # 无依赖变化时可跳过，跑了也无害

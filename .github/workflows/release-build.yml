@@ -1,0 +1,54 @@
+name: Build & Publish Release
+
+# push 到 main 自动构建；也可在 Actions 页手动触发（可选任意分支试跑）。
+# 产物：把「源码 + server/dist + web/dist」强制推到 release 分支，
+# 服务器直接下载 release 分支 tarball 解压部署，无需在服务器上 build。
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-build
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Test (vitest + asset guards + frontend guards)
+        run: npm test
+
+      - name: Build server + web
+        run: npm run build
+
+      - name: Publish release branch (source + built dist)
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B release
+          git add -f server/dist web/dist
+          git commit -m "build: ${GITHUB_SHA}"
+          git push --force origin release
+
+      - name: Summary
+        run: |
+          echo "### Release branch updated" >> "$GITHUB_STEP_SUMMARY"
+          echo "Source commit: \`${GITHUB_SHA}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "Server deploy (no build needed):" >> "$GITHUB_STEP_SUMMARY"
+          echo '```bash' >> "$GITHUB_STEP_SUMMARY"
+          echo "curl -L https://codeload.github.com/${GITHUB_REPOSITORY}/tar.gz/refs/heads/release -o release.tar.gz" >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
