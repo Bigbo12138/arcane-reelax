@@ -1285,14 +1285,14 @@ export async function registerCompetitionRoutes(app: FastifyInstance) {
         throw new AppError('WRONG_RESOURCE', `本轮需要献祭 ${roundRow.resource_type}。`);
       }
 
-      // 窗口期校验（按轮次：第一轮 10:00 起，第二轮 14:00+顺延期 起）；窗口内达标后仍可溢出捐赠
+      // 窗口期校验（按轮次：第一轮 10:00 起，第二轮 max(14:00, 第一轮涌流结束) 起）；窗口内达标后仍可溢出捐赠
       const todayRoundRows = await tx.select({
         completedAt: schema.arcaneSacrificeRounds.completedAt,
         effectEndsAt: schema.arcaneSacrificeRounds.effectEndsAt,
       }).from(schema.arcaneSacrificeRounds)
         .where(eq(schema.arcaneSacrificeRounds.dayDate, today))
         .orderBy(asc(schema.arcaneSacrificeRounds.roundNumber));
-      const extensionMs = extensionFromRounds(todayRoundRows);
+      const extensionMs = extensionFromRounds(todayRoundRows, today);
       if (roundWindowExpired(serverNow(), today, Number(roundRow.round_number), sacrificeWindowHours, extensionMs, roundRow.opens_at ? new Date(roundRow.opens_at) : null)) {
         throw new AppError('ROUND_CLOSED', '奥术献祭窗口期已结束。');
       }
@@ -2204,7 +2204,7 @@ async function buildSacrificeOverview(playerId: string) {
     .filter((r) => r.effectEndsAt && r.effectEndsAt > nowDate)
     .sort((a, b) => b.effectEndsAt!.getTime() - a.effectEndsAt!.getTime())[0];
   const overviewWindowHours = await loadSacrificeWindowHours();
-  const overviewExtensionMs = extensionFromRounds(rounds);
+  const overviewExtensionMs = extensionFromRounds(rounds, today);
 
   const fish = await db.select().from(schema.fish);
   const fishMap = new Map(fish.map((f) => [f.id, f]));
@@ -2240,7 +2240,7 @@ async function buildSacrificeOverview(playerId: string) {
     const first = displayRounds[0];
     const nextOrdinal = Number(first.cycleOrdinal ?? 1) + 1;
     const nextType = nextTypes[(Math.max(0, nextTypes.indexOf(first.resourceType)) + 1) % nextTypes.length];
-    // 第二轮固定 14:00 开始；第一轮溢出延长涌流时顺时延后
+    // 第二轮 14:00 开始；第一轮涌流尚未结束时顺延至其结束时间
     const round2Start = roundWindowBounds(today, 2, overviewWindowHours, overviewExtensionMs).startAt;
     displayRounds.push({
       id: `virtual_${today}_2`,

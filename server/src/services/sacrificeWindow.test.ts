@@ -10,7 +10,6 @@ import {
   sacrificeWindowExpired,
   sanitizeSacrificeWindowHours,
   surgeEndsAtForProgress,
-  surgeExtensionMs,
   SURGE_BASE_DURATION_MS,
   SURGE_MAX_DURATION_MS,
 } from './sacrificeWindow.js';
@@ -74,34 +73,58 @@ describe('surge duration & overflow extension', () => {
       .toBe(completedAt.getTime() + SURGE_MAX_DURATION_MS);
     expect(surgeEndsAtForProgress(completedAt, 1000, 1_000_000).getTime())
       .toBe(completedAt.getTime() + SURGE_MAX_DURATION_MS);
-    // 顺延期随之封顶 4h → 第二轮最晚 18:00
-    const ends = surgeEndsAtForProgress(completedAt, 1000, 1_000_000);
-    expect(surgeExtensionMs(completedAt, ends)).toBe(SURGE_MAX_DURATION_MS - SURGE_BASE_DURATION_MS);
-    const round2 = roundWindowBounds(DAY, 2, 1, surgeExtensionMs(completedAt, ends));
-    expect(round2.startAt.toISOString()).toBe('2026-12-04T10:00:00.000Z'); // 18:00 北京时间
   });
 
   it('progress below target never shortens the base 4h', () => {
     expect(surgeEndsAtForProgress(completedAt, 1000, 500).getTime())
       .toBe(completedAt.getTime() + SURGE_BASE_DURATION_MS);
   });
+});
 
-  it('surgeExtensionMs extracts only the overflow part', () => {
-    const ends = surgeEndsAtForProgress(completedAt, 1000, 1100);
-    expect(surgeExtensionMs(completedAt, ends)).toBe(Math.round(SURGE_BASE_DURATION_MS * 0.1));
-    expect(surgeExtensionMs(completedAt, new Date(completedAt.getTime() + SURGE_BASE_DURATION_MS))).toBe(0);
-    expect(surgeExtensionMs(null, ends)).toBe(0);
-    expect(surgeExtensionMs(completedAt, null)).toBe(0);
+describe('extensionFromRounds — round 2 deferral = max(14:00, surge end)', () => {
+  it('no deferral when the surge ended before 14:00 (production case: midnight round)', () => {
+    // 凌晨轮 03:41 达标、溢出把涌流延长到 10:47（14:00 前已结束）→ 第二轮应照常 14:00 开
+    const midnightCompleted = atChinaHour(3, 41);
+    const midnightEnds = atChinaHour(10, 47);
+    const deferral = extensionFromRounds([{ completedAt: midnightCompleted, effectEndsAt: midnightEnds }], DAY);
+    expect(deferral).toBe(0);
+    const b = roundWindowBounds(DAY, 2, 1, deferral);
+    expect(b.startAt.toISOString()).toBe('2026-12-04T06:00:00.000Z'); // 14:00 北京时间
   });
 
-  it('extensionFromRounds uses the first completed round', () => {
-    const ends = surgeEndsAtForProgress(completedAt, 1000, 1500);
+  it('defers round 2 to the surge end when it runs past 14:00', () => {
+    // 10:30 达标、50% 溢出 → 涌流 6h → 16:30 结束 → 第二轮 16:30 开始
+    const c = atChinaHour(10, 30);
+    const ends = surgeEndsAtForProgress(c, 1000, 1500);
+    const deferral = extensionFromRounds([{ completedAt: c, effectEndsAt: ends }], DAY);
+    expect(deferral).toBe(2.5 * 3600_000);
+    const b = roundWindowBounds(DAY, 2, 1, deferral);
+    expect(b.startAt.toISOString()).toBe('2026-12-04T08:30:00.000Z'); // 16:30 北京时间
+  });
+
+  it('uses the first round of the day; rounds without surge give no deferral', () => {
+    const c = atChinaHour(10, 30);
+    const ends = surgeEndsAtForProgress(c, 1000, 1500);
+    expect(extensionFromRounds([{ completedAt: c, effectEndsAt: ends }], DAY)).toBe(2.5 * 3600_000);
+    expect(extensionFromRounds([{ completedAt: null, effectEndsAt: null }], DAY)).toBe(0);
+    expect(extensionFromRounds([], DAY)).toBe(0);
+    // 第一轮未达标关闭（无涌流）→ 不顺延，即使第二轮自身有涌流
     expect(extensionFromRounds([
-      { completedAt: null, effectEndsAt: null },
-      { completedAt, effectEndsAt: ends },
-    ])).toBe(Math.round(SURGE_BASE_DURATION_MS * 0.5));
-    expect(extensionFromRounds([{ completedAt: null, effectEndsAt: null }])).toBe(0);
-    expect(extensionFromRounds([])).toBe(0);
+      { completedAt: atChinaHour(11), effectEndsAt: null },
+      { completedAt: atChinaHour(15), effectEndsAt: atChinaHour(20) },
+    ], DAY)).toBe(0);
+  });
+
+  it('negative control: old formula (14:00 + full overflow extension) over-defers the midnight case', () => {
+    // 旧实现：顺延 = effectEndsAt - completedAt - 4h = 3h06m → 第二轮被白白推迟到 17:06
+    const midnightCompleted = atChinaHour(3, 41);
+    const midnightEnds = atChinaHour(10, 47);
+    const oldExtension = midnightEnds.getTime() - midnightCompleted.getTime() - SURGE_BASE_DURATION_MS;
+    expect(oldExtension).toBe(3.1 * 3600_000);
+    const oldStart = roundWindowBounds(DAY, 2, 1, oldExtension).startAt;
+    expect(oldStart.toISOString()).toBe('2026-12-04T09:06:00.000Z'); // 17:06 北京 — 错误行为
+    // 新实现：涌流 14:00 前已结束 → 第二轮回到 14:00
+    expect(extensionFromRounds([{ completedAt: midnightCompleted, effectEndsAt: midnightEnds }], DAY)).toBe(0);
   });
 });
 

@@ -1004,7 +1004,7 @@ function AdminEventsTab({ toast, onChanged, testUnlock }: { toast: (s: string) =
         </div>
         <p className="muted" style={{ fontSize: 12, marginTop: 8 }}>
           第一轮每日 10:00（北京时间）开启，持续 {windowInfo?.hours ?? windowHours} 小时（设 1 即 10:00–11:00）；
-          第二轮 14:00 开启、相同时长{windowInfo?.todayRound2Window ? `（今日：${fmtCnDateTime(windowInfo.todayRound2Window.startAt)} ~ ${fmtCnDateTime(windowInfo.todayRound2Window.endAt)}）` : ''}。
+          第二轮 14:00 开启（若第一轮涌流届时未结束则顺延至其结束）、相同时长{windowInfo?.todayRound2Window ? `（今日：${fmtCnDateTime(windowInfo.todayRound2Window.startAt)} ~ ${fmtCnDateTime(windowInfo.todayRound2Window.endAt)}）` : ''}。
           达标立即触发 4 小时奥秘涌流；窗口期内可继续溢出捐赠，溢出按「溢出/目标」百分比等比延长涌流（封顶 8 小时），第一轮延长多久第二轮就顺时延后多久（最晚 18:00 开始）。
           奖励（含溢出贡献）在窗口结束时统一结算；未达标轮次窗口结束自动关闭。人机按「人机管理 → 捐赠倍率」（占全服本轮目标的百分比）参与，窗口开始后立即捐赠、每轮一次，允许瞬间捐满；达标后未捐过的人机仍可溢出捐赠。
         </p>

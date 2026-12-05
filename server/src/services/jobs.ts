@@ -536,7 +536,7 @@ async function rotateEvents() {
   const rounds = await db.select().from(schema.arcaneSacrificeRounds)
     .where(eq(schema.arcaneSacrificeRounds.dayDate, today))
     .orderBy(asc(schema.arcaneSacrificeRounds.roundNumber));
-  const extensionMs = extensionFromRounds(rounds);
+  const extensionMs = extensionFromRounds(rounds, today);
 
   // 窗口结束：达标轮次（含溢出捐赠）标记 completed 并结算奖励；未达标轮次关闭
   const finalizedIds = new Set<string>();
@@ -559,7 +559,7 @@ async function rotateEvents() {
   }
 
   if (rounds.some((r) => r.status === 'open' && !finalizedIds.has(r.id))) return;
-  // 自动开轮：第一轮 10:00；第二轮 14:00 + 第一轮溢出导致的涌流顺延期；每天最多 2 轮
+  // 自动开轮：第一轮 10:00；第二轮 max(14:00, 第一轮涌流结束时间)；每天最多 2 轮
   const nextRoundNumber = rounds.length + 1;
   if (nextRoundNumber > 2) return;
   if (!canOpenRound(now, today, nextRoundNumber, windowHours, nextRoundNumber === 2 ? extensionMs : 0)) return;

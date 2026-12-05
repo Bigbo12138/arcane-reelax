@@ -239,20 +239,20 @@ describe('runBotSacrificeDonations flow', () => {
     expect(h.state.inserts).toHaveLength(0);
   });
 
-  it('round 2: window is 14:00 + surge extension (24min delay → 14:24–15:24)', async () => {
+  it('round 2: window starts at max(14:00, surge end) — surge ends 14:34 → window 14:34–15:34', async () => {
     const completedAt = new Date('2026-12-04T02:10:00Z');
     h.state.round = { id: 'r2', resource_type: 'gold', target: 100_000, progress: 0, round_number: 2, completed_at: null };
     h.state.todayRounds = [{ completedAt, effectEndsAt: new Date(completedAt.getTime() + SURGE_BASE_DURATION_MS * 1.1) }];
     h.state.newProgress = 50_000;
 
-    vi.setSystemTime(new Date('2026-12-04T06:10:00Z')); // 14:10 → 顺延窗口尚未开始（轮次不应开放，但即使开放也不接受）
+    vi.setSystemTime(new Date('2026-12-04T06:10:00Z')); // 14:10 → 涌流尚未结束，第二轮窗口未开始
     // 窗口结束判定只看 end；开始由 jobs 控制。这里验证结束边界：
     vi.setSystemTime(new Date('2026-12-04T07:20:00Z')); // 15:20 → 无顺延本应结束，顺延后仍在窗口内
     const res = await runBotSacrificeDonations(['p1']);
     expect(res.donatedBots).toBe(1);
 
     h.state.inserts = [];
-    vi.setSystemTime(new Date('2026-12-04T07:30:00Z')); // 15:30 → 顺延窗口也已结束
+    vi.setSystemTime(new Date('2026-12-04T07:40:00Z')); // 15:40 → 顺延窗口（15:34 结束）也已结束
     const res2 = await runBotSacrificeDonations(['p1']);
     expect(res2.donatedBots).toBe(0);
     expect(h.state.inserts).toHaveLength(0);

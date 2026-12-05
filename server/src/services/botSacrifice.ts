@@ -109,7 +109,7 @@ export async function runBotSacrificeDonations(botPlayerIds: string[]): Promise<
           .where(eq(schema.arcaneSacrificeRounds.dayDate, today))
           .orderBy(schema.arcaneSacrificeRounds.roundNumber);
         const opensAt = round.opens_at ? new Date(round.opens_at) : null;
-        const bounds = roundWindowBounds(today, Number(round.round_number), windowHours, extensionFromRounds(todayRounds), opensAt);
+        const bounds = roundWindowBounds(today, Number(round.round_number), windowHours, extensionFromRounds(todayRounds, today), opensAt);
         if (now >= bounds.endAt) {
           return { stop: true as const };
         }

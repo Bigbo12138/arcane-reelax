@@ -651,7 +651,7 @@ export async function registerAdminRoutes(app: FastifyInstance) {
     }).from(schema.arcaneSacrificeRounds)
       .where(eq(schema.arcaneSacrificeRounds.dayDate, today))
       .orderBy(asc(schema.arcaneSacrificeRounds.roundNumber));
-    const extensionMs = extensionFromRounds(todayRounds);
+    const extensionMs = extensionFromRounds(todayRounds, today);
     const round2 = roundWindowBounds(today, 2, hours, extensionMs);
     return {
       hours,

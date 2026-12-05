@@ -38,3 +38,23 @@ if(!nsMatch||!relMatch||nsMatch[1]!==relMatch[1]||pkg.version!==nsMatch[1]){
   console.error('release version mismatch between bundle NS ledger, /api/meta/frontend-release and package.json');
   process.exit(1);
 }
+
+// 守护：bundle 缓存版本参数必须等于发布版本。静态资源是 immutable 一年强缓存，
+// URL（文件名+?v=）不变则浏览器永远用旧 bundle——信息页版本/更新日志不刷新的根因。
+const vMatch=indexHtml.match(/index-barter-lock-82627974d0c8\.js\?v=([^"]+)/);
+console.log({bundleCacheBust:{vParam:vMatch?.[1],package:pkg.version}});
+if(!vMatch||vMatch[1]!==pkg.version){
+  console.error('bundle ?v= cache-bust param must equal package.json version (bump it every release)');
+  process.exit(1);
+}
+
+// 守护：献祭事件页不得在仅完成 1/2 轮时无条件显示「本期两轮均已完成」；
+// 轮次轨道必须显示 scheduled 轮次的计划开启时间。
+const hasWaitText=bundle.includes('function sacrificeWaitText');
+const oldFallbackGone=!bundle.includes(':"本期两轮均已完成。"');
+const railScheduled=bundle.includes('scheduled:"待开启"')&&bundle.includes(':i.status==="scheduled"&&i.opensAt?');
+console.log({sacrificeDisplayGuards:{hasWaitText,oldFallbackGone,railScheduled}});
+if(!hasWaitText||!oldFallbackGone||!railScheduled){
+  console.error('sacrifice display guards failed (wait-text helper / conditional fallback / scheduled rail time)');
+  process.exit(1);
+}

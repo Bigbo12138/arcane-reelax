@@ -8,7 +8,7 @@ export const SACRIFICE_START_HOUR_CHINA = 10;
 export const SACRIFICE_ROUND2_START_HOUR_CHINA = 14;
 /** 奥秘涌流基础时长：4 小时 */
 export const SURGE_BASE_DURATION_MS = 4 * 3600_000;
-/** 奥秘涌流时长上限：8 小时（溢出延长封顶，第二轮最晚 18:00 开始） */
+/** 奥秘涌流时长上限：8 小时（溢出延长封顶） */
 export const SURGE_MAX_DURATION_MS = 8 * 3600_000;
 export const DEFAULT_SACRIFICE_WINDOW_HOURS = 1;
 export const SACRIFICE_WINDOW_HOURS_LIMITS = { min: 1, max: 24 } as const;
@@ -48,19 +48,19 @@ export function surgeEndsAtForProgress(completedAt: Date, target: number, progre
   return new Date(completedAt.getTime() + duration);
 }
 
-/** 涌流因溢出而延长的毫秒数（effectEndsAt - completedAt - 4h） */
-export function surgeExtensionMs(completedAt: Date | null | undefined, effectEndsAt: Date | null | undefined): number {
-  if (!completedAt || !effectEndsAt) return 0;
-  return Math.max(0, effectEndsAt.getTime() - completedAt.getTime() - SURGE_BASE_DURATION_MS);
+/** 第二轮相对 14:00 的顺延量：第二轮开始 = max(14:00, 第一轮涌流结束时间)。
+ *  涌流在 14:00 前已结束则不顺延（返回 0）——顺延只为避免与仍在生效的涌流重叠，
+ *  不能无条件叠加全部溢出延长量（否则凌晨达标、涌流上午结束的轮次会把第二轮白白推迟到下午晚些）。 */
+export function extensionFromRounds(rounds: Array<{ completedAt: Date | null; effectEndsAt: Date | null }>, dayDate: string): number {
+  // 只看当日第一轮（调用方均按 roundNumber 升序传入）；第一轮无涌流则不顺延
+  const first = rounds[0];
+  if (!first?.completedAt || !first.effectEndsAt) return 0;
+  const [y, m, d] = dayDate.split('-').map(Number);
+  const round2StartMs = Date.UTC(y!, (m ?? 1) - 1, d ?? 1, SACRIFICE_ROUND2_START_HOUR_CHINA - 8, 0, 0);
+  return Math.max(0, first.effectEndsAt.getTime() - round2StartMs);
 }
 
-/** 取当日第一轮（最早达标的轮次）的涌流顺延期，用于推迟第二轮开始时间 */
-export function extensionFromRounds(rounds: Array<{ completedAt: Date | null; effectEndsAt: Date | null }>): number {
-  const first = rounds.find((r) => r.completedAt && r.effectEndsAt);
-  return first ? surgeExtensionMs(first.completedAt, first.effectEndsAt) : 0;
-}
-
-/** 按轮次取窗口边界：第一轮 10:00 起；第二轮 14:00 + 第一轮涌流顺延期 起；时长相同。
+/** 按轮次取窗口边界：第一轮 10:00 起；第二轮 max(14:00, 第一轮涌流结束时间) 起；时长相同。
  *  若轮次实际开启时间（opensAt）晚于计划窗口结束（后台手动开轮），则以 opensAt 为起点重新计一个窗口。 */
 export function roundWindowBounds(dayDate: string, roundNumber: number, windowHours: number, extensionMs = 0, opensAt?: Date | null): { startAt: Date; endAt: Date } {
   const hours = sanitizeSacrificeWindowHours(windowHours);

@@ -235,7 +235,7 @@ export async function buildServer() {
 
   app.get('/api/health', async () => {
     await db.execute(sql`SELECT 1`);
-    return { status: 'ok', version: '0.27.1', serverTime: new Date().toISOString() };
+    return { status: 'ok', version: '0.27.2', serverTime: new Date().toISOString() };
   });
 
   await registerAuthRoutes(app);

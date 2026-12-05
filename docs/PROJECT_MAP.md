@@ -87,7 +87,7 @@ Fastify(trustProxy) → cookie → CORS 白名单(FRONTEND_ORIGIN + localhost)
 | | `botFishMarket` | 人机钓获立即挂单（范围内随机售卖倍率） |
 | | `botSacrifice` | 窗口内捐赠：目标×(倍率+偏移)，每轮一次、开场即捐；偏移 80% 为 0、>5% 占比≤2%、渐近 100% |
 | | `botFragmentShop` | 人机不时购买万流共鸣/淘金热潮（全局 buff） |
-| **献祭/事件** | `sacrificeWindow` | 窗口边界（第一轮 10:00、第二轮 14:00+顺延）、涌流时长 `surgeEndsAtForProgress`（4h 基础、8h 封顶）、手动开轮按 `opensAt` 重锚 |
+| **献祭/事件** | `sacrificeWindow` | 窗口边界（第一轮 10:00、第二轮 max(14:00, 第一轮涌流结束)）、涌流时长 `surgeEndsAtForProgress`（4h 基础、8h 封顶）、手动开轮按 `opensAt` 重锚 |
 | | `routeAssistantSacrifice` | 鱼获献祭点数表/凑数规划 `planFishContribution` |
 | **赛事** | `tournamentScoring` | 分组配置解析、`pickWeeklyGroupForPlayer`（真人极易同组、人机补位）、`competitionDisplayBiomeId`（地图标记跟随报名组）、周赛计分 |
 | | `weeklyTournamentSettlement` / `weeklyTournamentRewards` | 周赛结算/奖励 |
@@ -148,7 +148,7 @@ syncBotPopulation(难度缩放目标等级, 10min 一次)
 → 窗口内捐赠（真人+人机；达标立即触发 4h 奥秘涌流，轮次保持 open）
 → 溢出捐赠按「溢出/目标」等比延长涌流，封顶 8h
 → 窗口结束：统一结算奖励（含溢出）、关闭未完成轮
-→ 14:00 + 第一轮顺延期 第二轮开启（最晚 18:00），每天最多 2 轮
+→ max(14:00, 第一轮涌流结束时间) 第二轮开启（涌流 14:00 前已结束则不顺延），每天最多 2 轮
 ```
 
 ### 3.3 比赛分组铁律
