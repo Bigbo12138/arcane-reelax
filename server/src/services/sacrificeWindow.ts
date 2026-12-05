@@ -77,6 +77,13 @@ export function latestOtherSurgeEnd(rounds: Array<{ id: string; effectEndsAt: Da
   return best;
 }
 
+/** 两个涌流结束基准取较晚者（轮次涌流 vs 被吸收的天气覆盖涌流），null 视为无 */
+export function laterSurgeEnd(a: Date | null | undefined, b: Date | null | undefined): Date | null {
+  if (!a) return b ?? null;
+  if (!b) return a;
+  return a.getTime() >= b.getTime() ? a : b;
+}
+
 /** 第二轮相对 14:00 的顺延量：第二轮开始 = max(14:00, 第一轮涌流结束时间)。
  *  涌流在 14:00 前已结束则不顺延（返回 0）——顺延只为避免与仍在生效的涌流重叠，
  *  不能无条件叠加全部溢出延长量（否则凌晨达标、涌流上午结束的轮次会把第二轮白白推迟到下午晚些）。 */

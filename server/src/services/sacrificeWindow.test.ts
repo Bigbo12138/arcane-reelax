@@ -4,6 +4,7 @@ import {
   canOpenSacrificeRound,
   extensionFromRounds,
   latestOtherSurgeEnd,
+  laterSurgeEnd,
   pickActiveSurgeRound,
   roundWindowBounds,
   roundWindowExpired,
@@ -184,6 +185,17 @@ describe('surge stacking on completion (other round surge still active)', () => 
     ], 'self')?.toISOString()).toBe(b.toISOString());
     expect(latestOtherSurgeEnd([{ id: 'self', effectEndsAt: a }], 'self')).toBeNull();
     expect(latestOtherSurgeEnd([], 'self')).toBeNull();
+  });
+
+  it('laterSurgeEnd picks the later of round-surge end and absorbed override end', () => {
+    const a = atChinaHour(15);
+    const b = atChinaHour(18);
+    expect(laterSurgeEnd(a, b)).toBe(b);
+    expect(laterSurgeEnd(b, a)).toBe(b);
+    expect(laterSurgeEnd(a, null)).toBe(a);
+    expect(laterSurgeEnd(null, b)).toBe(b);
+    expect(laterSurgeEnd(null, null)).toBeNull();
+    expect(laterSurgeEnd(undefined, undefined)).toBeNull();
   });
 });
 

@@ -73,6 +73,25 @@ export function invalidateArcaneSurgeWeatherCache() {
   surgeCache = null;
 }
 
+/** 献祭轮次首次达标时「吸收」后台天气覆盖的奥秘涌流：
+ *  覆盖（weatherOverride:all = arcane_surge，setAt 起 24h）没有轮次记录，
+ *  若不吸收，叠加基准查不到它，且覆盖显示优先级高于轮次涌流会盖住新涌流。
+ *  这里删除覆盖（由轮次涌流接管天气与显示），并返回其结束时间换算到测试时钟口径
+ *  （setAt + 24h + 当前偏移），供达标 +4h 叠加。无覆盖/非奥秘涌流/已过期返回 null。 */
+export async function consumeArcaneSurgeOverride(conn: any = db): Promise<Date | null> {
+  const key = 'weatherOverride:all';
+  const row = (await conn.select().from(schema.globalSettings).where(eq(schema.globalSettings.key, key)))[0];
+  const value = row?.value as { weatherId?: string; setAt?: string } | undefined;
+  if (value?.weatherId !== 'arcane_surge') return null;
+  const startMs = value.setAt ? Date.parse(value.setAt) : Date.now();
+  const validStart = Number.isFinite(startMs) ? startMs : Date.now();
+  const endRealMs = validStart + 24 * 3600 * 1000;
+  if (endRealMs <= Date.now()) return null;
+  await conn.delete(schema.globalSettings).where(eq(schema.globalSettings.key, key));
+  invalidateArcaneSurgeWeatherCache();
+  return new Date(endRealMs + getTestClockOffsetMs());
+}
+
 async function getActiveArcaneSurge(): Promise<{ startedAt: Date; endsAt: Date } | null> {
   const nowMs = Date.now();
   if (surgeCache && nowMs - surgeCache.checkedAt < 5_000) {

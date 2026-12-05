@@ -18,6 +18,9 @@ const h = vi.hoisted(() => ({
     inserts: [] as any[],
     surgeUpdates: [] as any[],
     cancellations: [] as any[],
+    overrideRow: null as any,
+    deletes: [] as any[],
+    gsSelects: 0,
   },
 }));
 
@@ -25,7 +28,12 @@ vi.mock('../db/client.js', () => {
   const resolve = (c: any): any => {
     const s = h.state;
     if (c.op === 'select') {
-      if (c.table === schema.globalSettings) return [{ key: 'bot.config', value: s.settings }];
+      if (c.table === schema.globalSettings) {
+        // 前两次读取是 bot.config / sacrifice.config；之后是天气覆盖查询
+        s.gsSelects += 1;
+        if (s.gsSelects <= 2) return [{ key: 'bot.config', value: s.settings }];
+        return s.overrideRow ? [s.overrideRow] : [];
+      }
       if (c.table === schema.players) return [{ assets: s.assets }];
       if (c.table === schema.marketOrders) return s.orders;
       if (c.table === schema.arcaneSacrificeRounds) return s.todayRounds;
@@ -50,6 +58,10 @@ vi.mock('../db/client.js', () => {
       if (c.table === schema.arcaneSacrificeContributions) s.inserts.push(c.insertValues);
       return undefined;
     }
+    if (c.op === 'delete') {
+      s.deletes.push(c.table);
+      return undefined;
+    }
     return undefined;
   };
   const makeChain = (op: string, table?: any) => {
@@ -72,12 +84,14 @@ vi.mock('../db/client.js', () => {
     select: (f?: any) => makeChain('select', undefined),
     insert: (t: any) => makeChain('insert', t),
     update: (t: any) => makeChain('update', t),
+    delete: (t: any) => makeChain('delete', t),
     execute: async () => ({ rows: h.state.round ? [h.state.round] : [] }),
   };
   const db: any = {
     select: (f?: any) => makeChain('select', undefined),
     insert: (t: any) => makeChain('insert', t),
     update: (t: any) => makeChain('update', t),
+    delete: (t: any) => makeChain('delete', t),
     execute: async () => ({ rows: h.state.round ? [h.state.round] : [] }),
     transaction: async (cb: any) => cb(tx),
   };
@@ -109,6 +123,9 @@ beforeEach(() => {
   h.state.inserts = [];
   h.state.surgeUpdates = [];
   h.state.cancellations = [];
+  h.state.overrideRow = null;
+  h.state.deletes = [];
+  h.state.gsSelects = 0;
 });
 
 afterEach(() => {
@@ -302,5 +319,39 @@ describe('runBotSacrificeDonations flow', () => {
     // 负向对照：不叠加（旧行为）会早于现有涌流结束时间
     const unstacked = new Date(WITHIN_WINDOW.getTime() + SURGE_BASE_DURATION_MS);
     expect(unstacked.getTime()).toBeLessThan(new Date('2026-12-04T07:00:00Z').getTime());
+  });
+
+  it('stacking: absorbs the admin weather-override surge — +4h on top of override end, override removed', async () => {
+    // 后台天气覆盖 09:00 北京开启奥秘涌流（24h 有效 → 次日 09:00 结束）；本轮 10:55 达标
+    h.state.overrideRow = { key: 'weatherOverride:all', value: { weatherId: 'arcane_surge', setAt: '2026-12-04T01:00:00.000Z' } };
+    h.state.newProgress = 100_000;
+    const res = await runBotSacrificeDonations(['p1']);
+    expect(res.roundCompleted).toBe(true);
+    // 叠加基准 = 覆盖结束 2026-12-05T01:00Z → +4h = 05:00Z（次日北京 13:00）
+    expect(h.state.surgeUpdates[0].effectEndsAt.toISOString()).toBe('2026-12-05T05:00:00.000Z');
+    // 覆盖被吸收删除，由本轮涌流接管天气与显示
+    expect(h.state.deletes).toContain(schema.globalSettings);
+    // 负向对照：不吸收覆盖（旧行为）= 10:55+4h = 14:55，早于覆盖结束 → 被覆盖盖住，毫无反应
+    const unstacked = WITHIN_WINDOW.getTime() + SURGE_BASE_DURATION_MS;
+    expect(unstacked).toBeLessThan(Date.parse('2026-12-05T01:00:00.000Z'));
+  });
+
+  it('stacking: override end later than another round surge end → override wins as base', async () => {
+    h.state.todayRounds = [
+      { id: 'r0', completedAt: new Date('2026-12-04T02:00:00Z'), effectEndsAt: new Date('2026-12-04T07:00:00Z') }, // 15:00 北京
+      { id: 'r1', completedAt: null, effectEndsAt: null },
+    ];
+    h.state.overrideRow = { key: 'weatherOverride:all', value: { weatherId: 'arcane_surge', setAt: '2026-12-04T01:00:00.000Z' } }; // 次日 09:00 结束，更晚
+    h.state.newProgress = 100_000;
+    await runBotSacrificeDonations(['p1']);
+    expect(h.state.surgeUpdates[0].effectEndsAt.toISOString()).toBe('2026-12-05T05:00:00.000Z');
+  });
+
+  it('non-surge weather override is not absorbed and does not affect stacking', async () => {
+    h.state.overrideRow = { key: 'weatherOverride:all', value: { weatherId: 'rain', setAt: '2026-12-04T01:00:00.000Z' } };
+    h.state.newProgress = 100_000;
+    await runBotSacrificeDonations(['p1']);
+    expect(h.state.surgeUpdates[0].effectEndsAt.getTime()).toBe(WITHIN_WINDOW.getTime() + SURGE_BASE_DURATION_MS);
+    expect(h.state.deletes).toHaveLength(0);
   });
 });

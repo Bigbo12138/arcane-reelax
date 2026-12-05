@@ -13,9 +13,9 @@ import { chinaDate } from './auth.js';
 import { serverNow } from '../services/testClock.js';
 import { withPlayerLock } from '../services/playerLock.js';
 import { ensureNextMasteryTarget, recomputePlayerBiomeMastery, selectShopMasteryTargets, biomeMasteryCounts, MAX_RARITY_LEAD } from '../services/mastery.js';
-import { invalidateArcaneSurgeWeatherCache } from '../services/weather.js';
+import { invalidateArcaneSurgeWeatherCache, consumeArcaneSurgeOverride } from '../services/weather.js';
 import { ARCANE_SACRIFICE_FISH_POINTS, contributionCapacity } from '../services/routeAssistantSacrifice.js';
-import { loadSacrificeWindowHours, extensionFromRounds, latestOtherSurgeEnd, roundWindowExpired, roundWindowBounds, surgeEndsAtOnComplete, extendSurgeEndAtSettlement } from '../services/sacrificeWindow.js';
+import { loadSacrificeWindowHours, extensionFromRounds, latestOtherSurgeEnd, laterSurgeEnd, roundWindowExpired, roundWindowBounds, surgeEndsAtOnComplete, extendSurgeEndAtSettlement } from '../services/sacrificeWindow.js';
 import { loadFishVouchers, consumeFishVoucher } from '../services/fishVouchers.js';
 import {
   assignWeeklyTournamentGroupTx,
@@ -1393,9 +1393,11 @@ export async function registerCompetitionRoutes(app: FastifyInstance) {
         if (!updatedRound.completedAt) {
           const completedAt = serverNow();
           const otherSurgeEnd = latestOtherSurgeEnd(todayRoundRows, roundRow.id);
+          // 后台天气覆盖的奥秘涌流也作为叠加基准（吸收后由本轮涌流接管显示）
+          const overrideEnd = await consumeArcaneSurgeOverride(tx);
           await tx.update(schema.arcaneSacrificeRounds).set({
             completedAt,
-            effectEndsAt: surgeEndsAtOnComplete(completedAt, otherSurgeEnd),
+            effectEndsAt: surgeEndsAtOnComplete(completedAt, laterSurgeEnd(otherSurgeEnd, overrideEnd)),
           }).where(eq(schema.arcaneSacrificeRounds.id, roundRow.id));
         }
       }

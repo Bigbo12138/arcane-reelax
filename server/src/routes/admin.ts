@@ -19,11 +19,11 @@ import { adminFishGrantInput, grantFishToPlayer } from '../services/adminFishGra
 import { extendConvenienceEntitlementsForLighthouseTx } from '../services/lighthouseConvenience.js';
 import { getAdminPlayerInspector, updateAdminPlayerAttributes, updateAdminPlayerGear } from '../services/adminPlayerInspector.js';
 import { updateBotConfig, BOT_CONFIG_LIMITS } from '../services/botConfig.js';
-import { loadSacrificeWindowHours, updateSacrificeWindowHours, sacrificeWindowBounds, extensionFromRounds, latestOtherSurgeEnd, roundWindowBounds, surgeEndsAtOnComplete, SACRIFICE_START_HOUR_CHINA, SACRIFICE_ROUND2_START_HOUR_CHINA, SACRIFICE_WINDOW_HOURS_LIMITS } from '../services/sacrificeWindow.js';
+import { loadSacrificeWindowHours, updateSacrificeWindowHours, sacrificeWindowBounds, extensionFromRounds, latestOtherSurgeEnd, laterSurgeEnd, roundWindowBounds, surgeEndsAtOnComplete, SACRIFICE_START_HOUR_CHINA, SACRIFICE_ROUND2_START_HOUR_CHINA, SACRIFICE_WINDOW_HOURS_LIMITS } from '../services/sacrificeWindow.js';
 import { loadCheckInRewards, updateCheckInRewards, DEFAULT_CHECKIN_REWARDS, CHECKIN_REWARD_LIMITS } from '../services/dailyCheckInConfig.js';
 import { INVENTORY_ITEMS } from '../constants.js';
 import { settleArcaneRound } from './competition.js';
-import { invalidateArcaneSurgeWeatherCache } from '../services/weather.js';
+import { invalidateArcaneSurgeWeatherCache, consumeArcaneSurgeOverride } from '../services/weather.js';
 import { getTestClockState, setTestClockTo, skipTestClockDays, resetTestClock, serverNow } from '../services/testClock.js';
 import { runTestClockTick } from '../services/jobs.js';
 
@@ -634,10 +634,12 @@ export async function registerAdminRoutes(app: FastifyInstance) {
     const todayRounds = await db.select({ id: schema.arcaneSacrificeRounds.id, effectEndsAt: schema.arcaneSacrificeRounds.effectEndsAt })
       .from(schema.arcaneSacrificeRounds).where(eq(schema.arcaneSacrificeRounds.dayDate, chinaDate(serverNow())));
     const completedAt = round.completedAt ?? now;
+    // 后台天气覆盖的奥秘涌流也作为叠加基准（吸收后由本轮涌流接管显示）
+    const overrideEnd = await consumeArcaneSurgeOverride(db);
     await db.update(schema.arcaneSacrificeRounds).set({
       status: 'completed', completedAt,
       progress: round.target,
-      effectEndsAt: surgeEndsAtOnComplete(completedAt, latestOtherSurgeEnd(todayRounds, round.id)),
+      effectEndsAt: surgeEndsAtOnComplete(completedAt, laterSurgeEnd(latestOtherSurgeEnd(todayRounds, round.id), overrideEnd)),
     }).where(eq(schema.arcaneSacrificeRounds.id, round.id));
     invalidateArcaneSurgeWeatherCache();
     await settleArcaneRound(round.id);

@@ -2,9 +2,9 @@ import { and, eq, inArray, sql } from 'drizzle-orm';
 import { db } from '../db/client.js';
 import * as schema from '../db/schema.js';
 import { loadBotConfig } from './botConfig.js';
-import { loadSacrificeWindowHours, extensionFromRounds, latestOtherSurgeEnd, roundWindowBounds, surgeEndsAtOnComplete } from './sacrificeWindow.js';
+import { loadSacrificeWindowHours, extensionFromRounds, latestOtherSurgeEnd, laterSurgeEnd, roundWindowBounds, surgeEndsAtOnComplete } from './sacrificeWindow.js';
 import { ARCANE_SACRIFICE_FISH_POINTS, planFishContribution } from './routeAssistantSacrifice.js';
-import { invalidateArcaneSurgeWeatherCache } from './weather.js';
+import { invalidateArcaneSurgeWeatherCache, consumeArcaneSurgeOverride } from './weather.js';
 import { serverNow } from './testClock.js';
 
 const ALLOWED_FISH_RARITIES = Object.keys(ARCANE_SACRIFICE_FISH_POINTS);
@@ -247,9 +247,11 @@ export async function runBotSacrificeDonations(botPlayerIds: string[]): Promise<
           if (!updatedRound.completedAt) {
             const completedAt = serverNow();
             const otherSurgeEnd = latestOtherSurgeEnd(todayRounds, String(round.id));
+            // 后台天气覆盖的奥秘涌流也作为叠加基准（吸收后由本轮涌流接管显示）
+            const overrideEnd = await consumeArcaneSurgeOverride(tx);
             await tx.update(schema.arcaneSacrificeRounds).set({
               completedAt,
-              effectEndsAt: surgeEndsAtOnComplete(completedAt, otherSurgeEnd),
+              effectEndsAt: surgeEndsAtOnComplete(completedAt, laterSurgeEnd(otherSurgeEnd, overrideEnd)),
             }).where(eq(schema.arcaneSacrificeRounds.id, round.id));
           }
         }
