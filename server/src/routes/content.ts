@@ -8,7 +8,7 @@ import { eq, and, asc, sql } from 'drizzle-orm';
 import { requireAuth, requireAuthOrNull } from '../services/auth.js';
 import { buildSession } from './auth.js';
 import { AppError } from '../util/errors.js';
-import { RARITIES, RARITY_ORDER, GEAR_SLOTS } from '../constants.js';
+import { RARITIES, RARITY_ORDER, GEAR_SLOTS, APP_VERSION } from '../constants.js';
 import { loadPlayerContext } from '../services/playerState.js';
 import { getWeatherForBiome, nextCycleStart } from '../services/weather.js';
 import { publicSiteConfig } from '../services/siteConfig.js';
@@ -460,7 +460,7 @@ export async function registerContentRoutes(app: FastifyInstance) {
   });
 
   app.get('/api/meta/frontend-release', async () => ({
-    version: '0.28.0',
+    version: APP_VERSION,
     releasedAt: '2026-12-05',
     changes: [
       { kind: 'feature', description: '后台人机管理新增「人机货币管理」：可对全部人机批量设定或增加金币/遗物/奥秘碎片（增加可为负数，结果不会低于 0），并显示当前人机货币合计。' },

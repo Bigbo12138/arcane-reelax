@@ -8,6 +8,7 @@ import fs from 'node:fs';
 import zlib from 'node:zlib';
 import { promisify } from 'node:util';
 import { Readable } from 'node:stream';
+import { APP_VERSION } from './constants.js';
 
 const gzipAsync = promisify(zlib.gzip);
 
@@ -235,7 +236,7 @@ export async function buildServer() {
 
   app.get('/api/health', async () => {
     await db.execute(sql`SELECT 1`);
-    return { status: 'ok', version: '0.27.3', serverTime: new Date().toISOString() };
+    return { status: 'ok', version: APP_VERSION, serverTime: new Date().toISOString() };
   });
 
   await registerAuthRoutes(app);
