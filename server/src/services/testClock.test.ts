@@ -38,7 +38,8 @@ describe('testClock', () => {
     expect(getTestClockOffsetMs()).toBe(3_600_000);
     expect(isTestClockActive()).toBe(true);
     const delta = serverNowMs() - Date.now();
-    expect(delta).toBeGreaterThanOrEqual(3_600_000);
+    // 两次取时跨毫秒边界时 delta 可能比 offset 小 1ms，容忍边界抖动
+    expect(delta).toBeGreaterThanOrEqual(3_600_000 - 1);
     expect(delta).toBeLessThan(3_600_000 + 1000);
     // 两次取时可能跨毫秒边界，允许微小误差
     expect(Math.abs(serverNow().getTime() - serverNowMs())).toBeLessThan(50);
