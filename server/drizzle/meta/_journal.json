@@ -169,6 +169,13 @@
       "when": 1796475000000,
       "tag": "0023_arcane_researcher_trophy",
       "breakpoints": true
+    },
+    {
+      "idx": 24,
+      "version": "7",
+      "when": 1796560000000,
+      "tag": "0024_guild_weekly_contribution",
+      "breakpoints": true
     }
   ]
 }

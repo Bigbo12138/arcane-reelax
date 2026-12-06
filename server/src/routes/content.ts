@@ -461,8 +461,10 @@ export async function registerContentRoutes(app: FastifyInstance) {
 
   app.get('/api/meta/frontend-release', async () => ({
     version: APP_VERSION,
-    releasedAt: '2026-12-05',
+    releasedAt: '2026-12-06',
     changes: [
+      { kind: 'feature', description: '公会税收实装：钓鱼直接金币按公会税率（0~50%）征税并自动缴入公会金库，在线与离线钓鱼同样生效；会长设置的税率从此真实生效。' },
+      { kind: 'fix', description: '修复公会成员「本周贡献 / 累计贡献」一直显示 0：累计贡献 = 累计税收 + 累计存入，本周贡献 = 本周税收 + 本周存入，每周一自动重置。' },
       { kind: 'feature', description: '后台人机管理新增「人机货币管理」：可对全部人机批量设定或增加金币/遗物/奥秘碎片（增加可为负数，结果不会低于 0），并显示当前人机货币合计。' },
       { kind: 'feature', description: '每日签到奖励配置支持同类型多项：同一天可添加多个宝箱、多种材料、多种稀有度的鱼兑换券（如普通鱼兑换券×1 + 罕见鱼兑换券×1）；同一种类自动合并数量，签到面板逐项展示。' },
       { kind: 'improvement', description: '人机参数面板精简，移除参数说明文字。' },

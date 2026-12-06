@@ -13,6 +13,7 @@ import { loadBotConfig, updateBotConfig } from './botConfig.js';
 import { runBotSacrificeDonations } from './botSacrifice.js';
 import { runBotFragmentShopPurchases } from './botFragmentShop.js';
 import { broadcastRareCatchTx } from './rareCatchBroadcast.js';
+import { computeGuildTax, creditGuildTaxTx } from './guildContribution.js';
 
 const MAX_PLAYER_LEVEL = 20_000;
 const BOT_EMAIL_DOMAIN = '@bot.reelax.local';
@@ -839,7 +840,7 @@ async function simulateBotFishingTick(botMap: Map<string, BotRuntimeEntry>) {
   rollingCursor = (rollingCursor + batchSize) % allBots.length;
 
   const batchIds = batch.map((b) => b.playerId);
-  const [playerRows, biomeRows, activeRunRows] = await Promise.all([
+  const [playerRows, biomeRows, activeRunRows, guildTaxRows] = await Promise.all([
     db.select().from(schema.players).where(inArray(schema.players.id, batchIds)),
     db.select({ playerId: schema.playerBiomes.playerId, biomeId: schema.playerBiomes.biomeId, isUnlocked: schema.playerBiomes.isUnlocked })
       .from(schema.playerBiomes)
@@ -847,7 +848,9 @@ async function simulateBotFishingTick(botMap: Map<string, BotRuntimeEntry>) {
     db.select({ id: schema.fishingRuns.id, playerId: schema.fishingRuns.playerId })
       .from(schema.fishingRuns)
       .where(and(inArray(schema.fishingRuns.playerId, batchIds), eq(schema.fishingRuns.status, 'running'))),
+    db.select({ id: schema.guilds.id, taxRatePercent: schema.guilds.taxRatePercent }).from(schema.guilds),
   ]);
+  const guildTaxRateById = new Map(guildTaxRows.map((g) => [g.id, Number(g.taxRatePercent ?? 0)]));
 
   const playerMap = new Map(playerRows.map((p) => [p.id, p]));
   const unlockedByPlayer = new Map<string, Set<string>>();
@@ -1009,6 +1012,8 @@ async function simulateBotFishingTick(botMap: Map<string, BotRuntimeEntry>) {
       }
 
       await db.transaction(async (tx) => {
+        // 公会税：人机与真人同口径（仅钓鱼直接金币 × 公会税率）
+        const botTax = info.guildId ? computeGuildTax(totalGold, guildTaxRateById.get(info.guildId) ?? 0) : 0;
         let newExp = Number(player.experience) + totalExp;
         let newLevel = Number(player.level);
         const levelCap = Math.min(MAX_PLAYER_LEVEL, Math.max(1, info.targetLevel));
@@ -1023,7 +1028,7 @@ async function simulateBotFishingTick(botMap: Map<string, BotRuntimeEntry>) {
 
         await tx.update(schema.players).set({
           currentBiomeId: biome.id,
-          gold: sql`${schema.players.gold} + ${totalGold}`,
+          gold: sql`${schema.players.gold} + ${totalGold - botTax}`,
           relics: sql`${schema.players.relics} + ${totalRelics}`,
           experience: newExp,
           level: newLevel,
@@ -1038,6 +1043,7 @@ async function simulateBotFishingTick(botMap: Map<string, BotRuntimeEntry>) {
           totalRelicDrops: sql`${schema.players.totalRelicDrops} + ${totalRelicDrops}`,
           totalRelicQuantity: sql`${schema.players.totalRelicQuantity} + ${totalRelics}`,
         }).where(eq(schema.players.id, info.playerId));
+        if (botTax > 0 && info.guildId) await creditGuildTaxTx(tx, info.playerId, info.guildId, botTax);
 
         for (const [fishId, qty] of fishAgg) {
           await tx.insert(schema.playerInventoryFish).values({
@@ -1078,7 +1084,7 @@ async function simulateBotFishingTick(botMap: Map<string, BotRuntimeEntry>) {
             fishByRarity: mergedRarity,
             relics: sql`${schema.dailyHarvest.relics} + ${totalRelics}`,
             goldIncome: sql`${schema.dailyHarvest.goldIncome} + ${totalGold}`,
-            netGold: sql`${schema.dailyHarvest.netGold} + ${totalGold}`,
+            netGold: sql`${schema.dailyHarvest.netGold} + ${totalGold - botTax}`,
           }).where(and(eq(schema.dailyHarvest.playerId, info.playerId), eq(schema.dailyHarvest.date, today)));
         } else {
           await tx.insert(schema.dailyHarvest).values({
@@ -1091,7 +1097,7 @@ async function simulateBotFishingTick(botMap: Map<string, BotRuntimeEntry>) {
             relics: totalRelics,
             goldIncome: totalGold,
             baitCost: 0,
-            netGold: totalGold,
+            netGold: totalGold - botTax,
           }).onConflictDoNothing();
         }
 

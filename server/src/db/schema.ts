@@ -605,6 +605,9 @@ export const guildMembers = pgTable('guild_members', {
   joinedAt: timestamp('joined_at').notNull().defaultNow(),
   totalDonatedGold: bigint('total_donated_gold', { mode: 'number' }).notNull().default(0),
   totalTaxContributed: bigint('total_tax_contributed', { mode: 'number' }).notNull().default(0),
+  weeklyTaxContributed: bigint('weekly_tax_contributed', { mode: 'number' }).notNull().default(0),
+  weeklyDonatedGold: bigint('weekly_donated_gold', { mode: 'number' }).notNull().default(0),
+  weekKey: varchar('week_key', { length: 10 }).notNull().default(''),
 }, (t) => [primaryKey({ columns: [t.guildId, t.playerId] })]);
 
 export const guildApplications = pgTable('guild_applications', {

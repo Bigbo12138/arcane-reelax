@@ -9,6 +9,7 @@ import { AppError } from '../util/errors.js';
 import { parseOffsetCursor, paginateSlice, finalizePage } from '../util/pagination.js';
 import { GUILD_CONFIG, guildNumericId } from '../constants.js';
 import { GUILD_TREASURY_ACTIVITY_TYPES, guildTreasuryTypeAndAmount } from '../services/guildTreasury.js';
+import { memberContributionView, addWeeklyDonationTx } from '../services/guildContribution.js';
 import { randomUUID } from 'node:crypto';
 import { withPlayersLock } from '../services/playerLock.js';
 import { settleAllRunsTx, buildFishingState, summarizeSettlement, startFishingRunTx } from './fishing.js';
@@ -46,7 +47,8 @@ export async function registerSocialRoutes(app: FastifyInstance) {
         totalDonatedGold: membership.totalDonatedGold,
         totalTaxContributed: membership.totalTaxContributed,
         lifetimeDonated: membership.totalDonatedGold,
-        lifetimeContribution: membership.totalTaxContributed,
+        lifetimeContribution: memberContributionView(membership).lifetimeContribution,
+        weeklyContribution: memberContributionView(membership).weeklyContribution,
         permissions: {
           canEditSettings: canLead,
           canSetTaxRate: membership.role === 'leader',
@@ -357,8 +359,8 @@ export async function registerSocialRoutes(app: FastifyInstance) {
           identity: p ? guildIdentity(p) : null,
           role: m.role,
           joinedAt: m.joinedAt.toISOString(),
-          weeklyContribution: 0,
-          lifetimeContribution: m.totalTaxContributed,
+          weeklyContribution: memberContributionView(m).weeklyContribution,
+          lifetimeContribution: memberContributionView(m).lifetimeContribution,
           lifetimeDonated: m.totalDonatedGold,
           contribution: m.totalDonatedGold,
           totalDonatedGold: m.totalDonatedGold,
@@ -524,6 +526,7 @@ export async function registerSocialRoutes(app: FastifyInstance) {
       if (!debited) throw new AppError('INSUFFICIENT_GOLD', '金币不足。');
       await tx.update(schema.guildTotems).set({ donatedGold: totem.donatedGold + gold }).where(eq(schema.guildTotems.id, totemId));
       await tx.update(schema.guildMembers).set({ totalDonatedGold: sql`${schema.guildMembers.totalDonatedGold} + ${gold}` }).where(eq(schema.guildMembers.playerId, player.id));
+      await addWeeklyDonationTx(tx, player.id, gold);
       await logGuildActivity(tx, totem.guildId, 'donation', { actorId: player.id, data: { amount: gold } });
     });
     // auto-level check（修复：原代码循环内不刷新快照，一次捐够多级会死循环）
@@ -615,6 +618,7 @@ export async function registerSocialRoutes(app: FastifyInstance) {
         experience: sql`${schema.guilds.experience} + ${expGain}`,
       }).where(eq(schema.guilds.id, membership.guildId)).returning();
       await tx.update(schema.guildMembers).set({ totalDonatedGold: sql`${schema.guildMembers.totalDonatedGold} + ${gold}` }).where(eq(schema.guildMembers.playerId, player.id));
+      await addWeeklyDonationTx(tx, player.id, gold);
       await logGuildActivity(tx, membership.guildId, 'donation', { actorId: player.id, data: { amount: gold } });
       return { updatedPlayer, updatedGuild };
     });
