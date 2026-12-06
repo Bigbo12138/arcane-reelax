@@ -571,7 +571,9 @@ export async function registerInventoryRoutes(app: FastifyInstance) {
   app.post('/api/gear/:gearId/upgrade', async (req, reply) => {
     const player = await requireAuth(req, reply);
     const updated = await upgradeOwnedGear(player.id, String((req.params as any).gearId));
-    return { gear: gearPublic(updated), success: true, player: await fullPlayer(player.id), serverTime: new Date().toISOString() };
+    // affectedLoadoutSlots 是前端强化成功回调的必需字段（J.affectedLoadoutSlots.length），
+    // 缺失会让 onSuccess 抛 TypeError → 强化已生效却弹「无法连接服务器」。与 reforge/limit-break 对齐。
+    return { gear: gearPublic(updated), success: true, player: await fullPlayer(player.id), affectedLoadoutSlots: updated.isEquipped ? [updated.equippedSlot ?? updated.slot] : [], serverTime: new Date().toISOString() };
   });
   app.post('/api/gear/:gearId/reforge', async (req, reply) => {
     const player = await requireAuth(req, reply);

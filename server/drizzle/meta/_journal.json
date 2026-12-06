@@ -162,6 +162,13 @@
       "when": 1796388600000,
       "tag": "0022_gear_special_affixes",
       "breakpoints": true
+    },
+    {
+      "idx": 23,
+      "version": "7",
+      "when": 1796475000000,
+      "tag": "0023_arcane_researcher_trophy",
+      "breakpoints": true
     }
   ]
 }

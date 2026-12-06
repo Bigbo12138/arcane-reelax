@@ -460,9 +460,10 @@ export async function registerContentRoutes(app: FastifyInstance) {
   });
 
   app.get('/api/meta/frontend-release', async () => ({
-    version: '0.27.2',
+    version: '0.27.3',
     releasedAt: '2026-12-05',
     changes: [
+      { kind: 'fix', description: '修复奥术献祭达标后奖杯静默丢失：补齐缺失的「奥术研究员」奖杯定义，结算改为原子事务（奖杯全部发放成功后才记录结算，失败整体回滚、可重试），并一次性补发历史轮次丢失的奖杯；个人主页奖杯计数与事件页、实际属性加成统一为叠加口径。' },
       { kind: 'fix', description: '修复时区语义分裂导致的定时误触发：个人赛/公会赛不再在凌晨提前 8 小时激活，奥术献祭按 10:00/14:00 正常节奏运行；赛程显示与实际运行一致。' },
       { kind: 'fix', description: '修复首次传说/神话/奇异/奥秘钓获里程碑时间与封禁到期时间按本地时区写入产生的 8 小时偏差。' },
       { kind: 'feature', description: '奥术献祭达标立即触发 4 小时奥秘涌流；窗口期内可继续溢出捐赠，按「溢出/目标」百分比等比延长涌流，最长 8 小时。第二轮每日 14:00 开启，随第一轮涌流延长顺时延后（最晚 18:00），奖励在窗口结束时统一结算。' },

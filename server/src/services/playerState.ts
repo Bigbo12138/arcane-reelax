@@ -37,6 +37,7 @@ export interface FullPlayerContext {
   rodStats: Record<string, number>;
   talents: Record<string, number>;
   trophyIds: string[];
+  arcaneTrophyCounts: { arcane_chaser: number; arcane_chased: number; arcane_researcher: number };
   weeklyMedalIds: string[];
   membership: (typeof schema.guildMembers.$inferSelect) | null;
   artifacts: Array<typeof schema.playerArtifacts.$inferSelect & { definition: typeof schema.lighthouseArtifacts.$inferSelect }>;
@@ -132,16 +133,24 @@ export async function loadPlayerContext(playerId: string, conn: any = db): Promi
   const nonArcaneTrophyBonus = trophyRows
     .filter((row: any) => !ARCANE_TROPHY_IDS.has(row.trophyId))
     .reduce((sum: number, row: any) => sum + (trophyDefs.find((def: any) => def.id === row.trophyId)?.allStatBonus ?? 0), 0);
-  const arcaneTrophyCounts = arcaneTrophySetting?.value && typeof arcaneTrophySetting.value === 'object'
+  const arcaneSettingValue = arcaneTrophySetting?.value && typeof arcaneTrophySetting.value === 'object'
     ? (arcaneTrophySetting.value as Record<string, unknown>)
     : null;
-  const arcaneTrophyBonus = arcaneTrophyCounts
-    ? (Math.max(0, Number(arcaneTrophyCounts.arcane_chaser ?? 0)) * 5
-       + Math.max(0, Number(arcaneTrophyCounts.arcane_chased ?? 0)) * 5
-       + Math.max(0, Number(arcaneTrophyCounts.arcane_researcher ?? 0)) * 2)
-    : trophyRows
-        .filter((row: any) => ARCANE_TROPHY_IDS.has(row.trophyId))
-        .reduce((sum: number, row: any) => sum + (trophyDefs.find((def: any) => def.id === row.trophyId)?.allStatBonus ?? 0), 0);
+  // 奥术奖杯叠加计数：settings 为准（每结算一次 +=1），无 settings 时回退按行计数（与 getPlayerArcaneTrophyCounts 一致）
+  const arcaneTrophyCounts = arcaneSettingValue
+    ? {
+        arcane_chaser: Math.max(0, Number(arcaneSettingValue.arcane_chaser ?? 0)),
+        arcane_chased: Math.max(0, Number(arcaneSettingValue.arcane_chased ?? 0)),
+        arcane_researcher: Math.max(0, Number(arcaneSettingValue.arcane_researcher ?? 0)),
+      }
+    : (() => {
+        const c = { arcane_chaser: 0, arcane_chased: 0, arcane_researcher: 0 };
+        for (const row of trophyRows as any[]) {
+          if (row.trophyId in c) c[row.trophyId as keyof typeof c] += 1;
+        }
+        return c;
+      })();
+  const arcaneTrophyBonus = arcaneTrophyCounts.arcane_chaser * 5 + arcaneTrophyCounts.arcane_chased * 5 + arcaneTrophyCounts.arcane_researcher * 2;
   const trophyBonus = nonArcaneTrophyBonus + arcaneTrophyBonus;
   const guildTrophyBonus = guildTrophyRows.reduce((sum: number, row: any) => sum + (trophyDefs.find((def: any) => def.id === row.trophyId)?.allStatBonus ?? 0), 0);
   const weeklyMedalBonus = Math.min(WEEKLY_MEDAL_STAT_CAP, medalRows.reduce((sum: number, row: any) => sum + (weeklyMedalDefs.find((def: any) => def.id === row.medalId)?.allStatBonus ?? 0), 0));
@@ -171,6 +180,7 @@ export async function loadPlayerContext(playerId: string, conn: any = db): Promi
     rodStats,
     talents: talentRanks,
     trophyIds: trophyRows.map((t: any) => t.trophyId),
+    arcaneTrophyCounts,
     weeklyMedalIds: medalRows.map((m: any) => m.medalId),
     membership,
     artifacts: ownedArtifacts,
