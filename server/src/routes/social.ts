@@ -51,7 +51,7 @@ export async function registerSocialRoutes(app: FastifyInstance) {
         weeklyContribution: memberContributionView(membership).weeklyContribution,
         permissions: {
           canEditSettings: canLead,
-          canSetTaxRate: membership.role === 'leader',
+          canSetTaxRate: membership.role === 'leader' || membership.role === 'co_leader',
           canReviewApplications: canLead || membership.role === 'officer',
           canUpgradeTotems: canLead || membership.role === 'officer',
           canActivateBoosts: canLead || membership.role === 'officer',
@@ -415,14 +415,14 @@ export async function registerSocialRoutes(app: FastifyInstance) {
     if (body.announcement !== undefined) patch.announcement = body.announcement;
     if (body.recruitmentMode !== undefined) patch.recruitmentMode = body.recruitmentMode;
     if (body.minimumApplicationLevel !== undefined) patch.minimumApplicationLevel = body.minimumApplicationLevel;
-    if (taxRate !== undefined && membership.role === 'leader') patch.taxRatePercent = taxRate;
+    if (taxRate !== undefined && (membership.role === 'leader' || membership.role === 'co_leader')) patch.taxRatePercent = taxRate;
     if (Object.keys(patch).length > 0) {
       const guildRow = (await db.select().from(schema.guilds).where(eq(schema.guilds.id, membership.guildId)))[0];
       await db.update(schema.guilds).set(patch as any).where(eq(schema.guilds.id, membership.guildId));
       if (patch.publicDescription !== undefined) await logGuildActivity(db, membership.guildId, 'public_description_updated', { actorId: player.id });
       if (patch.announcement !== undefined) await logGuildActivity(db, membership.guildId, 'announcement_updated', { actorId: player.id });
       if (patch.recruitmentMode !== undefined) await logGuildActivity(db, membership.guildId, 'recruitment_updated', { actorId: player.id });
-      if (taxRate !== undefined && membership.role === 'leader') {
+      if (taxRate !== undefined && (membership.role === 'leader' || membership.role === 'co_leader')) {
         await logGuildActivity(db, membership.guildId, 'tax_rate_updated', { actorId: player.id, data: { from: Number(guildRow?.taxRatePercent ?? 0), to: taxRate } });
       }
     }

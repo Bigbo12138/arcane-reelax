@@ -139,6 +139,10 @@ describe('接线守护（三条征税路径 + 显示口径，源码级）', () =
   it('两处捐赠（图腾/金库）都累加周捐赠', () => {
     expect((social.match(/addWeeklyDonationTx\(tx, player\.id, gold\)/g) ?? []).length).toBe(2);
   });
+  it('税率设置权限：会长与副会长（不能仅会长）', () => {
+    expect(social).toContain("canSetTaxRate: membership.role === 'leader' || membership.role === 'co_leader'");
+    expect((social.match(/taxRate !== undefined && \(membership\.role === 'leader' \|\| membership\.role === 'co_leader'\)/g) ?? []).length).toBe(2);
+  });
   it('周滚动用 CASE WHEN 比对 week_key（惰性重置，无定时任务）', () => {
     expect((service.match(/CASE WHEN/g) ?? []).length).toBe(4);
   });
