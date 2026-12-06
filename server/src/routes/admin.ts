@@ -1146,6 +1146,58 @@ export async function registerAdminRoutes(app: FastifyInstance) {
     return { success: true, config };
   });
 
+  // ============ 人机货币管理（批量设定/增加，仅作用于人机账号） ============
+  const BOT_ACCOUNT_COND = sql`EXISTS (SELECT 1 FROM accounts a WHERE a.id = ${schema.players.accountId} AND a.email LIKE '%@bot.reelax.local')`;
+
+  app.get('/api/admin/bots/currency', async (req, reply) => {
+    await requireAdmin(req, reply);
+    const [row] = await db.select({
+      botCount: sql<number>`count(*)::int`,
+      gold: sql<string>`COALESCE(sum(${schema.players.gold}), 0)::text`,
+      relics: sql<string>`COALESCE(sum(${schema.players.relics}), 0)::text`,
+      fragments: sql<string>`COALESCE(sum(${schema.players.fragments}), 0)::text`,
+    }).from(schema.players).where(BOT_ACCOUNT_COND);
+    return {
+      botCount: Number(row?.botCount ?? 0),
+      totals: { gold: Number(row?.gold ?? 0), relics: Number(row?.relics ?? 0), fragments: Number(row?.fragments ?? 0) },
+    };
+  });
+
+  app.post('/api/admin/bots/currency', async (req, reply) => {
+    await requireAdmin(req, reply);
+    const body = z.object({
+      currency: z.enum(['gold', 'relics', 'fragments']),
+      mode: z.enum(['set', 'add']),
+      amount: z.number().int(),
+    }).parse(req.body as any);
+    if (body.mode === 'set' && (body.amount < 0 || body.amount > 1_000_000_000_000)) {
+      throw new AppError('INVALID_AMOUNT', '设定值需为 0–1万亿 的整数。', 400);
+    }
+    if (body.mode === 'add' && Math.abs(body.amount) > 1_000_000_000_000) {
+      throw new AppError('INVALID_AMOUNT', '增加量需为 -1万亿–1万亿 的整数。', 400);
+    }
+    const column = schema.players[body.currency];
+    // add 模式用 GREATEST 夹到 0，避免负数增量把货币扣成负值
+    const nextValue = body.mode === 'set'
+      ? sql`${body.amount}`
+      : sql`GREATEST(0, ${column} + ${body.amount})`;
+    const updated = await db.update(schema.players)
+      .set({ [body.currency]: nextValue })
+      .where(BOT_ACCOUNT_COND)
+      .returning({ id: schema.players.id });
+    await audit(ADMIN_USERNAME, 'bots.currency.update', 'bot_system', 'global', { ...body, updated: updated.length });
+    const [row] = await db.select({
+      gold: sql<string>`COALESCE(sum(${schema.players.gold}), 0)::text`,
+      relics: sql<string>`COALESCE(sum(${schema.players.relics}), 0)::text`,
+      fragments: sql<string>`COALESCE(sum(${schema.players.fragments}), 0)::text`,
+    }).from(schema.players).where(BOT_ACCOUNT_COND);
+    return {
+      success: true,
+      updated: updated.length,
+      totals: { gold: Number(row?.gold ?? 0), relics: Number(row?.relics ?? 0), fragments: Number(row?.fragments ?? 0) },
+    };
+  });
+
   app.post('/api/admin/bots/sync-now', async (req, reply) => {
     await requireAdmin(req, reply);
     await runBotBootstrapAndTick(true);

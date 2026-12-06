@@ -402,6 +402,32 @@ export function AdminBotsTab({ toast }: { toast: Toast }) {
   const [cfgMarketMax, setCfgMarketMax] = useState('1');
   const [cfgDonation, setCfgDonation] = useState('1');
   const [cfgLoaded, setCfgLoaded] = useState(false);
+  const [curCurrency, setCurCurrency] = useState<'gold' | 'relics' | 'fragments'>('gold');
+  const [curMode, setCurMode] = useState<'set' | 'add'>('add');
+  const [curAmount, setCurAmount] = useState('1000000');
+  const [curTotals, setCurTotals] = useState<any>(null);
+
+  const loadCurrency = async () => {
+    try { setCurTotals(await apiGet<any>('/api/admin/bots/currency')); }
+    catch { /* 合计读取失败不阻塞面板 */ }
+  };
+
+  const applyBotCurrency = async () => {
+    const amount = Number(curAmount);
+    if (!Number.isInteger(amount) || Math.abs(amount) > 1_000_000_000_000 || (curMode === 'set' && amount < 0)) {
+      toast(curMode === 'set' ? '设定值需为 0–1万亿 的整数' : '增加量需为 -1万亿–1万亿 的整数');
+      return;
+    }
+    const label = curCurrency === 'gold' ? '金币' : curCurrency === 'relics' ? '遗物' : '奥秘碎片';
+    if (!window.confirm(`确认将全部人机的${label}${curMode === 'set' ? '设定为' : '增加'} ${amount.toLocaleString('zh-CN')}？`)) return;
+    setBusy(true);
+    try {
+      const r = await apiPost<any>('/api/admin/bots/currency', { currency: curCurrency, mode: curMode, amount });
+      setCurTotals((prev: any) => ({ botCount: prev?.botCount ?? r.updated, totals: r.totals }));
+      toast(`已更新 ${r.updated} 名人机的${label}`);
+    } catch (e: any) { toast(`操作失败：${e.message}`); }
+    finally { setBusy(false); }
+  };
 
   const loadOverview = async () => {
     try { setOverview(await apiGet<any>('/api/admin/bots/overview')); }
@@ -447,7 +473,7 @@ export function AdminBotsTab({ toast }: { toast: Toast }) {
     } catch (e: any) { toast(`读取人机玩家失败：${e.message}`); }
   };
 
-  useEffect(() => { void loadOverview(); void loadPlayers(1, '', ''); }, []);
+  useEffect(() => { void loadOverview(); void loadPlayers(1, '', ''); void loadCurrency(); }, []);
 
   const toggleRunning = async () => {
     if (!overview) return;
@@ -548,10 +574,31 @@ export function AdminBotsTab({ toast }: { toast: Toast }) {
               <label>捐赠倍率（占全服目标 %，0–100）<input style={{ width: 90 }} value={cfgDonation} onChange={(e) => setCfgDonation(e.target.value)} /></label>
               <button className="primary-button" type="button" disabled={busy} onClick={saveBotConfig}>保存参数</button>
             </div>
+          </section>
+
+          <section className="admin-panel">
+            <h3>人机货币管理</h3>
+            <div className="admin-toolbar" style={{ flexWrap: 'wrap', gap: 8 }}>
+              <label>货币
+                <select value={curCurrency} onChange={(e) => setCurCurrency(e.target.value as 'gold' | 'relics' | 'fragments')}>
+                  <option value="gold">金币</option>
+                  <option value="relics">遗物</option>
+                  <option value="fragments">奥秘碎片</option>
+                </select>
+              </label>
+              <label>操作
+                <select value={curMode} onChange={(e) => setCurMode(e.target.value as 'set' | 'add')}>
+                  <option value="add">增加（可负数）</option>
+                  <option value="set">设定为</option>
+                </select>
+              </label>
+              <label>数值<input style={{ width: 140 }} value={curAmount} onChange={(e) => setCurAmount(e.target.value)} /></label>
+              <button className="primary-button" type="button" disabled={busy} onClick={applyBotCurrency}>应用到全部人机</button>
+            </div>
             <p className="muted" style={{ fontSize: 12, marginTop: 8 }}>
-              难度倍率：缩放人机目标等级与成长上限（1 = 跟随真人主流水平，越大人机越强，下次成长同步生效）。
-              市场售卖倍率：人机每次挂单在「下限–上限」范围内随机取倍率，挂单价 = 鱼基础售价 × 稀有度倍率 × 该值（上下限相同即固定倍率）。
-              捐赠倍率：基数为奥术献祭全服本轮目标。窗口开始后人机立即捐赠（每轮一次），每台捐出目标的该百分比（默认 1%），允许一瞬间捐满；资产不足最低额则不捐。鱼获轮消耗人机在市场挂单的鱼。
+              {curTotals
+                ? `当前人机 ${curTotals.botCount} 名 · 合计：金币 ${fmt(curTotals.totals.gold)} · 遗物 ${fmt(curTotals.totals.relics)} · 奥秘碎片 ${fmt(curTotals.totals.fragments)}`
+                : '读取人机货币合计…'}
             </p>
           </section>
         </>

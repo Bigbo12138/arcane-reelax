@@ -460,9 +460,12 @@ export async function registerContentRoutes(app: FastifyInstance) {
   });
 
   app.get('/api/meta/frontend-release', async () => ({
-    version: '0.27.3',
+    version: '0.28.0',
     releasedAt: '2026-12-05',
     changes: [
+      { kind: 'feature', description: '后台人机管理新增「人机货币管理」：可对全部人机批量设定或增加金币/遗物/奥秘碎片（增加可为负数，结果不会低于 0），并显示当前人机货币合计。' },
+      { kind: 'feature', description: '每日签到奖励配置支持同类型多项：同一天可添加多个宝箱、多种材料、多种稀有度的鱼兑换券（如普通鱼兑换券×1 + 罕见鱼兑换券×1）；同一种类自动合并数量，签到面板逐项展示。' },
+      { kind: 'improvement', description: '人机参数面板精简，移除参数说明文字。' },
       { kind: 'fix', description: '修复奥术献祭达标后奖杯静默丢失：补齐缺失的「奥术研究员」奖杯定义，结算改为原子事务（奖杯全部发放成功后才记录结算，失败整体回滚、可重试），并一次性补发历史轮次丢失的奖杯；个人主页奖杯计数与事件页、实际属性加成统一为叠加口径。' },
       { kind: 'fix', description: '修复时区语义分裂导致的定时误触发：个人赛/公会赛不再在凌晨提前 8 小时激活，奥术献祭按 10:00/14:00 正常节奏运行；赛程显示与实际运行一致。' },
       { kind: 'fix', description: '修复首次传说/神话/奇异/奥秘钓获里程碑时间与封禁到期时间按本地时区写入产生的 8 小时偏差。' },
