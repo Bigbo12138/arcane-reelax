@@ -151,6 +151,15 @@ function chunkCap(rarity: string): number {
   return PURSUIT_CHUNK_CAP[rarity] ?? 100;
 }
 
+/** 人机只与真人交易：给定一批 owner，返回其中的人机账号集合（用于排除 bot×bot 成交）。 */
+async function botOwnerSet(ownerIds: string[]): Promise<Set<string>> {
+  if (!ownerIds.length) return new Set();
+  const rows = await db.select({ id: schema.players.id }).from(schema.players)
+    .innerJoin(schema.accounts, eq(schema.players.accountId, schema.accounts.id))
+    .where(and(inArray(schema.players.id, ownerIds), sql`LOWER(${schema.accounts.email}) LIKE '%@bot.reelax.local'`));
+  return new Set(rows.map((r) => r.id));
+}
+
 /** 市场买鱼：吃最便宜的活跃卖单，预算与数量都仿真人分批。 */
 async function buyNeededFishFromMarket(playerId: string, gold: number, fishId: string, rarity: string, need: number, rng: () => number): Promise<boolean> {
   const sells = await db.select().from(schema.marketOrders).where(and(
@@ -161,12 +170,16 @@ async function buyNeededFishFromMarket(playerId: string, gold: number, fishId: s
     sql`${schema.marketOrders.remainingQuantity} > 0`,
     sql`${schema.marketOrders.expiresAt} > NOW()`,
     sql`${schema.marketOrders.ownerId} <> ${playerId}`,
-  )).orderBy(asc(schema.marketOrders.limitUnitPrice)).limit(5);
+  )).orderBy(asc(schema.marketOrders.limitUnitPrice)).limit(15);
   if (!sells.length) return false;
+  // 只吃真人的卖单（人机之间不互相成交）
+  const botOwners = await botOwnerSet([...new Set(sells.map((o) => o.ownerId))]);
+  const playerSells = sells.filter((o) => !botOwners.has(o.ownerId));
+  if (!playerSells.length) return false;
   const budget = Math.floor(gold * PURSUIT_BUDGET_RATIO);
   const fishRow = (await db.select().from(schema.fish).where(eq(schema.fish.id, fishId)))[0];
   const priceCap = fishRow ? Math.max(1, Math.round(fishRow.sellPrice * getBotFishListingMultiplier(rarity) * 1.5)) : Infinity;
-  for (const order of sells) {
+  for (const order of playerSells) {
     const price = Number(order.limitUnitPrice);
     if (price > priceCap) continue;
     const qty = Math.min(need, Number(order.remainingQuantity), Math.floor(budget / Math.max(1, price)), chunkCap(rarity));
@@ -219,12 +232,16 @@ async function fillBarterForNeed(playerId: string, needFishId: string, needRarit
     sql`${schema.barterOffers.ownerId} <> ${playerId}`,
   ));
   if (!offers.length) return false;
+  // 只接真人的交换单（人机之间不互相成交）
+  const botOwners = await botOwnerSet([...new Set(offers.map((o) => o.ownerId))]);
+  const playerOffers = offers.filter((o) => !botOwners.has(o.ownerId));
+  if (!playerOffers.length) return false;
   const [inv, allItems] = await Promise.all([
     db.select().from(schema.playerInventoryFish).where(eq(schema.playerInventoryFish.playerId, playerId)),
-    db.select().from(schema.barterItems).where(inArray(schema.barterItems.barterOfferId, offers.map((o) => o.id))),
+    db.select().from(schema.barterItems).where(inArray(schema.barterItems.barterOfferId, playerOffers.map((o) => o.id))),
   ]);
   const heldByFish = new Map(inv.map((i) => [i.fishId, Number(i.quantity ?? 0)]));
-  for (const offer of offers) {
+  for (const offer of playerOffers) {
     const items = allItems.filter((i) => i.barterOfferId === offer.id);
     const offItem = items.find((i) => i.kind === 'offer' && i.fishId === needFishId && Number(i.remainingQuantity) > 0);
     if (!offItem) continue;

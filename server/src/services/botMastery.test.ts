@@ -98,4 +98,11 @@ describe('接线守护（源码级，防「定义了没调用」）', () => {
     expect(mastery).toContain('schema.barterTrades');
     expect(mastery).toContain('${schema.players.gold} >= ${total}');
   });
+  it('人机只与真人交易：买鱼/接交换单排除人机对手方，撮合禁止 bot×bot', () => {
+    expect(mastery).toContain('async function botOwnerSet');
+    expect(mastery).toContain('const playerSells = sells.filter((o) => !botOwners.has(o.ownerId))');
+    expect(mastery).toContain('const playerOffers = offers.filter((o) => !botOwners.has(o.ownerId))');
+    const marketSrc = readFileSync(new URL('../routes/market.ts', import.meta.url), 'utf8');
+    expect(marketSrc).toContain('!(botOwners.has(b.ownerId) && botOwners.has(candidate.ownerId))');
+  });
 });

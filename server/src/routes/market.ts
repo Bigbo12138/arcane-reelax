@@ -1276,9 +1276,18 @@ export async function matchFishBook(fishId: string): Promise<(typeof schema.mark
 
       let buy: typeof buys[number] | undefined;
       let sell: typeof sells[number] | undefined;
+      // 人机只与真人交易：禁止 bot×bot 撮合（防止人机左手倒右手刷量），官方回收不受限
+      const ownerIds = [...new Set([...buys, ...sells].map((o) => o.ownerId))];
+      const botOwnerRows = ownerIds.length
+        ? await tx.select({ id: schema.players.id }).from(schema.players)
+            .innerJoin(schema.accounts, eq(schema.players.accountId, schema.accounts.id))
+            .where(and(inArray(schema.players.id, ownerIds), sql`LOWER(${schema.accounts.email}) LIKE '%@bot.reelax.local'`))
+        : [];
+      const botOwners = new Set(botOwnerRows.map((r) => r.id));
       for (const b of buys) {
         if (officialPrice !== null && b.limitUnitPrice < officialPrice) break;
-        const s = sells.find((candidate) => candidate.ownerId !== b.ownerId && candidate.limitUnitPrice <= b.limitUnitPrice);
+        const s = sells.find((candidate) => candidate.ownerId !== b.ownerId && candidate.limitUnitPrice <= b.limitUnitPrice
+          && !(botOwners.has(b.ownerId) && botOwners.has(candidate.ownerId)));
         if (s) {
           buy = b;
           sell = s;
