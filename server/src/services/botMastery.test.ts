@@ -1,0 +1,101 @@
+import { readFileSync } from 'node:fs';
+import { describe, expect, it } from 'vitest';
+import { realMasteryFromProgress, PURSUIT_CHUNK_CAP, PURSUIT_BOTS_PER_TICK, BOT_MAX_BUY_ORDERS, BOT_MAX_BARTER_ORDERS } from './botMastery.js';
+import { getBotFishListingUnitPriceAnchored, MAX_BOT_ORDER_QUANTITY } from './botFishMarket.js';
+
+// 人机专精目标行为守护：
+// 1) 纯函数口径（真实专精重算 / 仿真人定价）
+// 2) 接线守护（tick 调用 / 留鱼 / 基线播种 / 售卖人性化），防止「定义了没调用」。
+
+describe('realMasteryFromProgress（真实专精重算，与 contributeMastery 同口径）', () => {
+  const targets = [
+    { id: 'b1_common_lv0', biomeId: 'b1', rarity: 'common', levelIndex: 0, xpBonusBasisPointsPerLevel: 50, directGoldBonusBasisPointsPerLevel: 50 },
+    { id: 'b1_common_lv1', biomeId: 'b1', rarity: 'common', levelIndex: 1, xpBonusBasisPointsPerLevel: 50, directGoldBonusBasisPointsPerLevel: 50 },
+    { id: 'b1_mythic_lv0', biomeId: 'b1', rarity: 'mythic', levelIndex: 0, xpBonusBasisPointsPerLevel: 100, directGoldBonusBasisPointsPerLevel: 100 },
+  ];
+  it('地图等级=9档完成数最小值，加成=已完成目标之和', () => {
+    const completed = new Map([['b1_common_lv0', 1], ['b1_common_lv1', 1], ['b1_mythic_lv0', 1]]);
+    const r = realMasteryFromProgress(targets as any, completed);
+    expect(r.masteryLevel).toBe(0); // 其余 7 档未完成 → 最小值 0
+    expect(r.xpBonusBasisPoints).toBe(200);
+    expect(r.directGoldBonusBasisPoints).toBe(200);
+  });
+  it('无进度全 0', () => {
+    const r = realMasteryFromProgress(targets as any, new Map());
+    expect(r).toEqual({ masteryLevel: 0, xpBonusBasisPoints: 0, directGoldBonusBasisPoints: 0 });
+  });
+});
+
+describe('getBotFishListingUnitPriceAnchored（仿真人定价：锚定近期成交 ±8% 抖动）', () => {
+  const fish = { rarity: 'rare', sellPrice: 100 };
+  it('有近期成交均价时以均价为锚，不直接用基础售价', () => {
+    const p = getBotFishListingUnitPriceAnchored(fish, 500, 1, () => 0.5);
+    expect(p).toBe(500); // jitter=1.0
+  });
+  it('样本不足回退 基础售价×稀有度倍率', () => {
+    const p = getBotFishListingUnitPriceAnchored(fish, null, 1, () => 0.5);
+    expect(p).toBe(190); // 100 × 1.9(rare)
+  });
+  it('抖动范围 ±8%，配置倍率生效', () => {
+    const lo = getBotFishListingUnitPriceAnchored(fish, 1000, 1, () => 0);
+    const hi = getBotFishListingUnitPriceAnchored(fish, 1000, 1, () => 1);
+    expect(lo).toBe(920);
+    expect(hi).toBe(1080);
+    expect(getBotFishListingUnitPriceAnchored(fish, 1000, 2, () => 0.5)).toBe(2000);
+  });
+});
+
+describe('行为常量（负载与仿真人约束）', () => {
+  it('每 tick 处理人机数受限，购买/交换单有上限，数量分档', () => {
+    expect(PURSUIT_BOTS_PER_TICK).toBeLessThanOrEqual(12);
+    expect(BOT_MAX_BUY_ORDERS).toBeLessThanOrEqual(10);
+    expect(BOT_MAX_BARTER_ORDERS).toBeLessThanOrEqual(5);
+    expect(PURSUIT_CHUNK_CAP.common).toBeGreaterThan(PURSUIT_CHUNK_CAP.arcane);
+    expect(MAX_BOT_ORDER_QUANTITY).toBeLessThanOrEqual(1000);
+  });
+});
+
+describe('接线守护（源码级，防「定义了没调用」）', () => {
+  const bots = readFileSync(new URL('./botSimulation.ts', import.meta.url), 'utf8');
+  const market = readFileSync(new URL('./botFishMarket.ts', import.meta.url), 'utf8');
+  const mastery = readFileSync(new URL('./botMastery.ts', import.meta.url), 'utf8');
+  const progression = readFileSync(new URL('../routes/progression.ts', import.meta.url), 'utf8');
+
+  it('bot tick 调用专精追求（与捐赠/碎片商店并列）', () => {
+    expect(bots).toContain('await runBotMasteryPursuit(botIds)');
+  });
+  it('钓鱼 tick 保留专精所需鱼，其余挂卖', () => {
+    expect(bots).toContain('const masteryNeeds = await loadBotMasteryNeeds(batchIds)');
+    expect(bots).toContain('const retained = Math.min(qty, masteryNeeds.get(info.playerId)?.get(fishId) ?? 0)');
+    expect(bots).toContain('const toList = qty - retained');
+    expect(bots).toContain('quantity: sql`${schema.playerInventoryFish.quantity} + ${retained}`');
+  });
+  it('当前地图专精：无进度先播种基线，有进度按真实重算（不再合成覆盖）', () => {
+    expect(bots).toContain('await seedBotMasteryBaseline(p.id, b.id, masteryLevel)');
+    expect(bots).toContain('realMasteryFromProgress(bt, completed)');
+    expect(bots).toContain('if (b.id === p.currentBiomeId)');
+  });
+  it('contributeMastery 已导出供人机复用', () => {
+    expect(progression).toContain('export async function contributeMastery');
+  });
+  it('专精追求覆盖四种获取行为：市场买鱼/接交换单/挂交换单/挂求购单', () => {
+    expect(mastery).toContain('buyNeededFishFromMarket');
+    expect(mastery).toContain('fillBarterForNeed');
+    expect(mastery).toContain('postBarterOrder');
+    expect(mastery).toContain('postBuyOrder');
+    expect(mastery).toContain('contributeMastery(playerId, target.id');
+  });
+  it('售卖人性化：锚定价 + 单量上限 + 挂单数上限 + 溢出留包', () => {
+    expect(market).toContain('getBotFishListingUnitPriceAnchored(fish, recentAvg, pickMarketSellMultiplier(botCfg))');
+    expect(market).toContain('Math.min(quantity, MAX_BOT_ORDER_QUANTITY)');
+    expect(market).toContain('activeOrderCount < MARKET_CONFIG.maxActiveOrdersPerPlayer');
+    expect(market).toContain('retainFishInInventory(entry.sellerId, fishId, retained)');
+  });
+  it('买鱼/接单镜像玩家不变量：行锁/余额守卫/条件扣减/成交记录', () => {
+    expect(mastery).toContain(".for('update')");
+    expect(mastery).toContain('pg_advisory_xact_lock');
+    expect(mastery).toContain('schema.marketTrades');
+    expect(mastery).toContain('schema.barterTrades');
+    expect(mastery).toContain('${schema.players.gold} >= ${total}');
+  });
+});

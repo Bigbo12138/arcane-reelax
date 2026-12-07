@@ -1,4 +1,4 @@
-import { and, asc, eq, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, sql } from 'drizzle-orm';
 import { db } from '../db/client.js';
 import * as schema from '../db/schema.js';
 import { MARKET_CONFIG } from '../constants.js';
@@ -35,6 +35,47 @@ export function getBotFishListingUnitPrice(
   return Math.max(1, Math.round(fish.sellPrice * getBotFishListingMultiplier(fish.rarity) * mult));
 }
 
+/** 单个 bot 卖单的数量上限：仿真人分批挂单，不堆巨墙单 */
+export const MAX_BOT_ORDER_QUANTITY = 300;
+
+/**
+ * 仿真人定价：优先锚定近期真实成交均价（样本不足回退基础售价×稀有度倍率），
+ * 叠加配置倍率与 ±8% 随机抖动——价格围绕真实行情小幅波动，而非固定倍率巨幅随机。
+ */
+export function getBotFishListingUnitPriceAnchored(
+  fish: { rarity: string; sellPrice: number },
+  recentAvgPrice: number | null,
+  marketSellMultiplier = 1,
+  rng: () => number = Math.random,
+): number {
+  const anchor = Number.isFinite(recentAvgPrice as number) && (recentAvgPrice as number) > 0
+    ? (recentAvgPrice as number)
+    : fish.sellPrice * getBotFishListingMultiplier(fish.rarity);
+  const mult = Number.isFinite(marketSellMultiplier) && marketSellMultiplier > 0 ? marketSellMultiplier : 1;
+  const jitter = 0.92 + Math.min(1, Math.max(0, rng())) * 0.16;
+  return Math.max(1, Math.round(anchor * mult * jitter));
+}
+
+async function recentTradeAvgPrice(fishId: string): Promise<number | null> {
+  const trades = await db.select({ unitPrice: schema.marketTrades.unitPrice })
+    .from(schema.marketTrades)
+    .where(eq(schema.marketTrades.fishId, fishId))
+    .orderBy(desc(schema.marketTrades.createdAt))
+    .limit(20);
+  if (trades.length < 3) return null;
+  const sum = trades.reduce((s, t) => s + Number(t.unitPrice ?? 0), 0);
+  return sum / trades.length;
+}
+
+async function retainFishInInventory(playerId: string, fishId: string, quantity: number): Promise<void> {
+  if (quantity <= 0) return;
+  await db.insert(schema.playerInventoryFish).values({ playerId, fishId, quantity, totalCaught: 0, lastCaughtAt: new Date() })
+    .onConflictDoUpdate({
+      target: [schema.playerInventoryFish.playerId, schema.playerInventoryFish.fishId],
+      set: { quantity: sql`${schema.playerInventoryFish.quantity} + ${quantity}` },
+    });
+}
+
 /**
  * Consolidates newly caught bot fish into at most one active bot sell order per (fishId, unitPrice),
  * then runs matchFishBook(fishId) so resting player buy orders can fill immediately.
@@ -53,58 +94,79 @@ export async function listBotCaughtFishOnMarket(
     const fish = fishById.get(fishId);
     if (!fish || !Number.isFinite(fish.sellPrice) || fish.sellPrice <= 0) continue;
 
-    const unitPrice = getBotFishListingUnitPrice(fish, pickMarketSellMultiplier(botCfg));
+    const recentAvg = await recentTradeAvgPrice(fishId);
+    const unitPrice = getBotFishListingUnitPriceAnchored(fish, recentAvg, pickMarketSellMultiplier(botCfg));
     const now = new Date();
     const expiresAt = new Date(now.getTime() + MARKET_CONFIG.orderDurationSeconds * 1000);
 
     try {
-      await db.transaction(async (tx) => {
-        await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${'market:fish:' + fishId})::bigint)`);
+      // 仿真人挂单上限：活跃单已满则这批鱼留包不挂
+      const activeOrderCount = (await db.select({ id: schema.marketOrders.id }).from(schema.marketOrders).where(and(
+        eq(schema.marketOrders.ownerId, entry.sellerId),
+        eq(schema.marketOrders.status, 'active'),
+      ))).length;
+      let listed = 0;
+      if (activeOrderCount < MARKET_CONFIG.maxActiveOrdersPerPlayer) {
+        await db.transaction(async (tx) => {
+          await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${'market:fish:' + fishId})::bigint)`);
 
-        const existing = (await tx
-          .select({ id: schema.marketOrders.id })
-          .from(schema.marketOrders)
-          .innerJoin(schema.players, eq(schema.marketOrders.ownerId, schema.players.id))
-          .innerJoin(schema.accounts, eq(schema.players.accountId, schema.accounts.id))
-          .where(and(
-            eq(schema.marketOrders.assetType, 'fish'),
-            eq(schema.marketOrders.fishId, fishId),
-            eq(schema.marketOrders.side, 'sell'),
-            eq(schema.marketOrders.status, 'active'),
-            eq(schema.marketOrders.limitUnitPrice, unitPrice),
-            sql`LOWER(${schema.accounts.email}) LIKE '%@bot.reelax.local'`,
-          ))
-          .orderBy(asc(schema.marketOrders.createdAt))
-          .limit(1))[0];
+          const existing = (await tx
+            .select({ id: schema.marketOrders.id, remainingQuantity: schema.marketOrders.remainingQuantity })
+            .from(schema.marketOrders)
+            .innerJoin(schema.players, eq(schema.marketOrders.ownerId, schema.players.id))
+            .innerJoin(schema.accounts, eq(schema.players.accountId, schema.accounts.id))
+            .where(and(
+              eq(schema.marketOrders.assetType, 'fish'),
+              eq(schema.marketOrders.fishId, fishId),
+              eq(schema.marketOrders.side, 'sell'),
+              eq(schema.marketOrders.status, 'active'),
+              eq(schema.marketOrders.limitUnitPrice, unitPrice),
+              sql`LOWER(${schema.accounts.email}) LIKE '%@bot.reelax.local'`,
+              sql`${schema.marketOrders.remainingQuantity} < ${MAX_BOT_ORDER_QUANTITY}`,
+            ))
+            .orderBy(asc(schema.marketOrders.createdAt))
+            .limit(1))[0];
 
-        if (existing) {
-          await tx.update(schema.marketOrders).set({
-            initialQuantity: sql`${schema.marketOrders.initialQuantity} + ${quantity}`,
-            remainingQuantity: sql`${schema.marketOrders.remainingQuantity} + ${quantity}`,
-            updatedAt: now,
-            expiresAt,
-          }).where(eq(schema.marketOrders.id, existing.id));
-        } else {
-          await tx.insert(schema.marketOrders).values({
-            ownerId: entry.sellerId,
-            assetType: 'fish',
-            side: 'sell',
-            status: 'active',
-            limitUnitPrice: unitPrice,
-            initialQuantity: quantity,
-            remainingQuantity: quantity,
-            feeBasisPoints: MARKET_CONFIG.sellerFeeBasisPoints,
-            fishId,
-            createdAt: now,
-            updatedAt: now,
-            expiresAt,
-          });
-        }
-      });
-
-      await matchFishBook(fishId);
-      listedSpecies += 1;
-      listedQuantity += quantity;
+          if (existing) {
+            const room = Math.max(0, MAX_BOT_ORDER_QUANTITY - Number(existing.remainingQuantity));
+            const add = Math.min(quantity, room);
+            if (add > 0) {
+              await tx.update(schema.marketOrders).set({
+                initialQuantity: sql`${schema.marketOrders.initialQuantity} + ${add}`,
+                remainingQuantity: sql`${schema.marketOrders.remainingQuantity} + ${add}`,
+                updatedAt: now,
+                expiresAt,
+              }).where(eq(schema.marketOrders.id, existing.id));
+              listed += add;
+            }
+          } else {
+            const chunk = Math.min(quantity, MAX_BOT_ORDER_QUANTITY);
+            await tx.insert(schema.marketOrders).values({
+              ownerId: entry.sellerId,
+              assetType: 'fish',
+              side: 'sell',
+              status: 'active',
+              limitUnitPrice: unitPrice,
+              initialQuantity: chunk,
+              remainingQuantity: chunk,
+              feeBasisPoints: MARKET_CONFIG.sellerFeeBasisPoints,
+              fishId,
+              createdAt: now,
+              updatedAt: now,
+              expiresAt,
+            });
+            listed += chunk;
+          }
+        });
+        await matchFishBook(fishId);
+      }
+      // 挂不下的（单量上限/挂单数上限）留进背包，仿真人「包满了先留着」
+      const retained = quantity - listed;
+      if (retained > 0) await retainFishInInventory(entry.sellerId, fishId, retained);
+      if (listed > 0) {
+        listedSpecies += 1;
+        listedQuantity += listed;
+      }
     } catch (err) {
       console.error('[bot] market fish listing error', fishId, err);
     }

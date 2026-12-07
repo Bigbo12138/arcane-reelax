@@ -13,6 +13,7 @@ import { loadBotConfig, updateBotConfig } from './botConfig.js';
 import { runBotSacrificeDonations } from './botSacrifice.js';
 import { runBotFragmentShopPurchases } from './botFragmentShop.js';
 import { broadcastRareCatchTx } from './rareCatchBroadcast.js';
+import { runBotMasteryPursuit, loadBotMasteryNeeds, seedBotMasteryBaseline, realMasteryFromProgress } from './botMastery.js';
 
 const MAX_PLAYER_LEVEL = 20_000;
 const BOT_EMAIL_DOMAIN = '@bot.reelax.local';
@@ -527,6 +528,25 @@ async function syncBotPopulation(initialBootstrap = false, difficulty = 1): Prom
   const biomeInserts: Array<typeof schema.playerBiomes.$inferInsert> = [];
   const biomesToRelock: Array<{ playerId: string; biomeId: string }> = [];
   const rodInserts: Array<typeof schema.playerRods.$inferInsert> = [];
+  // 专精真实进度：当前地图一旦有真实贡献（或已播种基线），按真实进度重算，不再被合成值覆盖
+  const [allMasteryTargets, botMasteryProgress] = await Promise.all([
+    db.select().from(schema.masteryTargets),
+    allBotPlayerIds.length
+      ? db.select().from(schema.playerMasteryProgress).where(inArray(schema.playerMasteryProgress.playerId, allBotPlayerIds))
+      : Promise.resolve([] as Array<typeof schema.playerMasteryProgress.$inferSelect>),
+  ]);
+  const targetsByBiome = new Map<string, typeof allMasteryTargets>();
+  for (const t of allMasteryTargets) {
+    const arr = targetsByBiome.get(t.biomeId) ?? [];
+    arr.push(t);
+    targetsByBiome.set(t.biomeId, arr);
+  }
+  const progressByBot = new Map<string, Map<string, number>>();
+  for (const row of botMasteryProgress) {
+    let m = progressByBot.get(row.playerId);
+    if (!m) { m = new Map(); progressByBot.set(row.playerId, m); }
+    m.set(row.targetId, Number(row.completedLevel ?? 0));
+  }
   for (const [, info] of botMap) {
     const p = botPlayerById.get(info.playerId);
     if (!p) continue;
@@ -539,13 +559,26 @@ async function syncBotPopulation(initialBootstrap = false, difficulty = 1): Prom
     const masteryLevel = Math.min(5, Math.floor(p.level / 500));
     const masteryBp = masteryLevel * 600;
     for (const b of allowedBiomes) {
+      let mLv = masteryLevel, mXp = masteryBp, mGold = masteryBp;
+      if (b.id === p.currentBiomeId) {
+        const bt = targetsByBiome.get(b.id) ?? [];
+        const completed = progressByBot.get(p.id) ?? new Map<string, number>();
+        const hasProgress = bt.some((t) => completed.has(t.id));
+        if (!hasProgress) {
+          // 首次：把合成等级播种为已完成基线，此后真实贡献在其上累加（属性不倒退）
+          await seedBotMasteryBaseline(p.id, b.id, masteryLevel);
+        } else {
+          const real = realMasteryFromProgress(bt, completed);
+          mLv = real.masteryLevel; mXp = real.xpBonusBasisPoints; mGold = real.directGoldBonusBasisPoints;
+        }
+      }
       biomeInserts.push({
         playerId: p.id,
         biomeId: b.id,
         isUnlocked: true,
-        masteryLevel,
-        xpBonusBasisPoints: masteryBp,
-        directGoldBonusBasisPoints: masteryBp,
+        masteryLevel: mLv,
+        xpBonusBasisPoints: mXp,
+        directGoldBonusBasisPoints: mGold,
       });
     }
     const prevUnlocked = existingUnlockedByBot.get(p.id);
@@ -893,6 +926,8 @@ async function simulateBotFishingTick(botMap: Map<string, BotRuntimeEntry>) {
   const tickFishToList = new Map<string, { quantity: number; sellerId: string }>();
   const weatherCache = new Map<string, any>();
   const castsToRoll = isTournamentActive ? CASTS_PER_TOURNAMENT_TICK : CASTS_PER_NORMAL_CYCLE;
+  // 专精需求：钓到的目标鱼保留进库存（供专精贡献），其余照旧挂卖——仿真人「留需要的、卖多余的」
+  const masteryNeeds = await loadBotMasteryNeeds(batchIds);
 
   for (const info of batch) {
     if (!isTournamentActive && Math.random() > info.spec.activityRate) continue;
@@ -1040,16 +1075,18 @@ async function simulateBotFishingTick(botMap: Map<string, BotRuntimeEntry>) {
         }).where(eq(schema.players.id, info.playerId));
 
         for (const [fishId, qty] of fishAgg) {
+          const retained = Math.min(qty, masteryNeeds.get(info.playerId)?.get(fishId) ?? 0);
           await tx.insert(schema.playerInventoryFish).values({
             playerId: info.playerId,
             fishId,
-            quantity: 0,
+            quantity: retained,
             totalCaught: qty,
             firstCaughtAt: now,
             lastCaughtAt: now,
           }).onConflictDoUpdate({
             target: [schema.playerInventoryFish.playerId, schema.playerInventoryFish.fishId],
             set: {
+              quantity: sql`${schema.playerInventoryFish.quantity} + ${retained}`,
               totalCaught: sql`${schema.playerInventoryFish.totalCaught} + ${qty}`,
               lastCaughtAt: now,
             },
@@ -1232,12 +1269,14 @@ async function simulateBotFishingTick(botMap: Map<string, BotRuntimeEntry>) {
         }
       });
       for (const [fishId, qty] of fishAgg) {
-        if (qty <= 0) continue;
+        const retained = Math.min(qty, masteryNeeds.get(info.playerId)?.get(fishId) ?? 0);
+        const toList = qty - retained;
+        if (toList <= 0) continue;
         const prev = tickFishToList.get(fishId);
         if (prev) {
-          prev.quantity += qty;
+          prev.quantity += toList;
         } else {
-          tickFishToList.set(fishId, { quantity: qty, sellerId: info.playerId });
+          tickFishToList.set(fishId, { quantity: toList, sellerId: info.playerId });
         }
       }
     } catch (err) {
@@ -1298,6 +1337,7 @@ export async function runBotBootstrapAndTick(forceGrowthSync = false) {
       const botIds = [...cachedBots.values()].map((b) => b.playerId);
       await runBotSacrificeDonations(botIds);
       await runBotFragmentShopPurchases(botIds);
+      await runBotMasteryPursuit(botIds);
       lastTickAtIso = new Date().toISOString();
     }
   } catch (err) {
