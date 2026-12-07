@@ -464,7 +464,7 @@ export async function registerContentRoutes(app: FastifyInstance) {
     releasedAt: '2026-12-07',
     changes: [
       { kind: 'feature', description: '人机新增专精目标行为：保留推进地图专精所需的鱼，并通过市场购买、接交换单、自挂交换单或求购单补齐缺口，专精进度真实累计；人机只与真人交易，不会互相成交刷量。' },
-      { kind: 'improvement', description: '人机市场售卖更贴近真人：挂单价锚定近期真实成交均价并小幅波动，分批挂单不再堆巨量单，挂单数达到上限时鱼获留包。' },
+      { kind: 'improvement', description: '人机市场售卖更贴近真人：挂单价围绕玩家最低要价与近期成交均价竞争（有低有高、不系统性压价），奇异/奥秘卖价不低于官方回收价；分批挂单不再堆巨量单，挂单数达到上限时鱼获留包。' },
       { kind: 'feature', description: '后台人机管理新增「人机货币管理」：可对全部人机批量设定或增加金币/遗物/奥秘碎片（增加可为负数，结果不会低于 0），并显示当前人机货币合计。' },
       { kind: 'feature', description: '每日签到奖励配置支持同类型多项：同一天可添加多个宝箱、多种材料、多种稀有度的鱼兑换券（如普通鱼兑换券×1 + 罕见鱼兑换券×1）；同一种类自动合并数量，签到面板逐项展示。' },
       { kind: 'improvement', description: '人机参数面板精简，移除参数说明文字。' },

@@ -4,6 +4,7 @@ import * as schema from '../db/schema.js';
 import { MARKET_CONFIG } from '../constants.js';
 import { matchFishBook } from '../routes/market.js';
 import { loadBotConfig, pickMarketSellMultiplier } from './botConfig.js';
+import { getOfficialFishBuybackPrice } from './officialFishBuyback.js';
 
 export const BOT_EMAIL_SUFFIX = '@bot.reelax.local';
 
@@ -39,21 +40,48 @@ export function getBotFishListingUnitPrice(
 export const MAX_BOT_ORDER_QUANTITY = 300;
 
 /**
- * 仿真人定价：优先锚定近期真实成交均价（样本不足回退基础售价×稀有度倍率），
- * 叠加配置倍率与 ±8% 随机抖动——价格围绕真实行情小幅波动，而非固定倍率巨幅随机。
+ * 仿真人定价：
+ * - 锚点 = max(近期真实成交均价, 玩家最低卖价×0.92)——围绕玩家要价竞争，有低有高，
+ *   不系统性压价（避免无限供给把人机卖价螺旋压到地板、玩家挂单永远卖不掉）；
+ * - 样本不足回退 基础售价×稀有度倍率；叠加配置倍率与 ±8% 抖动；
+ * - 官方回收兜底：奇异/奥秘卖价绝不低于官方回收价（杜绝「买人机鱼→卖官方」套利）。
  */
 export function getBotFishListingUnitPriceAnchored(
   fish: { rarity: string; sellPrice: number },
   recentAvgPrice: number | null,
   marketSellMultiplier = 1,
   rng: () => number = Math.random,
+  playerAsk: number | null = null,
+  buybackFloor: number | null = null,
 ): number {
-  const anchor = Number.isFinite(recentAvgPrice as number) && (recentAvgPrice as number) > 0
+  const baseAnchor = Number.isFinite(recentAvgPrice as number) && (recentAvgPrice as number) > 0
     ? (recentAvgPrice as number)
     : fish.sellPrice * getBotFishListingMultiplier(fish.rarity);
+  const askAnchor = Number.isFinite(playerAsk as number) && (playerAsk as number) > 0
+    ? (playerAsk as number) * 0.92
+    : 0;
+  const anchor = Math.max(baseAnchor, askAnchor);
   const mult = Number.isFinite(marketSellMultiplier) && marketSellMultiplier > 0 ? marketSellMultiplier : 1;
   const jitter = 0.92 + Math.min(1, Math.max(0, rng())) * 0.16;
-  return Math.max(1, Math.round(anchor * mult * jitter));
+  const floor = Number.isFinite(buybackFloor as number) && (buybackFloor as number) > 0 ? (buybackFloor as number) : 0;
+  return Math.max(1, floor, Math.round(anchor * mult * jitter));
+}
+
+/** 当前玩家（非人机）最低卖价；没有玩家挂单返回 null。 */
+async function cheapestPlayerAsk(fishId: string): Promise<number | null> {
+  const rows = await db.select({ price: schema.marketOrders.limitUnitPrice })
+    .from(schema.marketOrders)
+    .where(and(
+      eq(schema.marketOrders.assetType, 'fish'),
+      eq(schema.marketOrders.fishId, fishId),
+      eq(schema.marketOrders.side, 'sell'),
+      eq(schema.marketOrders.status, 'active'),
+      sql`${schema.marketOrders.remainingQuantity} > 0`,
+      sql`NOT EXISTS (SELECT 1 FROM players p JOIN accounts a ON p.account_id = a.id WHERE p.id = ${schema.marketOrders.ownerId} AND LOWER(a.email) LIKE '%@bot.reelax.local')`,
+    ))
+    .orderBy(asc(schema.marketOrders.limitUnitPrice))
+    .limit(1);
+  return rows.length ? Number(rows[0].price) : null;
 }
 
 async function recentTradeAvgPrice(fishId: string): Promise<number | null> {
@@ -95,7 +123,9 @@ export async function listBotCaughtFishOnMarket(
     if (!fish || !Number.isFinite(fish.sellPrice) || fish.sellPrice <= 0) continue;
 
     const recentAvg = await recentTradeAvgPrice(fishId);
-    const unitPrice = getBotFishListingUnitPriceAnchored(fish, recentAvg, pickMarketSellMultiplier(botCfg));
+    const playerAsk = await cheapestPlayerAsk(fishId);
+    const buybackFloor = getOfficialFishBuybackPrice(fish);
+    const unitPrice = getBotFishListingUnitPriceAnchored(fish, recentAvg, pickMarketSellMultiplier(botCfg), Math.random, playerAsk, buybackFloor);
     const now = new Date();
     const expiresAt = new Date(now.getTime() + MARKET_CONFIG.orderDurationSeconds * 1000);
 

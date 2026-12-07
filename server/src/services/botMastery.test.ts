@@ -43,6 +43,20 @@ describe('getBotFishListingUnitPriceAnchored（仿真人定价：锚定近期成
     expect(hi).toBe(1080);
     expect(getBotFishListingUnitPriceAnchored(fish, 1000, 2, () => 0.5)).toBe(2000);
   });
+  it('有玩家卖单时围绕玩家最低要价竞争（不系统性压价）', () => {
+    // 近期均价 100，但玩家最低要价 1000 → 锚点取 1000×0.92=920
+    const p = getBotFishListingUnitPriceAnchored(fish, 100, 1, () => 0.5, 1000, null);
+    expect(p).toBe(920);
+    // 抖动可高于玩家要价（920×1.08=993.6→994 仍低于 1000；rng=1 时 994）
+    const hi = getBotFishListingUnitPriceAnchored(fish, 100, 1, () => 1, 1000, null);
+    expect(hi).toBeGreaterThan(920);
+  });
+  it('奇异/奥秘卖价绝不低于官方回收价（杜绝买人机鱼→卖官方套利）', () => {
+    const arcane = { rarity: 'arcane', sellPrice: 1000 }; // 回收价 3000
+    // 即使近期均价很低、抖动最低、配置倍率压价，也被回收价兜底
+    expect(getBotFishListingUnitPriceAnchored(arcane, 100, 0.1, () => 0, null, 3000)).toBe(3000);
+    expect(getBotFishListingUnitPriceAnchored(arcane, null, 1, () => 0, null, 3000)).toBe(3000);
+  });
 });
 
 describe('行为常量（负载与仿真人约束）', () => {
@@ -85,8 +99,10 @@ describe('接线守护（源码级，防「定义了没调用」）', () => {
     expect(mastery).toContain('postBuyOrder');
     expect(mastery).toContain('contributeMastery(playerId, target.id');
   });
-  it('售卖人性化：锚定价 + 单量上限 + 挂单数上限 + 溢出留包', () => {
-    expect(market).toContain('getBotFishListingUnitPriceAnchored(fish, recentAvg, pickMarketSellMultiplier(botCfg))');
+  it('售卖人性化：锚定价（玩家要价+回收兜底）+ 单量上限 + 挂单数上限 + 溢出留包', () => {
+    expect(market).toContain('getBotFishListingUnitPriceAnchored(fish, recentAvg, pickMarketSellMultiplier(botCfg), Math.random, playerAsk, buybackFloor)');
+    expect(market).toContain('const playerAsk = await cheapestPlayerAsk(fishId)');
+    expect(market).toContain('const buybackFloor = getOfficialFishBuybackPrice(fish)');
     expect(market).toContain('Math.min(quantity, MAX_BOT_ORDER_QUANTITY)');
     expect(market).toContain('activeOrderCount < MARKET_CONFIG.maxActiveOrdersPerPlayer');
     expect(market).toContain('retainFishInInventory(entry.sellerId, fishId, retained)');
