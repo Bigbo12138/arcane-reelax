@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
-import { realMasteryFromProgress, PURSUIT_CHUNK_CAP, PURSUIT_BOTS_PER_TICK, BOT_MAX_BUY_ORDERS, BOT_MAX_BARTER_ORDERS } from './botMastery.js';
+import { realMasteryFromProgress, PURSUIT_CHUNK_CAP, PURSUIT_BOTS_PER_TICK, BOT_MAX_BUY_ORDERS, BOT_MAX_BARTER_ORDERS, isPursuitCoolingDown, startPursuitCooldown, PURSUIT_SKIP_PROBABILITY, PURSUIT_COOLDOWN_MIN_MS, PURSUIT_COOLDOWN_MAX_MS } from './botMastery.js';
 import { getBotFishListingUnitPriceAnchored, MAX_BOT_ORDER_QUANTITY } from './botFishMarket.js';
 
 // 人机专精目标行为守护：
@@ -67,6 +67,35 @@ describe('行为常量（负载与仿真人约束）', () => {
     expect(PURSUIT_CHUNK_CAP.common).toBeGreaterThan(PURSUIT_CHUNK_CAP.arcane);
     expect(MAX_BOT_ORDER_QUANTITY).toBeLessThanOrEqual(1000);
   });
+  it('犹豫参数合理：跳过概率 (0,1)，冷却 5~25 分钟', () => {
+    expect(PURSUIT_SKIP_PROBABILITY).toBeGreaterThan(0);
+    expect(PURSUIT_SKIP_PROBABILITY).toBeLessThan(1);
+    expect(PURSUIT_COOLDOWN_MIN_MS).toBe(5 * 60_000);
+    expect(PURSUIT_COOLDOWN_MAX_MS).toBe(25 * 60_000);
+  });
+});
+
+describe('仿真人犹豫冷却（纯内存，无定时任务）', () => {
+  it('未出手不冷却；出手后冷却期内拒绝行动，到期自动解除', () => {
+    const id = 'test-bot-cooldown';
+    const t0 = 1_000_000_000_000;
+    expect(isPursuitCoolingDown(id, t0)).toBe(false);
+    startPursuitCooldown(id, () => 0.5, t0); // 冷却 15 分钟
+    expect(isPursuitCoolingDown(id, t0 + 60_000)).toBe(true);
+    expect(isPursuitCoolingDown(id, t0 + 14 * 60_000)).toBe(true);
+    expect(isPursuitCoolingDown(id, t0 + 15 * 60_000)).toBe(false);
+    expect(isPursuitCoolingDown(id, t0 + 16 * 60_000)).toBe(false);
+  });
+  it('冷却时长随机（rng 决定落在 5~25 分钟区间）', () => {
+    const id = 'test-bot-cooldown-range';
+    const t0 = 2_000_000_000_000;
+    startPursuitCooldown(id, () => 0, t0);
+    expect(isPursuitCoolingDown(id, t0 + PURSUIT_COOLDOWN_MIN_MS - 1)).toBe(true);
+    expect(isPursuitCoolingDown(id, t0 + PURSUIT_COOLDOWN_MIN_MS)).toBe(false);
+    startPursuitCooldown(id, () => 1, t0);
+    expect(isPursuitCoolingDown(id, t0 + PURSUIT_COOLDOWN_MAX_MS - 1)).toBe(true);
+    expect(isPursuitCoolingDown(id, t0 + PURSUIT_COOLDOWN_MAX_MS)).toBe(false);
+  });
 });
 
 describe('接线守护（源码级，防「定义了没调用」）', () => {
@@ -77,6 +106,11 @@ describe('接线守护（源码级，防「定义了没调用」）', () => {
 
   it('bot tick 调用专精追求（与捐赠/碎片商店并列）', () => {
     expect(bots).toContain('await runBotMasteryPursuit(botIds)');
+  });
+  it('抽选排除冷却期 bot，被抽中随机跳过，出手后进入冷却', () => {
+    expect(mastery).toContain('botPlayerIds.filter((id) => !isPursuitCoolingDown(id))');
+    expect(mastery).toContain('if (rng() < PURSUIT_SKIP_PROBABILITY) continue');
+    expect((mastery.match(/startPursuitCooldown\(playerId, rng\)/g) ?? []).length).toBe(2);
   });
   it('钓鱼 tick 保留专精所需鱼，其余挂卖', () => {
     expect(bots).toContain('const masteryNeeds = await loadBotMasteryNeeds(batchIds)');

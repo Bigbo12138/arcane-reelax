@@ -25,6 +25,25 @@ export const BOT_MAX_BARTER_ORDERS = 3;
 /** 购买预算占金币比例上限 */
 export const PURSUIT_BUDGET_RATIO = 0.1;
 
+/** 仿真人犹豫：被抽中也有概率「看了没买」；出手后进入不规则冷却（分钟） */
+export const PURSUIT_SKIP_PROBABILITY = 0.25;
+export const PURSUIT_COOLDOWN_MIN_MS = 5 * 60_000;
+export const PURSUIT_COOLDOWN_MAX_MS = 25 * 60_000;
+const pursuitCooldownUntil = new Map<string, number>();
+
+/** 冷却期内的 bot 不参与本轮抽选（纯内存，进程重启自然重置，无持久化/无定时任务）。 */
+export function isPursuitCoolingDown(playerId: string, nowMs: number = Date.now()): boolean {
+  const until = pursuitCooldownUntil.get(playerId);
+  if (until === undefined) return false;
+  if (nowMs >= until) { pursuitCooldownUntil.delete(playerId); return false; }
+  return true;
+}
+
+export function startPursuitCooldown(playerId: string, rng: () => number, nowMs: number = Date.now()): void {
+  const span = PURSUIT_COOLDOWN_MAX_MS - PURSUIT_COOLDOWN_MIN_MS;
+  pursuitCooldownUntil.set(playerId, nowMs + PURSUIT_COOLDOWN_MIN_MS + Math.floor(rng() * span));
+}
+
 export interface BotMasteryNeed {
   biomeId: string;
   rarity: string;
@@ -367,9 +386,12 @@ export async function runBotMasteryPursuit(botPlayerIds: string[], rng: () => nu
   let acted = 0, contributed = 0;
   if (!botPlayerIds.length) return { acted, contributed };
   const picked: string[] = [];
-  const pool = [...botPlayerIds];
+  const pool = botPlayerIds.filter((id) => !isPursuitCoolingDown(id));
   for (let i = 0; i < PURSUIT_BOTS_PER_TICK && pool.length; i++) {
-    picked.push(pool.splice(Math.floor(rng() * pool.length), 1)[0]!);
+    const id = pool.splice(Math.floor(rng() * pool.length), 1)[0]!;
+    // 仿真人犹豫：被抽中也可能「看了没买」
+    if (rng() < PURSUIT_SKIP_PROBABILITY) continue;
+    picked.push(id);
   }
   const needs = await loadBotMasteryNeeds(picked);
   for (const playerId of picked) {
@@ -395,7 +417,7 @@ export async function runBotMasteryPursuit(botPlayerIds: string[], rng: () => nu
           // 目标已完成 / 领先 3 级等待 / 库存不足等：跳过贡献，继续尝试获取
         }
       }
-      if (need <= 0) { acted++; continue; }
+      if (need <= 0) { acted++; startPursuitCooldown(playerId, rng); continue; }
       const rarity = target.rarity;
       const gold = Number(player.gold ?? 0);
       const roll = rng();
@@ -407,7 +429,7 @@ export async function runBotMasteryPursuit(botPlayerIds: string[], rng: () => nu
       ];
       const order = roll < 0.45 ? [0, 1, 2, 3] : roll < 0.7 ? [1, 0, 2, 3] : roll < 0.85 ? [2, 1, 0, 3] : [3, 0, 1, 2];
       for (const idx of order) {
-        if (await actions[idx]()) { acted++; break; }
+        if (await actions[idx]()) { acted++; startPursuitCooldown(playerId, rng); break; }
       }
     }
   }
