@@ -74,3 +74,38 @@ if(!multiChest||!multiItem||!multiVoucher){
   console.error('check-in reward renderer must map chests/items/fishVouchers arrays (multi-entry support)');
   process.exit(1);
 }
+
+// 守护：后台「发布公告」表单布局。admin-main.tsx 导入顺序是 pages-more.css → admin.css，
+// 同优先级规则后者胜：admin.css 的 .admin-form-card{display:flex} 会覆盖单类
+// .admin-form-inline{display:grid}，grid-template-columns 被丢弃而 align-items:end
+// 残留为 flex 交叉轴对齐——公告表单字段全部靠右（v0.30.4 二次修复）。因此：
+// (1) grid 布局必须用双类 .admin-form-card.admin-form-inline（specificity 更高，与导入顺序解耦）；
+// (2) ≤900px 的 media query 必须同步用双类设置 1fr，否则窄屏折单列不生效；
+// (3) admin.css 不得定义 .admin-form-inline，其 .admin-form-card 块不得含 align-items。
+const adminCss=fs.readFileSync(path.join(root,'web/src/pages/admin.css'),'utf8');
+const pagesMoreCss=fs.readFileSync(path.join(root,'web/src/pages/pages-more.css'),'utf8');
+const inlineDupInAdmin=/\.admin-form-inline\s*\{/.test(adminCss);
+const inlineGridDoubleClass=pagesMoreCss.includes('.admin-form-card.admin-form-inline { display: grid; grid-template-columns: 220px minmax(0, 1fr) 120px auto; align-items: end; }');
+const inlineSingleClassGrid=/(?<![\w.])\.admin-form-inline\s*\{[^}]*display:\s*grid/.test(pagesMoreCss);
+const inlineNarrowDoubleClass=pagesMoreCss.includes('.admin-form-card.admin-form-inline { grid-template-columns: 1fr; }');
+const formCardBlock=(adminCss.match(/\.admin-form-card\s*\{([^}]*)\}/)||[])[1]||'';
+const formCardAlignPollution=formCardBlock.includes('align-items');
+console.log({adminFormInlineGuard:{duplicateDefinitionInAdminCss:inlineDupInAdmin,doubleClassGridInPagesMore:inlineGridDoubleClass,singleClassGridBanned:inlineSingleClassGrid,narrowDoubleClassInMediaQuery:inlineNarrowDoubleClass,formCardAlignPollutionInAdminCss:formCardAlignPollution}});
+if(inlineDupInAdmin||!inlineGridDoubleClass||inlineSingleClassGrid||!inlineNarrowDoubleClass||formCardAlignPollution){
+  console.error('.admin-form-card.admin-form-inline must be a double-class selector in pages-more.css (single-class .admin-form-inline { display:grid } loses the cascade to admin.css .admin-form-card { display:flex } imported later; leftover align-items:end then right-aligns every field); the <=900px media query must use the same double class; admin.css must not define .admin-form-inline or put align-items inside .admin-form-card');
+  process.exit(1);
+}
+
+// 守护：玩家 bundle 必须内置「服务端更新检测」模块（v0.30.4 新增）：轮询 /api/meta/frontend-release，
+// 版本不一致时顶部弹窗 + 10 秒倒计时后单次 reload。检测代码以 __arUpdateCheck 为标记，且必须
+// 追加在 const NS=[ 账本之后（运行时引用 NS[0].version，需要它已定义）。缺失或位置错误即失败。
+const updateMarkerAt=bundle.indexOf('__arUpdateCheck');
+const nsLedgerAt=nsMatch?bundle.indexOf('const NS=['):-1;
+const updateEndpointPresent=bundle.includes('"/api/meta/frontend-release"')||bundle.includes("'/api/meta/frontend-release'");
+const updateAfterNs=nsLedgerAt>=0&&updateMarkerAt>nsLedgerAt;
+const updateReloadGuard=bundle.includes("window.__arUpdateCheck=true")&&bundle.includes("location.reload()");
+console.log({updateCheckGuard:{markerPresent:updateMarkerAt>=0,endpointPresent:updateEndpointPresent,afterNsLedger:updateAfterNs,reloadGuard:updateReloadGuard}});
+if(updateMarkerAt<0||!updateEndpointPresent||!updateAfterNs||!updateReloadGuard){
+  console.error('bundle update-check module missing or misplaced: needs __arUpdateCheck polling /api/meta/frontend-release, appended AFTER the NS ledger, with single-reload guard');
+  process.exit(1);
+}
