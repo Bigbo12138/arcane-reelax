@@ -15,6 +15,15 @@ export function nextCycleStart(): Date {
   return new Date((Math.floor(Date.now() / WEATHER_CYCLE_MS) + 1) * WEATHER_CYCLE_MS);
 }
 
+/** 玩家端地图列表刷新时间：取「下个 2h 周期边界」与「当前各地图天气最早结束时间」的较早者。
+ *  奥秘涌流可能在周期中途结束——若只返回周期边界，涌流结束后地图页最长 2h 不重新拉取，
+ *  每张地图会一直显示「奥秘涌流」而不是恢复后的实际天气（用户反馈 v0.30.4）。 */
+export function biomesRefreshAt(weatherEndsAtMs: number[]): Date {
+  const cycleEndMs = nextCycleStart().getTime();
+  if (weatherEndsAtMs.length === 0) return new Date(cycleEndMs);
+  return new Date(Math.min(cycleEndMs, ...weatherEndsAtMs));
+}
+
 let weatherCache: Map<string, WeatherDef> | null = null;
 let weatherCacheAt = 0;
 

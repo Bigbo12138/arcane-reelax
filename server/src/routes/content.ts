@@ -10,7 +10,7 @@ import { buildSession } from './auth.js';
 import { AppError } from '../util/errors.js';
 import { RARITIES, RARITY_ORDER, GEAR_SLOTS, APP_VERSION } from '../constants.js';
 import { loadPlayerContext } from '../services/playerState.js';
-import { getWeatherForBiome, nextCycleStart } from '../services/weather.js';
+import { getWeatherForBiome, biomesRefreshAt } from '../services/weather.js';
 import { publicSiteConfig } from '../services/siteConfig.js';
 import { withPlayerLock } from '../services/playerLock.js';
 import { settleAllRunsTx, buildFishingState, summarizeSettlement, startFishingRunTx } from './fishing.js';
@@ -199,10 +199,12 @@ export async function registerContentRoutes(app: FastifyInstance) {
 
     const playerBiomeMap = new Map(playerBiomes.map((pb) => [pb.biomeId, pb]));
     const out = [];
+    const weatherEndsAtMs: number[] = [];
     for (const b of biomes) {
       const pb = playerBiomeMap.get(b.id);
       const unlocked = b.id === 'b_001' || (pb?.isUnlocked ?? false);
       const { weather, startedAt, endsAt } = await getWeatherForBiome(b.id);
+      weatherEndsAtMs.push(endsAt.getTime());
       const activeComp = activeTournaments.filter((t) => (competitionBiomeById.get(t.id) ?? t.biomeId) === b.id);
       const activeBoost = guildBoostMap.get(b.id);
       out.push({
@@ -231,7 +233,7 @@ export async function registerContentRoutes(app: FastifyInstance) {
         },
       });
     }
-    return { biomes: out, nextRefreshAt: nextCycleStart().toISOString(), serverTime: new Date().toISOString() };
+    return { biomes: out, nextRefreshAt: biomesRefreshAt(weatherEndsAtMs).toISOString(), serverTime: new Date().toISOString() };
   });
 
   app.post('/api/biomes/:biomeId/unlock', async (req, reply) => {
@@ -463,6 +465,9 @@ export async function registerContentRoutes(app: FastifyInstance) {
     version: APP_VERSION,
     releasedAt: '2026-12-09',
     changes: [
+      { kind: 'feature', description: '玩家端新增自动更新检测：服务端更新后页面顶部弹窗提示并开始 10 秒倒计时，倒计时结束自动刷新页面；每 2 分钟静默检测一次，页面切到后台时不打扰，10 分钟内已提示过则改为手动点击刷新，防止反复刷新。' },
+      { kind: 'fix', description: '修复奥秘涌流天气结束后，地图界面各地图仍显示「奥秘涌流」而不是实际天气的问题（刷新时机改为跟随天气实际结束点）。' },
+      { kind: 'fix', description: '修复后台「发布公告」表单布局错乱的问题。' },
       { kind: 'feature', description: '钓鱼贡献与公会经验同口径：每钓一竿 +1 贡献（公会加成生态 +2），无条件累计——公会未设置税率也照样涨，本周贡献与累计贡献同步生效；人机钓鱼同口径，不再只有税收才算贡献。' },
       { kind: 'improvement', description: '贡献口径更新：本周贡献 = 本周税收 + 本周存入 + 本周钓鱼；累计贡献 = 累计税收 + 累计存入 + 累计钓鱼。' },
       { kind: 'fix', description: '修复市场撮合：当出售单价不高于求购单价时，卖单现直接按求购价成交（卖家全额收到要价，买方按成交价扣款、托管差额自动退还）；此前此类卖单无法被正常购买。' },

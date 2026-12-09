@@ -74,3 +74,30 @@ if(!multiChest||!multiItem||!multiVoucher){
   console.error('check-in reward renderer must map chests/items/fishVouchers arrays (multi-entry support)');
   process.exit(1);
 }
+
+// 守护：后台「发布公告」表单布局 .admin-form-inline 只允许在 pages-more.css 定义（4 列 grid，
+// ≤900px 折单列）。admin-main.tsx 在 pages-more.css 之后导入 admin.css——后者若重复定义
+// （旧的 flex-wrap 版）会按级联覆盖它，公告发布表单折行错乱（v0.30.4 用户反馈修复）。
+const adminCss=fs.readFileSync(path.join(root,'web/src/pages/admin.css'),'utf8');
+const pagesMoreCss=fs.readFileSync(path.join(root,'web/src/pages/pages-more.css'),'utf8');
+const inlineDupInAdmin=/\.admin-form-inline\s*\{/.test(adminCss);
+const inlineGridInPagesMore=pagesMoreCss.includes('.admin-form-inline { display: grid; grid-template-columns: 220px minmax(0, 1fr) 120px auto; align-items: end; }');
+console.log({adminFormInlineGuard:{duplicateDefinitionInAdminCss:inlineDupInAdmin,gridDefinitionInPagesMore:inlineGridInPagesMore}});
+if(inlineDupInAdmin||!inlineGridInPagesMore){
+  console.error('.admin-form-inline layout must be defined ONLY in pages-more.css (4-col grid); admin.css is imported after it and its duplicate rule would override the layout');
+  process.exit(1);
+}
+
+// 守护：玩家 bundle 必须内置「服务端更新检测」模块（v0.30.4 新增）：轮询 /api/meta/frontend-release，
+// 版本不一致时顶部弹窗 + 10 秒倒计时后单次 reload。检测代码以 __arUpdateCheck 为标记，且必须
+// 追加在 const NS=[ 账本之后（运行时引用 NS[0].version，需要它已定义）。缺失或位置错误即失败。
+const updateMarkerAt=bundle.indexOf('__arUpdateCheck');
+const nsLedgerAt=nsMatch?bundle.indexOf('const NS=['):-1;
+const updateEndpointPresent=bundle.includes('"/api/meta/frontend-release"')||bundle.includes("'/api/meta/frontend-release'");
+const updateAfterNs=nsLedgerAt>=0&&updateMarkerAt>nsLedgerAt;
+const updateReloadGuard=bundle.includes("window.__arUpdateCheck=true")&&bundle.includes("location.reload()");
+console.log({updateCheckGuard:{markerPresent:updateMarkerAt>=0,endpointPresent:updateEndpointPresent,afterNsLedger:updateAfterNs,reloadGuard:updateReloadGuard}});
+if(updateMarkerAt<0||!updateEndpointPresent||!updateAfterNs||!updateReloadGuard){
+  console.error('bundle update-check module missing or misplaced: needs __arUpdateCheck polling /api/meta/frontend-release, appended AFTER the NS ledger, with single-reload guard');
+  process.exit(1);
+}

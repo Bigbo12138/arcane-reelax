@@ -297,12 +297,8 @@
   gap: 10px;
 }
 
-.admin-form-inline {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 10px;
-  align-items: flex-end;
-}
+/* .admin-form-inline 的布局定义在 pages-more.css（grid 4 列，≤900px 折单列）；
+   此处不得重复定义——本文件后导入会覆盖它，导致公告发布表单退化成 flex-wrap（v0.30.4 修复）。 */
 
 .admin-form-actions {
   display: flex;
