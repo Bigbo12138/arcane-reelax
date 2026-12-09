@@ -13,7 +13,7 @@ import { loadBotConfig, updateBotConfig } from './botConfig.js';
 import { runBotSacrificeDonations } from './botSacrifice.js';
 import { runBotFragmentShopPurchases } from './botFragmentShop.js';
 import { broadcastRareCatchTx } from './rareCatchBroadcast.js';
-import { computeGuildTax, creditGuildTaxTx } from './guildContribution.js';
+import { computeGuildTax, creditGuildTaxTx, addFishingContributionTx } from './guildContribution.js';
 
 const MAX_PLAYER_LEVEL = 20_000;
 const BOT_EMAIL_DOMAIN = '@bot.reelax.local';
@@ -1216,6 +1216,8 @@ async function simulateBotFishingTick(botMap: Map<string, BotRuntimeEntry>) {
         await broadcastRareCatchTx(tx, info.playerId, results);
 
         if (info.guildId && castsToRoll > 0) {
+          // 人机钓鱼贡献与公会经验同口径无条件入账（税率未开启也累计）
+          await addFishingContributionTx(tx, info.playerId, info.guildId, castsToRoll);
           const [gUpdated] = await tx.update(schema.guilds)
             .set({ experience: sql`${schema.guilds.experience} + ${castsToRoll}` })
             .where(eq(schema.guilds.id, info.guildId))

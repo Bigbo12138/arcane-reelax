@@ -6,6 +6,7 @@ import {
   memberContributionView,
   creditGuildTaxTx,
   addWeeklyDonationTx,
+  addFishingContributionTx,
 } from './guildContribution.js';
 
 // 历史 bug（公会贡献全员显示 0）：公会税从未征收（结算 guildTax 恒 0）、
@@ -65,6 +66,20 @@ describe('memberContributionView（累计=税+存入；本周=本周税+本周�
   it('空字段安全（旧数据/未写入）', () => {
     expect(memberContributionView({}, wk)).toEqual({ weeklyContribution: 0, lifetimeContribution: 0 });
   });
+  it('钓鱼贡献纳入本周与累计口径', () => {
+    const v = memberContributionView({
+      totalDonatedGold: 5000, totalTaxContributed: 300, totalFishingContributed: 42,
+      weeklyTaxContributed: 120, weeklyDonatedGold: 2000, weeklyFishingContributed: 15, weekKey: wk,
+    }, wk);
+    expect(v).toEqual({ weeklyContribution: 2135, lifetimeContribution: 5342 });
+  });
+  it('week_key 是旧周 → 钓鱼本周贡献同样归零', () => {
+    const v = memberContributionView({
+      totalFishingContributed: 42,
+      weeklyFishingContributed: 15, weekKey: '2026-11-30',
+    }, wk);
+    expect(v).toEqual({ weeklyContribution: 0, lifetimeContribution: 42 });
+  });
 });
 
 function fakeTx() {
@@ -111,6 +126,29 @@ describe('creditGuildTaxTx / addWeeklyDonationTx（事务内入账）', () => {
   });
 });
 
+describe('addFishingContributionTx（钓鱼贡献无条件入账，与公会经验同口径）', () => {
+  const now = new Date('2026-12-08T02:00:00Z'); // 北京周二，周键 2026-12-07
+  it('成员累计/本周钓鱼贡献入账，周键滚动，不动金库', async () => {
+    const { tx, calls } = fakeTx();
+    await addFishingContributionTx(tx, 'p1', 'g1', 7, now);
+    expect(calls.length).toBe(1); // 只写 guild_members，不写 guilds（钓鱼贡献不是钱）
+    expect(calls[0].table).toBeTruthy();
+    expect(calls[0].set.weekKey).toBe('2026-12-07');
+    expect(calls[0].set.totalFishingContributed).toBeTruthy();
+    expect(calls[0].set.weeklyFishingContributed).toBeTruthy();
+    expect(calls[0].set.weeklyTaxContributed).toBeTruthy(); // 滚动时 companion 归零
+    expect(calls[0].set.weeklyDonatedGold).toBeTruthy();
+    expect(calls[0].set.treasuryGold).toBeUndefined();
+  });
+  it('贡献 <= 0 时不产生任何写入', async () => {
+    const { tx, calls } = fakeTx();
+    await addFishingContributionTx(tx, 'p1', 'g1', 0, now);
+    await addFishingContributionTx(tx, 'p1', 'g1', -3, now);
+    await addFishingContributionTx(tx, 'p1', 'g1', NaN, now);
+    expect(calls.length).toBe(0);
+  });
+});
+
 describe('接线守护（三条征税路径 + 显示口径，源码级）', () => {
   const fishing = readFileSync(new URL('../routes/fishing.ts', import.meta.url), 'utf8');
   const bots = readFileSync(new URL('./botSimulation.ts', import.meta.url), 'utf8');
@@ -144,6 +182,25 @@ describe('接线守护（三条征税路径 + 显示口径，源码级）', () =
     expect((social.match(/taxRate !== undefined && \(membership\.role === 'leader' \|\| membership\.role === 'co_leader'\)/g) ?? []).length).toBe(2);
   });
   it('周滚动用 CASE WHEN 比对 week_key（惰性重置，无定时任务）', () => {
-    expect((service.match(/CASE WHEN/g) ?? []).length).toBe(4);
+    expect((service.match(/CASE WHEN/g) ?? []).length).toBe(9);
+  });
+  it('钓鱼贡献无条件入账：真人走 grantGuildFishingExpTx（在线+离线共用），人机按 castsToRoll', () => {
+    // 真人：与公会经验同口径（expGain），写在经验入账前、无条件调用（不受税率影响）
+    expect(fishing).toContain('addFishingContributionTx(tx, playerId, membership.guildId, expGain)');
+    expect(fishing).toContain("import { computeGuildTax, creditGuildTaxTx, addFishingContributionTx } from '../services/guildContribution.js';");
+    // 调用点在 grantGuildFishingExpTx 内（该函数被在线/离线结算共用），且在 expGain 计算之后
+    const grantIdx = fishing.indexOf('async function grantGuildFishingExpTx');
+    const callIdx = fishing.indexOf('addFishingContributionTx(tx, playerId, membership.guildId, expGain)');
+    expect(grantIdx).toBeGreaterThan(0);
+    expect(callIdx).toBeGreaterThan(grantIdx);
+    // 人机：与公会经验同口径（castsToRoll），在公会经验入账同一守卫块内
+    expect(bots).toContain('addFishingContributionTx(tx, info.playerId, info.guildId, castsToRoll)');
+    const botGuardIdx = bots.indexOf('if (info.guildId && castsToRoll > 0) {');
+    const botCallIdx = bots.indexOf('addFishingContributionTx(tx, info.playerId, info.guildId, castsToRoll)');
+    expect(botGuardIdx).toBeGreaterThan(0);
+    expect(botCallIdx).toBeGreaterThan(botGuardIdx);
+    // 服务函数存在且不带金库入账
+    expect(service).toContain('export async function addFishingContributionTx');
+    expect(service).toContain('totalFishingContributed: sql`${schema.guildMembers.totalFishingContributed} + ${amount}`');
   });
 });

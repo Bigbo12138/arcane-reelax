@@ -27,7 +27,7 @@ import {
   savePlayerPityState,
 } from '../services/rareFishPity.js';
 import { isLeaderboardExcluded } from '../services/leaderboardExclusion.js';
-import { computeGuildTax, creditGuildTaxTx } from '../services/guildContribution.js';
+import { computeGuildTax, creditGuildTaxTx, addFishingContributionTx } from '../services/guildContribution.js';
 import { broadcastRareCatchTx } from '../services/rareCatchBroadcast.js';
 import { recordWeeklyTournamentScoresTx, resolveGroupConfigs, GUILD_TOP_MEMBERS_CAP } from '../services/tournamentScoring.js';
 import { reincarnationTalentEffects } from '../services/reincarnationTalents.js';
@@ -1805,6 +1805,9 @@ async function grantGuildFishingExpTx(tx: any, playerId: string, results: any[])
     expGain += r.biomeId && boostedBiomes.has(r.biomeId) ? 2 : 1;
   }
   if (expGain <= 0) return;
+
+  // 钓鱼贡献与公会经验同口径无条件入账（税率未开启也累计）
+  await addFishingContributionTx(tx, playerId, membership.guildId, expGain);
 
   const [updated] = await tx.update(schema.guilds)
     .set({ experience: sql`${schema.guilds.experience} + ${expGain}` })
