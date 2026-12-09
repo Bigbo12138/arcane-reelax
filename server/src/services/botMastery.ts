@@ -22,6 +22,8 @@ export const PURSUIT_CHUNK_CAP: Record<string, number> = {
 /** 单个人机活跃求购单上限 / 活跃交换单上限 */
 export const BOT_MAX_BUY_ORDERS = 5;
 export const BOT_MAX_BARTER_ORDERS = 3;
+/** 挂交换单的富余门槛：同档另有 ≥N 条即可挂出（1 条就够，降低交换单出现门槛） */
+export const BOT_BARTER_SURPLUS_MIN = 1;
 /** 购买预算占金币比例上限 */
 export const PURSUIT_BUDGET_RATIO = 0.1;
 
@@ -318,7 +320,7 @@ async function postBarterOrder(playerId: string, needFishId: string, needRarity:
   const inv = await db.select().from(schema.playerInventoryFish).where(eq(schema.playerInventoryFish.playerId, playerId));
   const fishRows = await db.select().from(schema.fish).where(eq(schema.fish.rarity, needRarity));
   const rarityById = new Map(fishRows.map((f) => [f.id, f.rarity]));
-  const surplus = inv.find((i) => i.fishId !== needFishId && rarityById.get(i.fishId) === needRarity && Number(i.quantity ?? 0) >= Math.min(need, 10));
+  const surplus = inv.find((i) => i.fishId !== needFishId && rarityById.get(i.fishId) === needRarity && Number(i.quantity ?? 0) >= BOT_BARTER_SURPLUS_MIN);
   if (!surplus) return false;
   const qty = Math.min(need, Number(surplus.quantity), 10000);
   if (qty <= 0) return false;

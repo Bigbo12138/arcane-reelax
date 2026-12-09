@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
-import { realMasteryFromProgress, PURSUIT_CHUNK_CAP, PURSUIT_BOTS_PER_TICK, BOT_MAX_BUY_ORDERS, BOT_MAX_BARTER_ORDERS, isPursuitCoolingDown, startPursuitCooldown, PURSUIT_SKIP_PROBABILITY, PURSUIT_COOLDOWN_MIN_MS, PURSUIT_COOLDOWN_MAX_MS } from './botMastery.js';
+import { realMasteryFromProgress, PURSUIT_CHUNK_CAP, PURSUIT_BOTS_PER_TICK, BOT_MAX_BUY_ORDERS, BOT_MAX_BARTER_ORDERS, BOT_BARTER_SURPLUS_MIN, isPursuitCoolingDown, startPursuitCooldown, PURSUIT_SKIP_PROBABILITY, PURSUIT_COOLDOWN_MIN_MS, PURSUIT_COOLDOWN_MAX_MS } from './botMastery.js';
 import { getBotFishListingUnitPriceAnchored, MAX_BOT_ORDER_QUANTITY } from './botFishMarket.js';
 
 // 人机专精目标行为守护：
@@ -66,6 +66,7 @@ describe('行为常量（负载与仿真人约束）', () => {
     expect(BOT_MAX_BARTER_ORDERS).toBeLessThanOrEqual(5);
     expect(PURSUIT_CHUNK_CAP.common).toBeGreaterThan(PURSUIT_CHUNK_CAP.arcane);
     expect(MAX_BOT_ORDER_QUANTITY).toBeLessThanOrEqual(1000);
+    expect(BOT_BARTER_SURPLUS_MIN).toBe(1); // 交换单富余门槛=1 条，保持低出现门槛
   });
   it('犹豫参数合理：跳过概率 (0,1)，冷却 5~25 分钟', () => {
     expect(PURSUIT_SKIP_PROBABILITY).toBeGreaterThan(0);
@@ -132,6 +133,10 @@ describe('接线守护（源码级，防「定义了没调用」）', () => {
     expect(mastery).toContain('postBarterOrder');
     expect(mastery).toContain('postBuyOrder');
     expect(mastery).toContain('contributeMastery(playerId, target.id');
+  });
+  it('挂交换单的富余判定走 BOT_BARTER_SURPLUS_MIN 常量（防回退到硬编码高门槛）', () => {
+    expect(mastery).toContain('Number(i.quantity ?? 0) >= BOT_BARTER_SURPLUS_MIN');
+    expect(mastery).not.toContain('Math.min(need, 10)'); // 旧硬编码门槛禁止回归
   });
   it('售卖人性化：锚定价（玩家要价+回收兜底）+ 单量上限 + 挂单数上限 + 溢出留包', () => {
     expect(market).toContain('getBotFishListingUnitPriceAnchored(fish, recentAvg, pickMarketSellMultiplier(botCfg), Math.random, playerAsk, buybackFloor)');
