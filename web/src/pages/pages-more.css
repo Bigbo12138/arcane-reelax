@@ -1255,7 +1255,10 @@
 .admin-form-pair { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
 .admin-form-actions, .admin-row-actions { display: flex; gap: 6px; flex-wrap: wrap; }
 .admin-form-actions { margin-top: 4px; }
-.admin-form-inline { display: grid; grid-template-columns: 220px minmax(0, 1fr) 120px auto; align-items: end; }
+/* 双类选择器提高优先级：admin.css 后导入，其 .admin-form-card 的 display:flex 会覆盖
+   单类 .admin-form-inline 的 display:grid，导致 grid-template-columns 被丢弃而
+   align-items:end 残留为 flex 交叉轴对齐（公告表单字段全部靠右，v0.30.4 二次修复）。 */
+.admin-form-card.admin-form-inline { display: grid; grid-template-columns: 220px minmax(0, 1fr) 120px auto; align-items: end; }
 .admin-long-cell { max-width: 360px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-size: 12px; }
 .admin-settings-list { display: grid; gap: 8px; }
 .admin-setting-row { display: grid; grid-template-columns: minmax(220px, .8fr) minmax(280px, 1.4fr) auto; gap: 12px; align-items: center; padding: 10px; border: 1px solid var(--border-soft); border-radius: 5px; background: var(--surface-soft); }
@@ -1265,7 +1268,7 @@
 .admin-panel .section-title { margin-bottom: 10px; }
 
 @media (max-width: 900px) {
-  .lighthouse-layout, .admin-editor-grid, .admin-form-inline { grid-template-columns: 1fr; }
+  .lighthouse-layout, .admin-editor-grid, .admin-form-card.admin-form-inline { grid-template-columns: 1fr; }
   .lottery-panel { position: static; }
   .reincarnation-panel { grid-template-columns: 64px minmax(0, 1fr); }
   .reincarnation-action { grid-column: 1 / -1; }

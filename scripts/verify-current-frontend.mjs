@@ -75,16 +75,24 @@ if(!multiChest||!multiItem||!multiVoucher){
   process.exit(1);
 }
 
-// 守护：后台「发布公告」表单布局 .admin-form-inline 只允许在 pages-more.css 定义（4 列 grid，
-// ≤900px 折单列）。admin-main.tsx 在 pages-more.css 之后导入 admin.css——后者若重复定义
-// （旧的 flex-wrap 版）会按级联覆盖它，公告发布表单折行错乱（v0.30.4 用户反馈修复）。
+// 守护：后台「发布公告」表单布局。admin-main.tsx 导入顺序是 pages-more.css → admin.css，
+// 同优先级规则后者胜：admin.css 的 .admin-form-card{display:flex} 会覆盖单类
+// .admin-form-inline{display:grid}，grid-template-columns 被丢弃而 align-items:end
+// 残留为 flex 交叉轴对齐——公告表单字段全部靠右（v0.30.4 二次修复）。因此：
+// (1) grid 布局必须用双类 .admin-form-card.admin-form-inline（specificity 更高，与导入顺序解耦）；
+// (2) ≤900px 的 media query 必须同步用双类设置 1fr，否则窄屏折单列不生效；
+// (3) admin.css 不得定义 .admin-form-inline，其 .admin-form-card 块不得含 align-items。
 const adminCss=fs.readFileSync(path.join(root,'web/src/pages/admin.css'),'utf8');
 const pagesMoreCss=fs.readFileSync(path.join(root,'web/src/pages/pages-more.css'),'utf8');
 const inlineDupInAdmin=/\.admin-form-inline\s*\{/.test(adminCss);
-const inlineGridInPagesMore=pagesMoreCss.includes('.admin-form-inline { display: grid; grid-template-columns: 220px minmax(0, 1fr) 120px auto; align-items: end; }');
-console.log({adminFormInlineGuard:{duplicateDefinitionInAdminCss:inlineDupInAdmin,gridDefinitionInPagesMore:inlineGridInPagesMore}});
-if(inlineDupInAdmin||!inlineGridInPagesMore){
-  console.error('.admin-form-inline layout must be defined ONLY in pages-more.css (4-col grid); admin.css is imported after it and its duplicate rule would override the layout');
+const inlineGridDoubleClass=pagesMoreCss.includes('.admin-form-card.admin-form-inline { display: grid; grid-template-columns: 220px minmax(0, 1fr) 120px auto; align-items: end; }');
+const inlineSingleClassGrid=/(?<![\w.])\.admin-form-inline\s*\{[^}]*display:\s*grid/.test(pagesMoreCss);
+const inlineNarrowDoubleClass=pagesMoreCss.includes('.admin-form-card.admin-form-inline { grid-template-columns: 1fr; }');
+const formCardBlock=(adminCss.match(/\.admin-form-card\s*\{([^}]*)\}/)||[])[1]||'';
+const formCardAlignPollution=formCardBlock.includes('align-items');
+console.log({adminFormInlineGuard:{duplicateDefinitionInAdminCss:inlineDupInAdmin,doubleClassGridInPagesMore:inlineGridDoubleClass,singleClassGridBanned:inlineSingleClassGrid,narrowDoubleClassInMediaQuery:inlineNarrowDoubleClass,formCardAlignPollutionInAdminCss:formCardAlignPollution}});
+if(inlineDupInAdmin||!inlineGridDoubleClass||inlineSingleClassGrid||!inlineNarrowDoubleClass||formCardAlignPollution){
+  console.error('.admin-form-card.admin-form-inline must be a double-class selector in pages-more.css (single-class .admin-form-inline { display:grid } loses the cascade to admin.css .admin-form-card { display:flex } imported later; leftover align-items:end then right-aligns every field); the <=900px media query must use the same double class; admin.css must not define .admin-form-inline or put align-items inside .admin-form-card');
   process.exit(1);
 }
 
