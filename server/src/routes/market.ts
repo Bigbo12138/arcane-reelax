@@ -1304,9 +1304,21 @@ export async function matchFishBook(fishId: string): Promise<(typeof schema.mark
       });
       const qty = Math.min(buy.remainingQuantity, sell.remainingQuantity);
       const gross = qty * price;
-      const buyRefund = Math.max(0, (buy.limitUnitPrice - price) * qty);
       const fee = Math.floor(gross * (sell.feeBasisPoints ?? FEE_BP) / 10000);
       const sellerNet = gross - fee;
+
+      // 修复：按求购价成交时成交价可能高于买方委托单价，买方下单时托管的金币
+      // (escrowGold = 委托单价×数量) 可能不足以覆盖成交价。改为直接从买方【可用
+      // 余额】扣除成交价，带余额守卫防止透支；成交后再退还该买单剩余未成交部分的
+      // 托管金币。这样"出售价低于求购价"的卖单总能正常成交，而不会因托管额不足
+      // 而失败。余额不足时直接中断本轮撮合（保留挂单，由后续流程重试/到期结算）。
+      const [debitBuyer] = await tx.update(schema.players).set({
+        gold: sql`${schema.players.gold} - ${gross}`,
+      }).where(and(
+        eq(schema.players.id, buy.ownerId),
+        sql`${schema.players.gold} >= ${gross}`,
+      )).returning({ id: schema.players.id });
+      if (!debitBuyer) break;
 
       await tx.update(schema.marketOrders).set({
         remainingQuantity: sell.remainingQuantity - qty,
@@ -1316,18 +1328,23 @@ export async function matchFishBook(fishId: string): Promise<(typeof schema.mark
         filledAt: sell.remainingQuantity - qty <= 0 ? now : undefined,
         updatedAt: now,
       }).where(eq(schema.marketOrders.id, sell.id));
+      const buyRemain = buy.remainingQuantity - qty;
+      const buyFilled = buyRemain <= 0;
       await tx.update(schema.marketOrders).set({
-        remainingQuantity: buy.remainingQuantity - qty,
+        remainingQuantity: buyRemain,
         grossFilled: buy.grossFilled + gross,
-        status: buy.remainingQuantity - qty <= 0 ? 'filled' : 'active',
-        filledAt: buy.remainingQuantity - qty <= 0 ? now : undefined,
+        status: buyFilled ? 'filled' : 'active',
+        filledAt: buyFilled ? now : undefined,
         updatedAt: now,
       }).where(eq(schema.marketOrders.id, buy.id));
+      // 退还买单剩余未成交部分的托管金币（已成交部分已按成交价从余额扣除）
+      const escrowRefund = Math.floor((buy.escrowGold ?? 0) * (buyRemain / buy.initialQuantity));
+      if (escrowRefund > 0) {
+        await tx.update(schema.players).set({ gold: sql`${schema.players.gold} + ${escrowRefund}` })
+          .where(eq(schema.players.id, buy.ownerId));
+      }
 
       await tx.update(schema.players).set({ gold: sql`${schema.players.gold} + ${sellerNet}` }).where(eq(schema.players.id, sell.ownerId));
-      if (buyRefund > 0) {
-        await tx.update(schema.players).set({ gold: sql`${schema.players.gold} + ${buyRefund}` }).where(eq(schema.players.id, buy.ownerId));
-      }
       const [tradeRow] = await tx.insert(schema.marketTrades).values({
         assetType: 'fish', fishId, unitPrice: price, quantity: qty,
         sellerId: sell.ownerId, buyerId: buy.ownerId,

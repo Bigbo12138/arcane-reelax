@@ -90,8 +90,18 @@ export function mergeOfficialBuybackIntoLevels<T extends FishOrderBookLevel>(
 }
 
 /**
- * Resolves P2P fish order trade price using maker/resting-order priority:
- * whichever order was placed earlier sets the execution price.
+ * Resolves the P2P fish order trade execution price.
+ *
+ * Always executes at the BUY (求购) price when the sell price is at or below it
+ * (the normal case), so the seller is paid the full ask and any buy-order
+ * overpay is refunded. This guarantees a buy whose ask >= the sell's price can
+ * always cover the seller even when the buy was resting with an escrow locked
+ * at the lower ask — previously a sell resting before the buy executed at the
+ * sell price and could leave the buy's escrow short, so the seller's fish
+ * could not be purchased normally.
+ *
+ * A sell priced strictly ABOVE the buy's ask is a degenerate cross (the buyer
+ * would overpay beyond their ask); it falls back to the earlier order's price.
  */
 export function resolveFishOrderExecutionPrice(params: {
   buyPrice: number;
@@ -99,6 +109,7 @@ export function resolveFishOrderExecutionPrice(params: {
   buyCreatedAt: Date;
   sellCreatedAt: Date;
 }): number {
+  if (params.sellPrice <= params.buyPrice) return params.buyPrice;
   if (params.buyCreatedAt.getTime() <= params.sellCreatedAt.getTime()) {
     return params.buyPrice;
   }
