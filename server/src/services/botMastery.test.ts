@@ -1,0 +1,169 @@
+import { readFileSync } from 'node:fs';
+import { describe, expect, it } from 'vitest';
+import { realMasteryFromProgress, PURSUIT_CHUNK_CAP, PURSUIT_BOTS_PER_TICK, BOT_MAX_BUY_ORDERS, BOT_MAX_BARTER_ORDERS, isPursuitCoolingDown, startPursuitCooldown, PURSUIT_SKIP_PROBABILITY, PURSUIT_COOLDOWN_MIN_MS, PURSUIT_COOLDOWN_MAX_MS } from './botMastery.js';
+import { getBotFishListingUnitPriceAnchored, MAX_BOT_ORDER_QUANTITY } from './botFishMarket.js';
+
+// 人机专精目标行为守护：
+// 1) 纯函数口径（真实专精重算 / 仿真人定价）
+// 2) 接线守护（tick 调用 / 留鱼 / 基线播种 / 售卖人性化），防止「定义了没调用」。
+
+describe('realMasteryFromProgress（真实专精重算，与 contributeMastery 同口径）', () => {
+  const targets = [
+    { id: 'b1_common_lv0', biomeId: 'b1', rarity: 'common', levelIndex: 0, xpBonusBasisPointsPerLevel: 50, directGoldBonusBasisPointsPerLevel: 50 },
+    { id: 'b1_common_lv1', biomeId: 'b1', rarity: 'common', levelIndex: 1, xpBonusBasisPointsPerLevel: 50, directGoldBonusBasisPointsPerLevel: 50 },
+    { id: 'b1_mythic_lv0', biomeId: 'b1', rarity: 'mythic', levelIndex: 0, xpBonusBasisPointsPerLevel: 100, directGoldBonusBasisPointsPerLevel: 100 },
+  ];
+  it('地图等级=9档完成数最小值，加成=已完成目标之和', () => {
+    const completed = new Map([['b1_common_lv0', 1], ['b1_common_lv1', 1], ['b1_mythic_lv0', 1]]);
+    const r = realMasteryFromProgress(targets as any, completed);
+    expect(r.masteryLevel).toBe(0); // 其余 7 档未完成 → 最小值 0
+    expect(r.xpBonusBasisPoints).toBe(200);
+    expect(r.directGoldBonusBasisPoints).toBe(200);
+  });
+  it('无进度全 0', () => {
+    const r = realMasteryFromProgress(targets as any, new Map());
+    expect(r).toEqual({ masteryLevel: 0, xpBonusBasisPoints: 0, directGoldBonusBasisPoints: 0 });
+  });
+});
+
+describe('getBotFishListingUnitPriceAnchored（仿真人定价：锚定近期成交 ±8% 抖动）', () => {
+  const fish = { rarity: 'rare', sellPrice: 100 };
+  it('有近期成交均价时以均价为锚，不直接用基础售价', () => {
+    const p = getBotFishListingUnitPriceAnchored(fish, 500, 1, () => 0.5);
+    expect(p).toBe(500); // jitter=1.0
+  });
+  it('样本不足回退 基础售价×稀有度倍率', () => {
+    const p = getBotFishListingUnitPriceAnchored(fish, null, 1, () => 0.5);
+    expect(p).toBe(190); // 100 × 1.9(rare)
+  });
+  it('抖动范围 ±8%，配置倍率生效', () => {
+    const lo = getBotFishListingUnitPriceAnchored(fish, 1000, 1, () => 0);
+    const hi = getBotFishListingUnitPriceAnchored(fish, 1000, 1, () => 1);
+    expect(lo).toBe(920);
+    expect(hi).toBe(1080);
+    expect(getBotFishListingUnitPriceAnchored(fish, 1000, 2, () => 0.5)).toBe(2000);
+  });
+  it('有玩家卖单时围绕玩家最低要价竞争（不系统性压价）', () => {
+    // 近期均价 100，但玩家最低要价 1000 → 锚点取 1000×0.92=920
+    const p = getBotFishListingUnitPriceAnchored(fish, 100, 1, () => 0.5, 1000, null);
+    expect(p).toBe(920);
+    // 抖动可高于玩家要价（920×1.08=993.6→994 仍低于 1000；rng=1 时 994）
+    const hi = getBotFishListingUnitPriceAnchored(fish, 100, 1, () => 1, 1000, null);
+    expect(hi).toBeGreaterThan(920);
+  });
+  it('奇异/奥秘卖价绝不低于官方回收价（杜绝买人机鱼→卖官方套利）', () => {
+    const arcane = { rarity: 'arcane', sellPrice: 1000 }; // 回收价 3000
+    // 即使近期均价很低、抖动最低、配置倍率压价，也被回收价兜底
+    expect(getBotFishListingUnitPriceAnchored(arcane, 100, 0.1, () => 0, null, 3000)).toBe(3000);
+    expect(getBotFishListingUnitPriceAnchored(arcane, null, 1, () => 0, null, 3000)).toBe(3000);
+  });
+});
+
+describe('行为常量（负载与仿真人约束）', () => {
+  it('每 tick 处理人机数受限，购买/交换单有上限，数量分档', () => {
+    expect(PURSUIT_BOTS_PER_TICK).toBeLessThanOrEqual(12);
+    expect(BOT_MAX_BUY_ORDERS).toBeLessThanOrEqual(10);
+    expect(BOT_MAX_BARTER_ORDERS).toBeLessThanOrEqual(5);
+    expect(PURSUIT_CHUNK_CAP.common).toBeGreaterThan(PURSUIT_CHUNK_CAP.arcane);
+    expect(MAX_BOT_ORDER_QUANTITY).toBeLessThanOrEqual(1000);
+  });
+  it('犹豫参数合理：跳过概率 (0,1)，冷却 5~25 分钟', () => {
+    expect(PURSUIT_SKIP_PROBABILITY).toBeGreaterThan(0);
+    expect(PURSUIT_SKIP_PROBABILITY).toBeLessThan(1);
+    expect(PURSUIT_COOLDOWN_MIN_MS).toBe(5 * 60_000);
+    expect(PURSUIT_COOLDOWN_MAX_MS).toBe(25 * 60_000);
+  });
+});
+
+describe('仿真人犹豫冷却（纯内存，无定时任务）', () => {
+  it('未出手不冷却；出手后冷却期内拒绝行动，到期自动解除', () => {
+    const id = 'test-bot-cooldown';
+    const t0 = 1_000_000_000_000;
+    expect(isPursuitCoolingDown(id, t0)).toBe(false);
+    startPursuitCooldown(id, () => 0.5, t0); // 冷却 15 分钟
+    expect(isPursuitCoolingDown(id, t0 + 60_000)).toBe(true);
+    expect(isPursuitCoolingDown(id, t0 + 14 * 60_000)).toBe(true);
+    expect(isPursuitCoolingDown(id, t0 + 15 * 60_000)).toBe(false);
+    expect(isPursuitCoolingDown(id, t0 + 16 * 60_000)).toBe(false);
+  });
+  it('冷却时长随机（rng 决定落在 5~25 分钟区间）', () => {
+    const id = 'test-bot-cooldown-range';
+    const t0 = 2_000_000_000_000;
+    startPursuitCooldown(id, () => 0, t0);
+    expect(isPursuitCoolingDown(id, t0 + PURSUIT_COOLDOWN_MIN_MS - 1)).toBe(true);
+    expect(isPursuitCoolingDown(id, t0 + PURSUIT_COOLDOWN_MIN_MS)).toBe(false);
+    startPursuitCooldown(id, () => 1, t0);
+    expect(isPursuitCoolingDown(id, t0 + PURSUIT_COOLDOWN_MAX_MS - 1)).toBe(true);
+    expect(isPursuitCoolingDown(id, t0 + PURSUIT_COOLDOWN_MAX_MS)).toBe(false);
+  });
+});
+
+describe('接线守护（源码级，防「定义了没调用」）', () => {
+  const bots = readFileSync(new URL('./botSimulation.ts', import.meta.url), 'utf8');
+  const market = readFileSync(new URL('./botFishMarket.ts', import.meta.url), 'utf8');
+  const mastery = readFileSync(new URL('./botMastery.ts', import.meta.url), 'utf8');
+  const progression = readFileSync(new URL('../routes/progression.ts', import.meta.url), 'utf8');
+
+  it('bot tick 调用专精追求（与捐赠/碎片商店并列）', () => {
+    expect(bots).toContain('await runBotMasteryPursuit(botIds)');
+  });
+  it('抽选排除冷却期 bot，被抽中随机跳过，出手后进入冷却', () => {
+    expect(mastery).toContain('botPlayerIds.filter((id) => !isPursuitCoolingDown(id))');
+    expect(mastery).toContain('if (rng() < PURSUIT_SKIP_PROBABILITY) continue');
+    expect((mastery.match(/startPursuitCooldown\(playerId, rng\)/g) ?? []).length).toBe(2);
+  });
+  it('钓鱼 tick 保留专精所需鱼，其余挂卖', () => {
+    expect(bots).toContain('const masteryNeeds = await loadBotMasteryNeeds(batchIds)');
+    expect(bots).toContain('const retained = Math.min(qty, masteryNeeds.get(info.playerId)?.get(fishId) ?? 0)');
+    expect(bots).toContain('const toList = qty - retained');
+    expect(bots).toContain('quantity: sql`${schema.playerInventoryFish.quantity} + ${retained}`');
+  });
+  it('当前地图专精：无进度先播种基线，有进度按真实重算（不再合成覆盖）', () => {
+    expect(bots).toContain('await seedBotMasteryBaseline(p.id, b.id, masteryLevel)');
+    expect(bots).toContain('realMasteryFromProgress(bt, completed)');
+    expect(bots).toContain('if (b.id === p.currentBiomeId)');
+  });
+  it('contributeMastery 已导出供人机复用', () => {
+    expect(progression).toContain('export async function contributeMastery');
+  });
+  it('专精追求覆盖四种获取行为：市场买鱼/接交换单/挂交换单/挂求购单', () => {
+    expect(mastery).toContain('buyNeededFishFromMarket');
+    expect(mastery).toContain('fillBarterForNeed');
+    expect(mastery).toContain('postBarterOrder');
+    expect(mastery).toContain('postBuyOrder');
+    expect(mastery).toContain('contributeMastery(playerId, target.id');
+  });
+  it('售卖人性化：锚定价（玩家要价+回收兜底）+ 单量上限 + 挂单数上限 + 溢出留包', () => {
+    expect(market).toContain('getBotFishListingUnitPriceAnchored(fish, recentAvg, pickMarketSellMultiplier(botCfg), Math.random, playerAsk, buybackFloor)');
+    expect(market).toContain('const playerAsk = await cheapestPlayerAsk(fishId)');
+    expect(market).toContain('const buybackFloor = getOfficialFishBuybackPrice(fish)');
+    expect(market).toContain('Math.min(quantity, MAX_BOT_ORDER_QUANTITY)');
+    expect(market).toContain('activeOrderCount < MARKET_CONFIG.maxActiveOrdersPerPlayer');
+    expect(market).toContain('retainFishInInventory(entry.sellerId, fishId, retained)');
+  });
+  it('盘口不变量：人机卖价钳到最高人机求购+1，人机求购价钳到最低人机卖价−1（均持锁复核）', () => {
+    // 卖侧：listBotCaughtFishOnMarket 持锁查现存最高人机求购并抬价，合并查找与插入都用钳后价
+    expect(market).toContain("hashtext(${'market:fish:' + fishId})");
+    expect(market).toContain('const finalUnitPrice = clampBotSellPriceAboveBotBids(unitPrice, botBids.length ? Number(botBids[0].price) : null)');
+    expect(market).toContain('eq(schema.marketOrders.limitUnitPrice, finalUnitPrice)');
+    expect(market).toContain('limitUnitPrice: finalUnitPrice');
+    // 买侧：postBuyOrder 持锁查现存最低人机卖价并压价，无处可压则放弃本次挂求购
+    expect(mastery).toContain("import { clampBotBuyPriceBelowBotAsks, getBotFishListingMultiplier } from './botFishMarket.js'");
+    expect(mastery).toContain('const unitPrice = clampBotBuyPriceBelowBotAsks(basePrice, botAsks.length ? Number(botAsks[0].price) : null)');
+    expect(mastery).toContain("if (unitPrice === null) throw new Error('BOT_BUY_PRICE_CLAMPED')");
+  });
+  it('买鱼/接单镜像玩家不变量：行锁/余额守卫/条件扣减/成交记录', () => {
+    expect(mastery).toContain(".for('update')");
+    expect(mastery).toContain('pg_advisory_xact_lock');
+    expect(mastery).toContain('schema.marketTrades');
+    expect(mastery).toContain('schema.barterTrades');
+    expect(mastery).toContain('${schema.players.gold} >= ${total}');
+  });
+  it('人机只与真人交易：买鱼/接交换单排除人机对手方，撮合禁止 bot×bot', () => {
+    expect(mastery).toContain('async function botOwnerSet');
+    expect(mastery).toContain('const playerSells = sells.filter((o) => !botOwners.has(o.ownerId))');
+    expect(mastery).toContain('const playerOffers = offers.filter((o) => !botOwners.has(o.ownerId))');
+    const marketSrc = readFileSync(new URL('../routes/market.ts', import.meta.url), 'utf8');
+    expect(marketSrc).toContain('!(botOwners.has(b.ownerId) && botOwners.has(candidate.ownerId))');
+  });
+});

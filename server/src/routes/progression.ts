@@ -834,7 +834,7 @@ async function buildTalentsState(playerId: string) {
   };
 }
 
-async function contributeMastery(playerId: string, targetId: string, qty: number) {
+export async function contributeMastery(playerId: string, targetId: string, qty: number) {
   const [targetRows, fishRows] = await Promise.all([
     db.select().from(schema.masteryTargets).where(eq(schema.masteryTargets.id, targetId)),
     db.select().from(schema.fish),

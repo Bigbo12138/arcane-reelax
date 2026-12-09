@@ -92,11 +92,11 @@ describe('official fish buyback', () => {
     ]);
   });
 
-  it('resolves P2P execution price by resting-order time priority', () => {
+  it('resolves P2P execution price at the buy price whenever the sell is at/below the ask', () => {
     const t1 = new Date('2026-11-28T10:00:00Z');
     const t2 = new Date('2026-11-28T10:01:00Z');
 
-    // Resting buy order placed earlier -> executes at higher resting buy price
+    // Resting buy placed earlier, sell below the ask -> full buy price (buyer overpay refunded)
     expect(resolveFishOrderExecutionPrice({
       buyPrice: 3_500_000,
       sellPrice: 3_000_000,
@@ -104,12 +104,44 @@ describe('official fish buyback', () => {
       sellCreatedAt: t2,
     })).toBe(3_500_000);
 
-    // Resting sell order placed earlier -> executes at lower resting sell price
+    // Resting SELL placed earlier, buy ask higher -> STILL executes at the buy price.
+    // This is the bug fix: previously the earlier sell forced the sell price, so the
+    // buy's escrow (locked at its ask) could not cover the seller and the fish could
+    // not be purchased.
     expect(resolveFishOrderExecutionPrice({
       buyPrice: 3_500_000,
       sellPrice: 3_000_000,
       buyCreatedAt: t2,
       sellCreatedAt: t1,
+    })).toBe(3_500_000);
+
+    // Sell exactly at the ask -> buy price (no ambiguity)
+    expect(resolveFishOrderExecutionPrice({
+      buyPrice: 3_000_000,
+      sellPrice: 3_000_000,
+      buyCreatedAt: t2,
+      sellCreatedAt: t1,
     })).toBe(3_000_000);
+  });
+
+  it('falls back to resting-order time priority only for a degenerate sell above the ask', () => {
+    const t1 = new Date('2026-11-28T10:00:00Z');
+    const t2 = new Date('2026-11-28T10:01:00Z');
+
+    // Sell strictly above the buy's ask; buy resting earlier -> buy price (buyer never overpays)
+    expect(resolveFishOrderExecutionPrice({
+      buyPrice: 3_000_000,
+      sellPrice: 3_500_000,
+      buyCreatedAt: t1,
+      sellCreatedAt: t2,
+    })).toBe(3_000_000);
+
+    // Sell strictly above the ask; sell resting earlier -> sell price (legacy behaviour)
+    expect(resolveFishOrderExecutionPrice({
+      buyPrice: 3_000_000,
+      sellPrice: 3_500_000,
+      buyCreatedAt: t2,
+      sellCreatedAt: t1,
+    })).toBe(3_500_000);
   });
 });
