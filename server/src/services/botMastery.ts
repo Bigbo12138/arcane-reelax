@@ -4,7 +4,7 @@ import * as schema from '../db/schema.js';
 import { MARKET_CONFIG } from '../constants.js';
 import { MASTERY_RARITIES, MAX_RARITY_LEAD, biomeMasteryCounts, computeMasteryBonusBasisPoints, computeMasteryRequiredQuantity, ensureNextMasteryTarget } from './mastery.js';
 import { contributeMastery } from '../routes/progression.js';
-import { getBotFishListingMultiplier } from './botFishMarket.js';
+import { clampBotBuyPriceBelowBotAsks, getBotFishListingMultiplier } from './botFishMarket.js';
 import { matchFishBook } from '../routes/market.js';
 
 /**
@@ -352,12 +352,31 @@ async function postBuyOrder(playerId: string, gold: number, fishId: string, rari
   if (activeCount >= BOT_MAX_BUY_ORDERS) return false;
   const fishRow = (await db.select().from(schema.fish).where(eq(schema.fish.id, fishId)))[0];
   if (!fishRow) return false;
-  const unitPrice = Math.max(1, Math.round(fishRow.sellPrice * getBotFishListingMultiplier(rarity) * (0.85 + rng() * 0.25)));
-  const qty = Math.min(need, chunkCap(rarity), Math.floor((gold * 0.15) / unitPrice));
-  if (qty <= 0) return false;
-  const escrow = unitPrice * qty;
   try {
     await db.transaction(async (tx) => {
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${'market:fish:' + fishId})::bigint)`);
+
+      // 盘口不变量（买侧）：持锁复核现存最低人机卖价，人机求购价必须严格低于它（否则反向交叉）。
+      // 真人卖价不是约束。若最低人机卖价 ≤1 无处可压则放弃本次挂求购。
+      const botAsks = await tx
+        .select({ price: schema.marketOrders.limitUnitPrice })
+        .from(schema.marketOrders)
+        .where(and(
+          eq(schema.marketOrders.assetType, 'fish'),
+          eq(schema.marketOrders.fishId, fishId),
+          eq(schema.marketOrders.side, 'sell'),
+          eq(schema.marketOrders.status, 'active'),
+          sql`${schema.marketOrders.remainingQuantity} > 0`,
+          sql`EXISTS (SELECT 1 FROM players p JOIN accounts a ON p.account_id = a.id WHERE p.id = ${schema.marketOrders.ownerId} AND LOWER(a.email) LIKE '%@bot.reelax.local')`,
+        ))
+        .orderBy(asc(schema.marketOrders.limitUnitPrice))
+        .limit(1);
+      const basePrice = Math.max(1, Math.round(fishRow.sellPrice * getBotFishListingMultiplier(rarity) * (0.85 + rng() * 0.25)));
+      const unitPrice = clampBotBuyPriceBelowBotAsks(basePrice, botAsks.length ? Number(botAsks[0].price) : null);
+      if (unitPrice === null) throw new Error('BOT_BUY_PRICE_CLAMPED');
+      const qty = Math.min(need, chunkCap(rarity), Math.floor((gold * 0.15) / unitPrice));
+      if (qty <= 0) throw new Error('QTY_TOO_SMALL');
+      const escrow = unitPrice * qty;
       const [debited] = await tx.update(schema.players)
         .set({ gold: sql`${schema.players.gold} - ${escrow}` })
         .where(and(eq(schema.players.id, playerId), sql`${schema.players.gold} >= ${escrow}`))

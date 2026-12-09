@@ -141,6 +141,17 @@ describe('接线守护（源码级，防「定义了没调用」）', () => {
     expect(market).toContain('activeOrderCount < MARKET_CONFIG.maxActiveOrdersPerPlayer');
     expect(market).toContain('retainFishInInventory(entry.sellerId, fishId, retained)');
   });
+  it('盘口不变量：人机卖价钳到最高人机求购+1，人机求购价钳到最低人机卖价−1（均持锁复核）', () => {
+    // 卖侧：listBotCaughtFishOnMarket 持锁查现存最高人机求购并抬价，合并查找与插入都用钳后价
+    expect(market).toContain("hashtext(${'market:fish:' + fishId})");
+    expect(market).toContain('const finalUnitPrice = clampBotSellPriceAboveBotBids(unitPrice, botBids.length ? Number(botBids[0].price) : null)');
+    expect(market).toContain('eq(schema.marketOrders.limitUnitPrice, finalUnitPrice)');
+    expect(market).toContain('limitUnitPrice: finalUnitPrice');
+    // 买侧：postBuyOrder 持锁查现存最低人机卖价并压价，无处可压则放弃本次挂求购
+    expect(mastery).toContain("import { clampBotBuyPriceBelowBotAsks, getBotFishListingMultiplier } from './botFishMarket.js'");
+    expect(mastery).toContain('const unitPrice = clampBotBuyPriceBelowBotAsks(basePrice, botAsks.length ? Number(botAsks[0].price) : null)');
+    expect(mastery).toContain("if (unitPrice === null) throw new Error('BOT_BUY_PRICE_CLAMPED')");
+  });
   it('买鱼/接单镜像玩家不变量：行锁/余额守卫/条件扣减/成交记录', () => {
     expect(mastery).toContain(".for('update')");
     expect(mastery).toContain('pg_advisory_xact_lock');

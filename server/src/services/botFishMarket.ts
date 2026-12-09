@@ -67,6 +67,30 @@ export function getBotFishListingUnitPriceAnchored(
   return Math.max(1, floor, Math.round(anchor * mult * jitter));
 }
 
+/**
+ * 人机盘口不变量（卖单侧）：人机卖价必须严格高于现存最高人机求购价。
+ * 抬价到 最高求购+1；无人机求购或求购价无效时原价返回。
+ * 注意：人机卖价仍允许低于「真人」求购价——那由撮合按真人求购价成交（自动卖给真人）。
+ */
+export function clampBotSellPriceAboveBotBids(unitPrice: number, highestBotBid: number | null): number {
+  if (Number.isFinite(highestBotBid as number) && (highestBotBid as number) > 0) {
+    return Math.max(unitPrice, Math.floor(highestBotBid as number) + 1);
+  }
+  return unitPrice;
+}
+
+/**
+ * 人机盘口不变量（买单侧）：人机求购价必须严格低于现存最低人机卖价（否则反向交叉）。
+ * 压价到 最低卖价−1；若压到 <1（卖价 ≤1）返回 null，调用方放弃本次挂求购。
+ */
+export function clampBotBuyPriceBelowBotAsks(unitPrice: number, lowestBotAsk: number | null): number | null {
+  if (Number.isFinite(lowestBotAsk as number) && (lowestBotAsk as number) > 0) {
+    const clamped = Math.min(unitPrice, Math.ceil(lowestBotAsk as number) - 1);
+    return clamped >= 1 ? clamped : null;
+  }
+  return unitPrice;
+}
+
 /** 当前玩家（非人机）最低卖价；没有玩家挂单返回 null。 */
 async function cheapestPlayerAsk(fishId: string): Promise<number | null> {
   const rows = await db.select({ price: schema.marketOrders.limitUnitPrice })
@@ -140,6 +164,23 @@ export async function listBotCaughtFishOnMarket(
         await db.transaction(async (tx) => {
           await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${'market:fish:' + fishId})::bigint)`);
 
+          // 盘口不变量（卖侧）：持锁复核现存最高人机求购，人机卖价必须严格高于它。
+          // 真人求购价不是约束——人机卖价低于真人求购价时由撮合按真人求购价成交（自动卖给真人）。
+          const botBids = await tx
+            .select({ price: schema.marketOrders.limitUnitPrice })
+            .from(schema.marketOrders)
+            .where(and(
+              eq(schema.marketOrders.assetType, 'fish'),
+              eq(schema.marketOrders.fishId, fishId),
+              eq(schema.marketOrders.side, 'buy'),
+              eq(schema.marketOrders.status, 'active'),
+              sql`${schema.marketOrders.remainingQuantity} > 0`,
+              sql`EXISTS (SELECT 1 FROM players p JOIN accounts a ON p.account_id = a.id WHERE p.id = ${schema.marketOrders.ownerId} AND LOWER(a.email) LIKE '%@bot.reelax.local')`,
+            ))
+            .orderBy(desc(schema.marketOrders.limitUnitPrice))
+            .limit(1);
+          const finalUnitPrice = clampBotSellPriceAboveBotBids(unitPrice, botBids.length ? Number(botBids[0].price) : null);
+
           const existing = (await tx
             .select({ id: schema.marketOrders.id, remainingQuantity: schema.marketOrders.remainingQuantity })
             .from(schema.marketOrders)
@@ -150,7 +191,7 @@ export async function listBotCaughtFishOnMarket(
               eq(schema.marketOrders.fishId, fishId),
               eq(schema.marketOrders.side, 'sell'),
               eq(schema.marketOrders.status, 'active'),
-              eq(schema.marketOrders.limitUnitPrice, unitPrice),
+              eq(schema.marketOrders.limitUnitPrice, finalUnitPrice),
               sql`LOWER(${schema.accounts.email}) LIKE '%@bot.reelax.local'`,
               sql`${schema.marketOrders.remainingQuantity} < ${MAX_BOT_ORDER_QUANTITY}`,
             ))
@@ -176,7 +217,7 @@ export async function listBotCaughtFishOnMarket(
               assetType: 'fish',
               side: 'sell',
               status: 'active',
-              limitUnitPrice: unitPrice,
+              limitUnitPrice: finalUnitPrice,
               initialQuantity: chunk,
               remainingQuantity: chunk,
               feeBasisPoints: MARKET_CONFIG.sellerFeeBasisPoints,
