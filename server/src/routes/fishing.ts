@@ -27,6 +27,7 @@ import {
   savePlayerPityState,
 } from '../services/rareFishPity.js';
 import { isLeaderboardExcluded } from '../services/leaderboardExclusion.js';
+import { computeGuildTax, creditGuildTaxTx, addFishingContributionTx } from '../services/guildContribution.js';
 import { broadcastRareCatchTx } from '../services/rareCatchBroadcast.js';
 import { recordWeeklyTournamentScoresTx, resolveGroupConfigs, GUILD_TOP_MEMBERS_CAP } from '../services/tournamentScoring.js';
 import { reincarnationTalentEffects } from '../services/reincarnationTalents.js';
@@ -538,9 +539,12 @@ async function settleOnlineDueTx(
   if (actualCasts <= 0) {
     return { updatedRun: run, newResults: [] };
   }
+  // 公会税：仅对钓鱼直接金币按公会税率征收（玩家金币少得、金库与成员税收贡献增加）
+  guildTax = computeGuildTax(gold, Number(liveCtx.guild?.taxRatePercent ?? 0));
   await flushBatchRollContextTx(tx, rollCtx);
   await savePlayerPityState(playerId, pityState, tx);
-  await applyCastRewardsTx(tx, playerId, results);
+  await applyCastRewardsTx(tx, playerId, results, guildTax);
+  if (guildTax > 0 && liveCtx.guild) await creditGuildTaxTx(tx, playerId, liveCtx.guild.id, guildTax);
 
   const existingResults = (run.results as any[]) ?? [];
   const prevBatchCasts = Number(snapshot.batchCasts ?? existingResults.length);
@@ -612,7 +616,7 @@ async function settleDueCastsTx(
   if (!rollCtx) return { updatedRun: run, newResults: [] };
 
   const results: any[] = [];
-  let gold = 0, exp = 0, fishQty = 0, relics = 0, chests = 0, gearCount = 0, partyExp = 0;
+  let gold = 0, exp = 0, fishQty = 0, relics = 0, chests = 0, gearCount = 0, guildTax = 0, partyExp = 0;
 
   for (let i = 0; i < targetCasts; i++) {
     const castTime = new Date(Math.min(now, lastSync + (i + 1) * castInterval));
@@ -634,9 +638,12 @@ async function settleDueCastsTx(
   if (actualCasts <= 0) {
     return { updatedRun: run, newResults: [] };
   }
+  // 公会税：与在线路径同口径（仅钓鱼直接金币）
+  guildTax = computeGuildTax(gold, Number(liveCtx.guild?.taxRatePercent ?? 0));
   await flushBatchRollContextTx(tx, rollCtx);
   await savePlayerPityState(playerId, pityState, tx);
-  await applyCastRewardsTx(tx, playerId, results);
+  await applyCastRewardsTx(tx, playerId, results, guildTax);
+  if (guildTax > 0 && liveCtx.guild) await creditGuildTaxTx(tx, playerId, liveCtx.guild.id, guildTax);
 
   const existingResults = (run.results as any[]) ?? [];
   const prevBatchCasts = Number(snapshot.batchCasts ?? existingResults.length);
@@ -666,6 +673,7 @@ async function settleDueCastsTx(
       batchRelics: Number(run.batchRelics) + relics,
       batchChests: Number(run.batchChests) + chests,
       batchGearCount: Number(run.batchGearCount) + gearCount,
+      guildTaxGold: Number(run.guildTaxGold) + guildTax,
       partyBonusExperience: Number(run.partyBonusExperience) + partyExp,
       nextCastAt,
     })
@@ -1514,7 +1522,7 @@ function rarityMult(rarity: string): number {
   return map[rarity] ?? 1.05;
 }
 
-async function applyCastRewardsTx(tx: any, playerId: string, results: any[]) {
+async function applyCastRewardsTx(tx: any, playerId: string, results: any[], taxGold = 0) {
   if (!results.length) return;
   const player = (await tx.select().from(schema.players).where(eq(schema.players.id, playerId)))[0];
   if (!player) return;
@@ -1642,7 +1650,7 @@ async function applyCastRewardsTx(tx: any, playerId: string, results: any[]) {
       relics: sql`${schema.dailyHarvest.relics} + ${relics}`,
       goldIncome: sql`${schema.dailyHarvest.goldIncome} + ${gold}`,
       baitCost: sql`${schema.dailyHarvest.baitCost} + ${baitCost}`,
-      netGold: sql`${schema.dailyHarvest.netGold} + ${gold - baitCost}`,
+      netGold: sql`${schema.dailyHarvest.netGold} + ${gold - baitCost - taxGold}`,
     }).where(and(eq(schema.dailyHarvest.playerId, playerId), eq(schema.dailyHarvest.date, today)));
   } else {
     await tx.insert(schema.dailyHarvest).values({
@@ -1655,7 +1663,7 @@ async function applyCastRewardsTx(tx: any, playerId: string, results: any[]) {
       relics,
       goldIncome: gold,
       baitCost,
-      netGold: gold - baitCost,
+      netGold: gold - baitCost - taxGold,
     }).onConflictDoUpdate({
       target: [schema.dailyHarvest.playerId, schema.dailyHarvest.date],
       set: {
@@ -1665,13 +1673,13 @@ async function applyCastRewardsTx(tx: any, playerId: string, results: any[]) {
         relics: sql`${schema.dailyHarvest.relics} + ${relics}`,
         goldIncome: sql`${schema.dailyHarvest.goldIncome} + ${gold}`,
         baitCost: sql`${schema.dailyHarvest.baitCost} + ${baitCost}`,
-        netGold: sql`${schema.dailyHarvest.netGold} + ${gold - baitCost}`,
+        netGold: sql`${schema.dailyHarvest.netGold} + ${gold - baitCost - taxGold}`,
       },
     });
   }
 
   await tx.update(schema.players).set({
-    gold: sql`${schema.players.gold} + ${gold}`,
+    gold: sql`${schema.players.gold} + ${gold - taxGold}`,
     experience: newExp,
     level: newLevel,
     unspentStatPoints: sql`${schema.players.unspentStatPoints} + ${unspentDelta}`,
@@ -1797,6 +1805,9 @@ async function grantGuildFishingExpTx(tx: any, playerId: string, results: any[])
     expGain += r.biomeId && boostedBiomes.has(r.biomeId) ? 2 : 1;
   }
   if (expGain <= 0) return;
+
+  // 钓鱼贡献与公会经验同口径无条件入账（税率未开启也累计）
+  await addFishingContributionTx(tx, playerId, membership.guildId, expGain);
 
   const [updated] = await tx.update(schema.guilds)
     .set({ experience: sql`${schema.guilds.experience} + ${expGain}` })
