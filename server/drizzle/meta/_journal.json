@@ -176,6 +176,13 @@
       "when": 1796560000000,
       "tag": "0024_guild_weekly_contribution",
       "breakpoints": true
+    },
+    {
+      "idx": 25,
+      "version": "7",
+      "when": 1796640000000,
+      "tag": "0025_guild_fishing_contribution",
+      "breakpoints": true
     }
   ]
 }

@@ -15,8 +15,9 @@
     "start": "npm run start -w server",
     "db:migrate": "npm run db:migrate -w server",
     "db:generate": "npm run db:generate -w server",
-    "test": "npm run test -w server && node scripts/verify-assets.mjs && node scripts/verify-current-frontend.mjs",
+    "test": "npm run test -w server && node scripts/verify-assets.mjs && node scripts/verify-current-frontend.mjs && node scripts/verify-migrations.mjs",
     "verify:assets": "node scripts/verify-assets.mjs",
+    "verify:migrations": "node scripts/verify-migrations.mjs",
     "predev": "npm run build -w web",
     "dev:admin": "npm run dev -w web",
     "audit:ui": "node scripts/audit-ui.mjs"
