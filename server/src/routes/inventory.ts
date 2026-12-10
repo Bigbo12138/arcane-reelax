@@ -11,6 +11,7 @@ import { buildSession } from './auth.js';
 import { AppError } from '../util/errors.js';
 import { parseOffsetCursor, finalizePage } from '../util/pagination.js';
 import { ARCANE_CHEST_HARD_PITY, RARITY_ORDER, INVENTORY_ITEMS } from '../constants.js';
+import { loadMarketFeeSettings, resolveItemFeeBasisPoints } from '../services/marketFees.js';
 import { randomUUID } from 'node:crypto';
 import { gearSellValue, gearStatsAtLevel, gearUpgradeCost, gearStatBudget, qualityStarsFor, rollGearStats } from '../services/gearGeneration.js';
 import { reincarnationTalentEffects } from '../services/reincarnationTalents.js';
@@ -400,8 +401,10 @@ export async function registerInventoryRoutes(app: FastifyInstance) {
     const player = await requireAuth(req, reply);
     const counts = await loadItemCounts(player.id);
     const rows = await playerRow(player.id);
+    // 可编辑市场税率：道具列表展示实际税率（单品覆盖优先，与下单时写入的快照同源）。
+    const feeSettings = await loadMarketFeeSettings();
     return {
-      items: INVENTORY_ITEMS.map((item) => ({ ...item, sellerFeeBasisPoints: item.marketSellerFeeBasisPoints, quantity: counts[item.itemId] ?? 0 })),
+      items: INVENTORY_ITEMS.map((item) => ({ ...item, sellerFeeBasisPoints: resolveItemFeeBasisPoints(feeSettings, item.itemId), quantity: counts[item.itemId] ?? 0 })),
       balances: { relics: rows.relics, fragments: rows.fragments },
       serverTime: new Date().toISOString(),
     };
@@ -433,9 +436,10 @@ export async function registerInventoryRoutes(app: FastifyInstance) {
       return current;
     });
     const rows = await playerRow(player.id);
+    const feeSettings = await loadMarketFeeSettings();
     const items = INVENTORY_ITEMS.map((entry) => ({
       ...entry,
-      sellerFeeBasisPoints: entry.marketSellerFeeBasisPoints,
+      sellerFeeBasisPoints: resolveItemFeeBasisPoints(feeSettings, entry.itemId),
       quantity: Number(counts[entry.itemId] ?? 0),
     }));
     const updatedItem = items.find((entry) => entry.itemId === itemId)!;

@@ -22,6 +22,8 @@ import { updateBotConfig, BOT_CONFIG_LIMITS } from '../services/botConfig.js';
 import { loadSacrificeWindowHours, updateSacrificeWindowHours, sacrificeWindowBounds, extensionFromRounds, latestOtherSurgeEnd, laterSurgeEnd, roundWindowBounds, surgeEndsAtOnComplete, SACRIFICE_START_HOUR_CHINA, SACRIFICE_ROUND2_START_HOUR_CHINA, SACRIFICE_WINDOW_HOURS_LIMITS } from '../services/sacrificeWindow.js';
 import { loadCheckInRewards, updateCheckInRewards, DEFAULT_CHECKIN_REWARDS, CHECKIN_REWARD_LIMITS } from '../services/dailyCheckInConfig.js';
 import { INVENTORY_ITEMS } from '../constants.js';
+import { loadMarketFeeSettings, saveMarketFeeSettings, MARKET_FEE_SETTINGS_KEY } from '../services/marketFees.js';
+import { ALL_WORLD_BOSS_COLLECTIBLES } from './worldBoss.js';
 import { settleArcaneRound } from './competition.js';
 import { invalidateArcaneSurgeWeatherCache, consumeArcaneSurgeOverride } from '../services/weather.js';
 import { getTestClockState, setTestClockTo, skipTestClockDays, resetTestClock, serverNow } from '../services/testClock.js';
@@ -1015,6 +1017,26 @@ export async function registerAdminRoutes(app: FastifyInstance) {
     await closeMarketOrder(id);
     await audit(ADMIN_USERNAME, 'market.order.cancel', 'market_order', id);
     return { success: true };
+  });
+
+  // ============ market fees (editable tax) ============
+  app.get('/api/admin/market/fees', async (req, reply) => {
+    await requireAdmin(req, reply);
+    const fees = await loadMarketFeeSettings();
+    // 后台编辑所需的单品目录：通用道具 + 世界首领收藏品（后台不掌握收藏品 id，由服务端下发）。
+    const itemCatalog = [
+      ...INVENTORY_ITEMS.map((item) => ({ itemId: item.itemId, name: item.name })),
+      ...Array.from(ALL_WORLD_BOSS_COLLECTIBLES.values()).map((c) => ({ itemId: c.id, name: c.name })),
+    ];
+    return { fees, itemCatalog };
+  });
+
+  app.put('/api/admin/market/fees', async (req, reply) => {
+    await requireAdmin(req, reply);
+    const body = z.object({ fees: z.unknown() }).parse(req.body as any);
+    const saved = await saveMarketFeeSettings(body.fees);
+    await audit(ADMIN_USERNAME, 'market.fees.update', 'setting', MARKET_FEE_SETTINGS_KEY, { value: saved });
+    return { fees: saved };
   });
 
   app.get('/api/admin/social/overview', async (req, reply) => {

@@ -5,6 +5,7 @@ import { MARKET_CONFIG } from '../constants.js';
 import { matchFishBook } from '../routes/market.js';
 import { loadBotConfig, pickMarketSellMultiplier } from './botConfig.js';
 import { getOfficialFishBuybackPrice } from './officialFishBuyback.js';
+import { loadMarketFeeSettings } from './marketFees.js';
 
 export const BOT_EMAIL_SUFFIX = '@bot.reelax.local';
 
@@ -139,6 +140,8 @@ export async function listBotCaughtFishOnMarket(
   let listedSpecies = 0;
   let listedQuantity = 0;
   const botCfg = await loadBotConfig();
+  // 可编辑市场税率：人机卖单与玩家卖单同口径，按订单快照写入 feeBasisPoints。
+  const feeSettings = await loadMarketFeeSettings();
 
   for (const [fishId, entry] of entries) {
     const quantity = Math.floor(Number(entry.quantity ?? 0));
@@ -220,7 +223,7 @@ export async function listBotCaughtFishOnMarket(
               limitUnitPrice: finalUnitPrice,
               initialQuantity: chunk,
               remainingQuantity: chunk,
-              feeBasisPoints: MARKET_CONFIG.sellerFeeBasisPoints,
+              feeBasisPoints: feeSettings.fishBasisPoints,
               fishId,
               createdAt: now,
               updatedAt: now,

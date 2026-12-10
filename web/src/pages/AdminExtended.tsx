@@ -347,17 +347,86 @@ export function AdminSettingsTab({ toast }: { toast: Toast }) {
   );
 }
 
+export function MarketFeesEditor({ toast }: { toast: Toast }) {
+  const { data, error, reload } = useLoad<any>('/api/admin/market/fees');
+  const [rates, setRates] = useState<{ fish: string; item: string; gear: string }>({ fish: '', item: '', gear: '' });
+  const [overrides, setOverrides] = useState<Record<string, string>>({});
+  const [saving, setSaving] = useState(false);
+  const fees = data?.fees;
+
+  useEffect(() => {
+    if (!fees) return;
+    setRates({ fish: String(fees.fishBasisPoints / 100), item: String(fees.itemBasisPoints / 100), gear: String(fees.gearBasisPoints / 100) });
+    setOverrides(Object.fromEntries(Object.entries(fees.itemOverrides ?? {}).map(([k, v]: any) => [k, String(v / 100)])));
+  }, [fees]);
+
+  const save = async () => {
+    const toBp = (v: string) => Math.round(Number(v) * 100);
+    if (![rates.fish, rates.item, rates.gear].every((v) => v !== '' && Number.isFinite(Number(v)))) { toast('三个市场税率都必须是数字'); return; }
+    const itemOverrides: Record<string, number> = {};
+    for (const [itemId, v] of Object.entries(overrides)) {
+      if (v === '' || !Number.isFinite(Number(v))) continue;
+      itemOverrides[itemId] = toBp(v);
+    }
+    setSaving(true);
+    try {
+      await apiPut('/api/admin/market/fees', { fees: { fishBasisPoints: toBp(rates.fish), itemBasisPoints: toBp(rates.item), gearBasisPoints: toBp(rates.gear), itemOverrides } });
+      toast('市场税率已保存，只对之后新挂的单生效');
+      await reload();
+    } catch (e: any) { toast(`保存失败：${e.message}`); }
+    finally { setSaving(false); }
+  };
+
+  const rateRow = (key: 'fish' | 'item' | 'gear', label: string, hint: string, withButton: boolean) => (
+    <div className="admin-setting-row" key={key}>
+      <div><b>{label}</b><small>{hint}</small></div>
+      <input type="number" min={0} max={50} step={0.1} value={rates[key]} onChange={(e) => setRates({ ...rates, [key]: e.target.value })} />
+      {withButton ? <button className="primary-button" disabled={saving} onClick={save}>保存全部</button> : <span />}
+    </div>
+  );
+
+  return (
+    <section className="admin-panel">
+      <h3>市场税率</h3>
+      {error && <div className="operation-error">{error}</div>}
+      {fees && (
+        <>
+          <small>百分比 0–50；税率在挂单创建时按快照写入，修改只影响之后新挂的单。道具单品税率留空表示跟随道具市场默认。</small>
+          <div className="admin-settings-list">
+            {rateRow('fish', '鱼市场卖单税率', '默认 5%', false)}
+            {rateRow('item', '道具市场卖单税率', '默认 15%，单品可在下方覆盖', false)}
+            {rateRow('gear', '装备市场卖单税率', '默认 15%', true)}
+          </div>
+          <div className="admin-table-wrap"><table className="admin-table"><thead><tr><th>道具</th><th>ID</th><th>单品税率 %</th><th>操作</th></tr></thead><tbody>
+            {(data?.itemCatalog ?? []).map((it: any) => (
+              <tr key={it.itemId}>
+                <td>{it.name}</td>
+                <td className="mono">{it.itemId}</td>
+                <td><input type="number" min={0} max={50} step={0.1} style={{ width: 90 }} value={overrides[it.itemId] ?? ''} placeholder={`默认 ${fees.itemBasisPoints / 100}%`} onChange={(e) => setOverrides({ ...overrides, [it.itemId]: e.target.value })} /></td>
+                <td>{overrides[it.itemId] !== undefined && <button className="danger-button" onClick={() => setOverrides((prev) => { const next = { ...prev }; delete next[it.itemId]; return next; })}>跟随默认</button>}</td>
+              </tr>
+            ))}
+          </tbody></table></div>
+        </>
+      )}
+    </section>
+  );
+}
+
 export function AdminMarketTab({ toast }: { toast: Toast }) {
   const { data, error, reload } = useLoad<any>('/api/admin/market/orders');
   const cancel = async (id: string) => { if (!window.confirm('撤销这笔市场订单？')) return; await apiPost(`/api/admin/market/orders/${id}/cancel`, {}); toast('订单已撤销'); await reload(); };
   return (
-    <section className="admin-panel">
-      <h3>市场订单</h3>
-      {error && <div className="operation-error">{error}</div>}
-      <div className="admin-table-wrap"><table className="admin-table"><thead><tr><th>玩家</th><th>资产</th><th>方向</th><th>价格</th><th>剩余</th><th>状态</th><th>创建时间</th><th>操作</th></tr></thead><tbody>
-        {data?.items?.map((o: any) => <tr key={o.id}><td>{o.owner?.nickname ?? o.ownerId}</td><td>{o.fishId ?? o.gearId ?? o.itemType ?? o.assetType}</td><td>{o.side}</td><td className="gold-text mono">{fmt(o.limitUnitPrice)}</td><td>{fmt(o.remainingQuantity)}</td><td>{o.status}</td><td className="mono">{new Date(o.createdAt).toLocaleString('zh-CN')}</td><td>{o.status === 'active' && <button className="danger-button" onClick={() => cancel(o.id)}>撤销</button>}</td></tr>)}
-      </tbody></table></div>
-    </section>
+    <div className="admin-panels">
+      <MarketFeesEditor toast={toast} />
+      <section className="admin-panel">
+        <h3>市场订单</h3>
+        {error && <div className="operation-error">{error}</div>}
+        <div className="admin-table-wrap"><table className="admin-table"><thead><tr><th>玩家</th><th>资产</th><th>方向</th><th>价格</th><th>剩余</th><th>状态</th><th>创建时间</th><th>操作</th></tr></thead><tbody>
+          {data?.items?.map((o: any) => <tr key={o.id}><td>{o.owner?.nickname ?? o.ownerId}</td><td>{o.fishId ?? o.gearId ?? o.itemType ?? o.assetType}</td><td>{o.side}</td><td className="gold-text mono">{fmt(o.limitUnitPrice)}</td><td>{fmt(o.remainingQuantity)}</td><td>{o.status}</td><td className="mono">{new Date(o.createdAt).toLocaleString('zh-CN')}</td><td>{o.status === 'active' && <button className="danger-button" onClick={() => cancel(o.id)}>撤销</button>}</td></tr>)}
+        </tbody></table></div>
+      </section>
+    </div>
   );
 }
 

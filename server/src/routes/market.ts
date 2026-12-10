@@ -23,6 +23,7 @@ import {
   resolveFishOrderExecutionPrice,
 } from '../services/officialFishBuyback.js';
 import { ALL_WORLD_BOSS_COLLECTIBLES } from './worldBoss.js';
+import { loadMarketFeeSettings, resolveItemFeeBasisPoints } from '../services/marketFees.js';
 
 const FEE_BP = MARKET_CONFIG.sellerFeeBasisPoints;
 
@@ -60,8 +61,15 @@ export async function registerMarketRoutes(app: FastifyInstance) {
         cumulativeUpgradeCosts,
       };
     });
+    const feeSettings = await loadMarketFeeSettings();
     return {
       ...MARKET_CONFIG,
+      // 可编辑税率：sellerFeeBasisPoints 是玩家端鱼市卖单弹窗读取的字段（历史语义即鱼税率），
+      // 另补三个明确字段供前端区分三类市场。
+      sellerFeeBasisPoints: feeSettings.fishBasisPoints,
+      fishSellerFeeBasisPoints: feeSettings.fishBasisPoints,
+      itemSellerFeeBasisPoints: feeSettings.itemBasisPoints,
+      gearSellerFeeBasisPoints: feeSettings.gearBasisPoints,
       updatedAt: '2026-07-24T16:55:03.353Z',
       fishMinimumPrices: [],
       gearMinimumPrices: prices,
@@ -249,6 +257,8 @@ export async function registerMarketRoutes(app: FastifyInstance) {
     // For sell orders: escrow asset
     let createdOrderId: string | null = null;
     if (body.side === 'sell') {
+      // 可编辑市场税率：卖单创建时读取一次，按订单快照写入 feeBasisPoints；改税率只影响新订单。
+      const feeSettings = await loadMarketFeeSettings();
       if (body.assetType === 'fish') {
         if (!body.fishId) throw new AppError('VALIDATION_ERROR', '缺少鱼种。');
         if (body.quantity > MARKET_CONFIG.maxFishOrderQuantity) {
@@ -276,7 +286,7 @@ export async function registerMarketRoutes(app: FastifyInstance) {
           const [inserted] = await tx.insert(schema.marketOrders).values({
             ownerId: player.id, assetType: 'fish', side: 'sell', status: 'active',
             limitUnitPrice: body.limitUnitPrice, initialQuantity: body.quantity, remainingQuantity: body.quantity,
-            feeBasisPoints: FEE_BP, fishId, createdAt: now, updatedAt: now, expiresAt,
+            feeBasisPoints: feeSettings.fishBasisPoints, fishId, createdAt: now, updatedAt: now, expiresAt,
           }).returning({ id: schema.marketOrders.id });
           return inserted.id;
         });
@@ -291,14 +301,14 @@ export async function registerMarketRoutes(app: FastifyInstance) {
           const [inserted] = await tx.insert(schema.marketOrders).values({
             ownerId: player.id, assetType: 'gear', side: 'sell', status: 'active',
             limitUnitPrice: body.limitUnitPrice, initialQuantity: 1, remainingQuantity: 1,
-            feeBasisPoints: FEE_BP, gearId: gear.id, createdAt: now, updatedAt: now, expiresAt,
+            feeBasisPoints: feeSettings.gearBasisPoints, gearId: gear.id, createdAt: now, updatedAt: now, expiresAt,
           }).returning({ id: schema.marketOrders.id });
           return inserted.id;
         });
       } else if (body.assetType === 'item') {
         const itemType = body.itemId ?? body.itemType;
         if (!itemType) throw new AppError('VALIDATION_ERROR', '缺少道具类型。');
-        const feeBp = ITEM_DEFINITIONS[itemType]?.marketSellerFeeBasisPoints ?? FEE_BP;
+        const feeBp = resolveItemFeeBasisPoints(feeSettings, itemType);
         if (itemType === 'relic' || itemType === 'fragment') {
           // 安全修复：余额校验与扣款必须在同一事务内带条件执行，防止并发挂单把余额扣成负数。
           createdOrderId = await db.transaction(async (tx) => {
@@ -926,9 +936,11 @@ export async function registerMarketRoutes(app: FastifyInstance) {
       }
       return [...grouped.values()].sort((a, b) => side === 'buy' ? b.unitPrice - a.unitPrice : a.unitPrice - b.unitPrice);
     };
+    // 盘口页展示的税率走可编辑设置（itemDefinition 里的 1000 是静态兜底）。
+    const itemFeeBasisPoints = resolveItemFeeBasisPoints(await loadMarketFeeSettings(), itemId);
     return {
       version: Date.now(),
-      item: itemDefinition(itemId),
+      item: { ...itemDefinition(itemId), marketSellerFeeBasisPoints: itemFeeBasisPoints },
       holdingQuantity,
       buyLevels: levels('buy'),
       sellLevels: levels('sell'),

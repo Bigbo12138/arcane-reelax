@@ -465,6 +465,8 @@ export async function registerContentRoutes(app: FastifyInstance) {
     version: APP_VERSION,
     releasedAt: '2026-12-10',
     changes: [
+      { kind: 'feature', description: '后台新增可编辑市场税率：鱼市场默认 5%、道具市场默认 15%、装备市场默认 15%，世界首领收藏品（10%）与遗物碎片礼盒（18%）等单品特殊税率也一并可在后台调整；税率按下单时快照结算，只对新挂的单生效。' },
+      { kind: 'fix', description: '修复世界首领收藏品市场卖单此前按鱼市场 5% 扣税、与展示的 10% 不一致的问题，现已统一。' },
       { kind: 'fix', description: '修复世界首领轮换：此前每个场次都固定是「磐石古灵·无末玄龟」，现按场次顺序在四种首领之间正常轮换。' },
       { kind: 'fix', description: '修复世界首领攻击属性切换：造成伤害前可自由切换攻击属性，一旦造成伤害则本场锁定；此前选定后无法更改。' },
       { kind: 'fix', description: '修复市场交易中世界首领收藏品不显示图片的问题，现展示真实名称、描述与图片。' },
