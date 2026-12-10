@@ -465,6 +465,7 @@ export async function registerContentRoutes(app: FastifyInstance) {
     version: APP_VERSION,
     releasedAt: '2026-12-10',
     changes: [
+      { kind: 'fix', description: '修复周赛分组：真人玩家现在会真正优先聚在同一组——只有当所有含真人的组都满员时，才从真人最多的组里把最近加入的人机调到人机组或新组，为真人腾出名额；已有真人的组不会被拆散。' },
       { kind: 'feature', description: '后台新增可编辑市场税率：鱼市场默认 5%、道具市场默认 15%、装备市场默认 15%；特殊税率按组设置——世界首领收藏品一组（默认 10%）、结晶一组（默认 15%）、遗物碎片礼盒单品（默认 18%），其余道具跟随道具市场通用税率；税率按下单时快照结算，只对新挂的单生效。' },
       { kind: 'fix', description: '修复世界首领收藏品市场卖单此前按鱼市场 5% 扣税、与展示的 10% 不一致的问题，现已统一。' },
       { kind: 'fix', description: '修复世界首领轮换：此前每个场次都固定是「磐石古灵·无末玄龟」，现按场次顺序在四种首领之间正常轮换。' },

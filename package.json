@@ -1,6 +1,6 @@
 {
   "name": "arcane-reelax",
-  "version": "0.30.6",
+  "version": "0.30.7",
   "private": true,
   "workspaces": [
     "server",
