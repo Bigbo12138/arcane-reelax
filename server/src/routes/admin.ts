@@ -964,8 +964,21 @@ export async function registerAdminRoutes(app: FastifyInstance) {
     'routeAssistantSettings:',
     'admin-player-probability:',
     'reincarnation:',
+    'weatherOverride:',
+    'arcane-sacrifice-settlement:',
+    'arcane-trophies:',
+    'wb-collections:',
   ];
-  const INTERNAL_SETTING_KEYS = new Set(['admin-rmt-reviews', 'leaderboard-excluded-players']);
+  const INTERNAL_SETTING_KEYS = new Set([
+    'admin-rmt-reviews',
+    'leaderboard-excluded-players',
+    'lighthouse-lottery-state',
+    'sacrifice.config',
+    'dailyCheckIn.rewards',
+    'test.clock',
+    MARKET_FEE_SETTINGS_KEY,
+    'arcane-trophy-repair:v1',
+  ]);
 
   app.get('/api/admin/settings', async (req, reply) => {
     await requireAdmin(req, reply);
