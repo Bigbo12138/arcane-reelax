@@ -1,21 +1,33 @@
 import { eq } from 'drizzle-orm';
 import { db } from '../db/client.js';
 import * as schema from '../db/schema.js';
+import { INVENTORY_ITEMS } from '../constants.js';
 import { ALL_WORLD_BOSS_COLLECTIBLES } from '../routes/worldBoss.js';
 
 // 可编辑市场税率（basis points，1% = 100bp）。
 // 存储在 schema.globalSettings（key = MARKET_FEE_SETTINGS_KEY），只在下单时读取一次，
 // 按"订单快照"语义写入 market_orders.feeBasisPoints——改税率只影响新订单，存量单不变。
+// 道具税率按"组"管理（用户定的口径）：世界首领收藏品一组、结晶一组、遗物碎片礼盒单品，
+// 其余道具跟随道具市场通用税率——不做逐件覆盖表。
 export const MARKET_FEE_SETTINGS_KEY = 'market-fee-settings';
 
 export const MIN_FEE_BASIS_POINTS = 0;
 export const MAX_FEE_BASIS_POINTS = 5000; // 上限 50%，防后台误填
 
+// 结晶组：分解装备获得的 *_gear_crystal（传说/神话/奇异，未来新增同名后缀物品自动纳入）。
+export const CRYSTAL_ITEM_IDS: ReadonlySet<string> = new Set(
+  INVENTORY_ITEMS.map((item) => item.itemId).filter((itemId) => itemId.endsWith('_gear_crystal')),
+);
+
+export const RELIC_GIFT_BOX_ITEM_ID = 'relic_fragment_gift_box';
+
 export interface MarketFeeSettings {
   fishBasisPoints: number;
   itemBasisPoints: number;
   gearBasisPoints: number;
-  itemOverrides: Record<string, number>;
+  worldBossCollectibleBasisPoints: number; // 世界首领收藏品（全部 32 件一组）
+  crystalBasisPoints: number; // 结晶（传说/神话/奇异一组）
+  relicGiftBoxBasisPoints: number; // 遗物碎片礼盒（单品）
 }
 
 // 注意 Number(null) === 0、Number('') === 0：null/undefined/空串必须视为无效（回退默认），
@@ -28,49 +40,36 @@ function clampBasisPoints(value: unknown, fallback: number): number {
   return Math.min(MAX_FEE_BASIS_POINTS, Math.max(MIN_FEE_BASIS_POINTS, Math.round(num)));
 }
 
-// 出厂默认：鱼 5% / 道具 15% / 装备 15%；单品沿用既有特殊税率
-// （relic_fragment_gift_box 18%，世界首领收藏品 10%——此前实际扣的是通用鱼税率 5%，与展示不一致，此处一并统一）。
+// 出厂默认：鱼 5% / 道具 15% / 装备 15%；世界首领收藏品组 10%、结晶组 15%、遗物碎片礼盒 18%。
+// （收藏品此前实际扣的是通用鱼税率 5%，与展示的 10% 不一致，此处一并统一。）
 export function defaultMarketFeeSettings(): MarketFeeSettings {
-  const itemOverrides: Record<string, number> = { relic_fragment_gift_box: 1800 };
-  for (const id of ALL_WORLD_BOSS_COLLECTIBLES.keys()) {
-    itemOverrides[id] = 1000;
-  }
   return {
     fishBasisPoints: 500,
     itemBasisPoints: 1500,
     gearBasisPoints: 1500,
-    itemOverrides,
+    worldBossCollectibleBasisPoints: 1000,
+    crystalBasisPoints: 1500,
+    relicGiftBoxBasisPoints: 1800,
   };
 }
 
-// 把任意输入（后台 PUT / 数据库旧值）归一化成合法设置；itemOverrides 丢弃非法条目。
-// 这是全量替换接口：输入不是合法对象 → 整体回退出厂默认；itemOverrides 字段缺失（调用方忘传）
-// → 沿用默认覆盖表，避免特殊税率被静默清空；显式传 {}（含对象）才表示"清空全部单品覆盖"。
+// 把任意输入（后台 PUT / 数据库旧值）归一化成合法设置：逐字段钳制，缺失/非法字段回退默认。
+// 这是全量替换接口：输入不是合法对象 → 整体回退出厂默认。
+// 兼容旧结构：数据库里若还存着旧版 itemOverrides 字段，这里直接忽略（新字段缺失回退默认，
+// 后台重新保存一次即写入新结构），无需数据迁移。
 export function normalizeMarketFeeSettings(input: unknown): MarketFeeSettings {
   const fallback = defaultMarketFeeSettings();
   if (!input || typeof input !== 'object' || Array.isArray(input)) {
     return fallback;
   }
   const raw = input as Record<string, unknown>;
-  const itemOverrides: Record<string, number> = {};
-  let overridesProvided = false;
-  const rawOverrides = raw.itemOverrides;
-  if (rawOverrides && typeof rawOverrides === 'object' && !Array.isArray(rawOverrides)) {
-    overridesProvided = true;
-    for (const [key, value] of Object.entries(rawOverrides as Record<string, unknown>)) {
-      if (!key) continue;
-      // null / undefined / 空串 / 非数字 → 丢弃（语义 = 跟随道具市场默认），绝不落成 0。
-      if (value === null || value === undefined || value === '') continue;
-      const num = typeof value === 'number' ? value : Number(value);
-      if (!Number.isFinite(num)) continue;
-      itemOverrides[key] = clampBasisPoints(num, fallback.itemBasisPoints);
-    }
-  }
   return {
     fishBasisPoints: clampBasisPoints(raw.fishBasisPoints, fallback.fishBasisPoints),
     itemBasisPoints: clampBasisPoints(raw.itemBasisPoints, fallback.itemBasisPoints),
     gearBasisPoints: clampBasisPoints(raw.gearBasisPoints, fallback.gearBasisPoints),
-    itemOverrides: overridesProvided ? itemOverrides : fallback.itemOverrides,
+    worldBossCollectibleBasisPoints: clampBasisPoints(raw.worldBossCollectibleBasisPoints, fallback.worldBossCollectibleBasisPoints),
+    crystalBasisPoints: clampBasisPoints(raw.crystalBasisPoints, fallback.crystalBasisPoints),
+    relicGiftBoxBasisPoints: clampBasisPoints(raw.relicGiftBoxBasisPoints, fallback.relicGiftBoxBasisPoints),
   };
 }
 
@@ -91,10 +90,10 @@ export async function saveMarketFeeSettings(value: unknown, conn: any = db): Pro
   return normalized;
 }
 
-// 下单时解析某道具的实际税率：单品覆盖优先，否则用道具市场通用税率。
+// 下单时解析某道具的实际税率：特殊单品（遗物礼盒）> 组（世界首领收藏品/结晶）> 道具市场通用。
 export function resolveItemFeeBasisPoints(feeSettings: MarketFeeSettings, itemId: string): number {
-  const override = feeSettings.itemOverrides[itemId];
-  return typeof override === 'number' && Number.isFinite(override)
-    ? clampBasisPoints(override, feeSettings.itemBasisPoints)
-    : feeSettings.itemBasisPoints;
+  if (itemId === RELIC_GIFT_BOX_ITEM_ID) return feeSettings.relicGiftBoxBasisPoints;
+  if (ALL_WORLD_BOSS_COLLECTIBLES.has(itemId)) return feeSettings.worldBossCollectibleBasisPoints;
+  if (CRYSTAL_ITEM_IDS.has(itemId)) return feeSettings.crystalBasisPoints;
+  return feeSettings.itemBasisPoints;
 }

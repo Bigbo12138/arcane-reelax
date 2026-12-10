@@ -347,37 +347,46 @@ export function AdminSettingsTab({ toast }: { toast: Toast }) {
   );
 }
 
+type MarketFeeKey = 'fish' | 'item' | 'gear' | 'worldBoss' | 'crystal' | 'relicBox';
+
 export function MarketFeesEditor({ toast }: { toast: Toast }) {
   const { data, error, reload } = useLoad<any>('/api/admin/market/fees');
-  const [rates, setRates] = useState<{ fish: string; item: string; gear: string }>({ fish: '', item: '', gear: '' });
-  const [overrides, setOverrides] = useState<Record<string, string>>({});
+  const [rates, setRates] = useState<Record<MarketFeeKey, string>>({ fish: '', item: '', gear: '', worldBoss: '', crystal: '', relicBox: '' });
   const [saving, setSaving] = useState(false);
   const fees = data?.fees;
 
   useEffect(() => {
     if (!fees) return;
-    setRates({ fish: String(fees.fishBasisPoints / 100), item: String(fees.itemBasisPoints / 100), gear: String(fees.gearBasisPoints / 100) });
-    setOverrides(Object.fromEntries(Object.entries(fees.itemOverrides ?? {}).map(([k, v]: any) => [k, String(v / 100)])));
+    setRates({
+      fish: String(fees.fishBasisPoints / 100),
+      item: String(fees.itemBasisPoints / 100),
+      gear: String(fees.gearBasisPoints / 100),
+      worldBoss: String(fees.worldBossCollectibleBasisPoints / 100),
+      crystal: String(fees.crystalBasisPoints / 100),
+      relicBox: String(fees.relicGiftBoxBasisPoints / 100),
+    });
   }, [fees]);
 
   const save = async () => {
     const toBp = (v: string) => Math.round(Number(v) * 100);
-    if (![rates.fish, rates.item, rates.gear].every((v) => v !== '' && Number.isFinite(Number(v)))) { toast('三个市场税率都必须是数字'); return; }
-    const itemOverrides: Record<string, number> = {};
-    for (const [itemId, v] of Object.entries(overrides)) {
-      if (v === '' || !Number.isFinite(Number(v))) continue;
-      itemOverrides[itemId] = toBp(v);
-    }
+    if (Object.values(rates).some((v) => v === '' || !Number.isFinite(Number(v)))) { toast('六个税率都必须是数字'); return; }
     setSaving(true);
     try {
-      await apiPut('/api/admin/market/fees', { fees: { fishBasisPoints: toBp(rates.fish), itemBasisPoints: toBp(rates.item), gearBasisPoints: toBp(rates.gear), itemOverrides } });
+      await apiPut('/api/admin/market/fees', { fees: {
+        fishBasisPoints: toBp(rates.fish),
+        itemBasisPoints: toBp(rates.item),
+        gearBasisPoints: toBp(rates.gear),
+        worldBossCollectibleBasisPoints: toBp(rates.worldBoss),
+        crystalBasisPoints: toBp(rates.crystal),
+        relicGiftBoxBasisPoints: toBp(rates.relicBox),
+      } });
       toast('市场税率已保存，只对之后新挂的单生效');
       await reload();
     } catch (e: any) { toast(`保存失败：${e.message}`); }
     finally { setSaving(false); }
   };
 
-  const rateRow = (key: 'fish' | 'item' | 'gear', label: string, hint: string, withButton: boolean) => (
+  const rateRow = (key: MarketFeeKey, label: string, hint: string, withButton: boolean) => (
     <div className="admin-setting-row" key={key}>
       <div><b>{label}</b><small>{hint}</small></div>
       <input type="number" min={0} max={50} step={0.1} value={rates[key]} onChange={(e) => setRates({ ...rates, [key]: e.target.value })} />
@@ -391,22 +400,15 @@ export function MarketFeesEditor({ toast }: { toast: Toast }) {
       {error && <div className="operation-error">{error}</div>}
       {fees && (
         <>
-          <small>百分比 0–50；税率在挂单创建时按快照写入，修改只影响之后新挂的单。道具单品税率留空表示跟随道具市场默认。</small>
+          <small>百分比 0–50；税率在挂单创建时按快照写入，修改只影响之后新挂的单。</small>
           <div className="admin-settings-list">
             {rateRow('fish', '鱼市场卖单税率', '默认 5%', false)}
-            {rateRow('item', '道具市场卖单税率', '默认 15%，单品可在下方覆盖', false)}
-            {rateRow('gear', '装备市场卖单税率', '默认 15%', true)}
+            {rateRow('gear', '装备市场卖单税率', '默认 15%', false)}
+            {rateRow('item', '道具市场卖单税率', '默认 15%，炉岩碳等其余道具适用', false)}
+            {rateRow('worldBoss', '世界首领收藏品税率', '全部收藏品一组，默认 10%', false)}
+            {rateRow('crystal', '结晶税率', '传说/神话/奇异结晶一组，默认 15%', false)}
+            {rateRow('relicBox', '遗物碎片礼盒税率', '单品，默认 18%', true)}
           </div>
-          <div className="admin-table-wrap"><table className="admin-table"><thead><tr><th>道具</th><th>ID</th><th>单品税率 %</th><th>操作</th></tr></thead><tbody>
-            {(data?.itemCatalog ?? []).map((it: any) => (
-              <tr key={it.itemId}>
-                <td>{it.name}</td>
-                <td className="mono">{it.itemId}</td>
-                <td><input type="number" min={0} max={50} step={0.1} style={{ width: 90 }} value={overrides[it.itemId] ?? ''} placeholder={`默认 ${fees.itemBasisPoints / 100}%`} onChange={(e) => setOverrides({ ...overrides, [it.itemId]: e.target.value })} /></td>
-                <td>{overrides[it.itemId] !== undefined && <button className="danger-button" onClick={() => setOverrides((prev) => { const next = { ...prev }; delete next[it.itemId]; return next; })}>跟随默认</button>}</td>
-              </tr>
-            ))}
-          </tbody></table></div>
         </>
       )}
     </section>

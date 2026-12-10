@@ -23,7 +23,6 @@ import { loadSacrificeWindowHours, updateSacrificeWindowHours, sacrificeWindowBo
 import { loadCheckInRewards, updateCheckInRewards, DEFAULT_CHECKIN_REWARDS, CHECKIN_REWARD_LIMITS } from '../services/dailyCheckInConfig.js';
 import { INVENTORY_ITEMS } from '../constants.js';
 import { loadMarketFeeSettings, saveMarketFeeSettings, MARKET_FEE_SETTINGS_KEY } from '../services/marketFees.js';
-import { ALL_WORLD_BOSS_COLLECTIBLES } from './worldBoss.js';
 import { settleArcaneRound } from './competition.js';
 import { invalidateArcaneSurgeWeatherCache, consumeArcaneSurgeOverride } from '../services/weather.js';
 import { getTestClockState, setTestClockTo, skipTestClockDays, resetTestClock, serverNow } from '../services/testClock.js';
@@ -1023,12 +1022,7 @@ export async function registerAdminRoutes(app: FastifyInstance) {
   app.get('/api/admin/market/fees', async (req, reply) => {
     await requireAdmin(req, reply);
     const fees = await loadMarketFeeSettings();
-    // 后台编辑所需的单品目录：通用道具 + 世界首领收藏品（后台不掌握收藏品 id，由服务端下发）。
-    const itemCatalog = [
-      ...INVENTORY_ITEMS.map((item) => ({ itemId: item.itemId, name: item.name })),
-      ...Array.from(ALL_WORLD_BOSS_COLLECTIBLES.values()).map((c) => ({ itemId: c.id, name: c.name })),
-    ];
-    return { fees, itemCatalog };
+    return { fees };
   });
 
   app.put('/api/admin/market/fees', async (req, reply) => {
