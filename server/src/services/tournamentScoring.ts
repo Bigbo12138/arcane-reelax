@@ -293,9 +293,11 @@ export interface WeeklyGroupCount {
 }
 
 /**
- * 周赛分组选择（只影响新加入的玩家，不改动已有分组）：
+ * 周赛分组选择（只影响新加入的玩家；已有分组一律不动，真人组绝不被拆散）：
  * - 真人：优先进入「已有真人且未满」的组（真人越多越优先），让真人极易同组；
- *   没有这样的组时新开一组（哪怕存在未满的纯人机组）。
+ *   若所有「有真人的组」都已满，由 assignWeeklyTournamentGroupTx 触发让位逻辑
+ *   （见 planWeeklyRealEviction）：从真人最多的满组挪走最近加入的人机腾位；
+ *   实在无可挪的人机时才新开一组（哪怕存在未满的纯人机组）。
  * - 人机：真人不足时补位——优先填满「有真人且未满」的组（真人越多越优先）；
  *   其次进入未满的纯人机组；都没有时新开一组。
  */
@@ -314,6 +316,48 @@ export function pickWeeklyGroupForPlayer(isBot: boolean, groupCounts: WeeklyGrou
   return realGroups.length > 0 ? realGroups[0]!.groupPublicId : nextGroupId;
 }
 
+export interface WeeklyGroupMemberInfo {
+  playerId: string;
+  groupPublicId: number;
+  isBot: boolean;
+  joinedAtMs: number;
+}
+
+export interface WeeklyEvictionPlan {
+  evictPlayerId: string;
+  fromGroupId: number;
+  toGroupId: number;
+}
+
+/**
+ * 真人让位决策（纯函数）：真人面前所有「有真人的组」都已满时，
+ * 从「真人最多」的满组开始找可挪的人机（同组最近加入者优先，真人满组无人机则看下一个候选）；
+ * 人机去处 = 未满的纯人机组（组号小者优先），没有则新开一组（最大组号 + 1）。
+ * 挪走人机后空出的原组号即真人落组位。找不到可挪的人机时返回 null（真人退回新开一组）。
+ */
+export function planWeeklyRealEviction(groupCounts: WeeklyGroupCount[], members: WeeklyGroupMemberInfo[]): WeeklyEvictionPlan | null {
+  const sorted = [...groupCounts].sort((a, b) => a.groupPublicId - b.groupPublicId);
+  const nextGroupId = sorted.length > 0 ? sorted[sorted.length - 1]!.groupPublicId + 1 : 1;
+  const candidates = sorted
+    .filter((g) => g.cnt >= WEEKLY_GROUP_MAX_SIZE && g.realCnt > 0)
+    .sort((a, b) => b.realCnt - a.realCnt || a.groupPublicId - b.groupPublicId);
+  for (const cand of candidates) {
+    const evictee = members
+      .filter((m) => m.groupPublicId === cand.groupPublicId && m.isBot)
+      .sort((a, b) => b.joinedAtMs - a.joinedAtMs)[0];
+    if (!evictee) continue;
+    const pureBotOpen = sorted
+      .filter((x) => x.realCnt === 0 && x.cnt < WEEKLY_GROUP_MAX_SIZE)
+      .sort((a, b) => a.groupPublicId - b.groupPublicId)[0];
+    return {
+      evictPlayerId: evictee.playerId,
+      fromGroupId: cand.groupPublicId,
+      toGroupId: pureBotOpen ? pureBotOpen.groupPublicId : nextGroupId,
+    };
+  }
+  return null;
+}
+
 export async function assignWeeklyTournamentGroupTx(tx: any, cycleSequence: number, playerId: string) {
   const existing = (await tx.select().from(schema.weeklyTournamentGroups).where(and(
     eq(schema.weeklyTournamentGroups.cycleSequence, cycleSequence),
@@ -330,6 +374,10 @@ export async function assignWeeklyTournamentGroupTx(tx: any, cycleSequence: numb
   const email = String(accountRow?.email ?? '').toLowerCase();
   const isBot = email.endsWith('@bot.reelax.local') || email.endsWith('@system.reelax.local');
 
+  // 首次落组有两个并发入口（赛事面板首看、钓鱼计分），用事务级 advisory lock
+  // 把「读分组计数 → 选组/让位 → 写入」整体串行化，防止并发下重复让位或超员。
+  await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${'weekly-tournament-group:' + cycleSequence})::bigint)`);
+
   const groupCounts: WeeklyGroupCount[] = (await tx
     .select({
       groupPublicId: schema.weeklyTournamentGroups.groupPublicId,
@@ -344,7 +392,49 @@ export async function assignWeeklyTournamentGroupTx(tx: any, cycleSequence: numb
     .orderBy(asc(schema.weeklyTournamentGroups.groupPublicId)))
     .map((g: any) => ({ groupPublicId: Number(g.groupPublicId), cnt: Number(g.cnt), realCnt: Number(g.realCnt) }));
 
-  const targetGroupId = pickWeeklyGroupForPlayer(isBot, groupCounts);
+  let targetGroupId = pickWeeklyGroupForPlayer(isBot, groupCounts);
+
+  // 真人落组：若所有「有真人的组」都满了，从真人最多的满组把最近加入的人机
+  // 挪去纯人机组或新组（连带挪其本周计分记录，保持按组分榜口径一致），把位置让给真人。
+  if (!isBot && !groupCounts.some((g) => g.realCnt > 0 && g.cnt < WEEKLY_GROUP_MAX_SIZE)) {
+    const memberRows: WeeklyGroupMemberInfo[] = (await tx
+      .select({
+        playerId: schema.weeklyTournamentGroups.playerId,
+        groupPublicId: schema.weeklyTournamentGroups.groupPublicId,
+        createdAt: schema.weeklyTournamentGroups.createdAt,
+        email: schema.accounts.email,
+      })
+      .from(schema.weeklyTournamentGroups)
+      .innerJoin(schema.players, eq(schema.players.id, schema.weeklyTournamentGroups.playerId))
+      .innerJoin(schema.accounts, eq(schema.accounts.id, schema.players.accountId))
+      .where(eq(schema.weeklyTournamentGroups.cycleSequence, cycleSequence)))
+      .map((m: any) => {
+        const e = String(m.email ?? '').toLowerCase();
+        const t = m.createdAt instanceof Date ? m.createdAt.getTime() : new Date(m.createdAt).getTime();
+        return {
+          playerId: String(m.playerId),
+          groupPublicId: Number(m.groupPublicId),
+          isBot: e.endsWith('@bot.reelax.local') || e.endsWith('@system.reelax.local'),
+          joinedAtMs: Number.isFinite(t) ? t : 0,
+        };
+      });
+    const plan = planWeeklyRealEviction(groupCounts, memberRows);
+    if (plan) {
+      await tx.update(schema.weeklyTournamentGroups)
+        .set({ groupPublicId: plan.toGroupId })
+        .where(and(
+          eq(schema.weeklyTournamentGroups.cycleSequence, cycleSequence),
+          eq(schema.weeklyTournamentGroups.playerId, plan.evictPlayerId),
+        ));
+      await tx.update(schema.weeklyTournamentCatchEvents)
+        .set({ groupPublicId: plan.toGroupId })
+        .where(and(
+          eq(schema.weeklyTournamentCatchEvents.cycleSequence, cycleSequence),
+          eq(schema.weeklyTournamentCatchEvents.playerId, plan.evictPlayerId),
+        ));
+      targetGroupId = plan.fromGroupId;
+    }
+  }
 
   await tx.insert(schema.weeklyTournamentGroups).values({
     cycleSequence,
