@@ -192,7 +192,7 @@ const WORLD_BOSS_COLLECTIBLES: Record<string, WorldBossCollectible[]> = {
   ],
 };
 
-const ALL_WORLD_BOSS_COLLECTIBLES = new Map<string, WorldBossCollectible>(
+export const ALL_WORLD_BOSS_COLLECTIBLES = new Map<string, WorldBossCollectible>(
   Object.values(WORLD_BOSS_COLLECTIBLES).flat().map((item) => [item.id, item]),
 );
 
@@ -323,6 +323,17 @@ function sessionKey(slotIndex: number) {
   return `wb-session:${slotIndex}`;
 }
 
+// 世界首领按「全局场次序数」轮换：序数 = 第几天 × 每天场次数 + 当天第几场，再对 BOSS_ROSTER 取模。
+// 旧实现 slotIndex % 4 因 slotIndex = 24d + {11,19} 而 24 ≡ 0 (mod 4)、11 ≡ 19 ≡ 3 (mod 4)，恒为 3，
+// 导致每个场次都固定命中同一个 boss（磐石古灵·无末玄龟）。
+export function worldBossSlotBossIndex(slotIndex: number): number {
+  const dayIndex = Math.floor(slotIndex / 24);
+  const hour = ((slotIndex % 24) + 24) % 24;
+  const slotOfDay = WORLD_BOSS_PREPARE_HOURS.indexOf(hour);
+  const slotOrdinal = dayIndex * WORLD_BOSS_PREPARE_HOURS.length + (slotOfDay >= 0 ? slotOfDay : 0);
+  return Math.abs(slotOrdinal) % BOSS_ROSTER.length;
+}
+
 export async function loadOrCreateSession(nowMs = Date.now(), mutate?: (session: StoredWorldBossSession) => boolean): Promise<{ session: StoredWorldBossSession | null; nextPrepareAt: string }> {
   const info = currentSlotInfo(nowMs);
   const nextPrepareAt = new Date(info.nextPrepareAtMs).toISOString();
@@ -336,7 +347,7 @@ export async function loadOrCreateSession(nowMs = Date.now(), mutate?: (session:
     await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext('world-boss-session'), ${info.slotIndex})`);
     const key = sessionKey(info.slotIndex);
     const row = (await tx.select().from(schema.globalSettings).where(eq(schema.globalSettings.key, key)))[0];
-    const bossIndex = Math.abs(info.slotIndex) % BOSS_ROSTER.length;
+    const bossIndex = worldBossSlotBossIndex(info.slotIndex);
     const bossTemplate = BOSS_ROSTER[bossIndex]!;
 
     let dirty = false;
@@ -344,7 +355,9 @@ export async function loadOrCreateSession(nowMs = Date.now(), mutate?: (session:
     if (row?.value && typeof row.value === 'object') {
       state = row.value as StoredWorldBossSession;
     } else {
-      const previousKey = sessionKey(info.slotIndex - BOSS_ROSTER.length);
+      // 上一场同一 boss 的会话 key：boss 按 4 场一轮换、每天 2 场 → 一轮 = 2 天 = 48 小时。
+      // 旧代码 slotIndex - BOSS_ROSTER.length（=−4），而真实会话 key 只可能是 24d+11 / 24d+19，永远查不到（死代码）。
+      const previousKey = sessionKey(info.slotIndex - 24 * (BOSS_ROSTER.length / WORLD_BOSS_PREPARE_HOURS.length));
       const previousRow = (await tx.select().from(schema.globalSettings).where(eq(schema.globalSettings.key, previousKey)))[0];
       const previousState = previousRow?.value && typeof previousRow.value === 'object'
         ? (previousRow.value as StoredWorldBossSession)
@@ -758,7 +771,17 @@ export async function registerWorldBossRoutes(app: FastifyInstance) {
     const ctx = await loadPlayerContext(player.id);
     const effectiveStats = worldBossEffectiveStats(ctx, new Date(nowMs));
     const { session } = await loadOrCreateSession(nowMs, (state) => {
-      if ((state.status !== 'preparing' && state.status !== 'active') || state.participants[player.id]) return false;
+      if (state.status !== 'preparing' && state.status !== 'active') return false;
+      const existing = state.participants[player.id];
+      if (existing) {
+        // 未造成伤害前可自由切换攻击属性；已造成伤害后锁定（开战约 3 秒内自动攻击即累计伤害）
+        if (existing.damage > 0) {
+          throw new AppError('WORLD_BOSS_SELECTION_LOCKED', '已对世界首领造成伤害，本场攻击属性已锁定。');
+        }
+        existing.selectedStat = stat;
+        existing.statValue = Number(effectiveStats[stat] ?? 100);
+        return true;
+      }
       state.participants[player.id] = {
         selectedStat: stat,
         statValue: Number(effectiveStats[stat] ?? 100),

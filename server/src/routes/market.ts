@@ -22,6 +22,7 @@ import {
   mergeOfficialBuybackIntoLevels,
   resolveFishOrderExecutionPrice,
 } from '../services/officialFishBuyback.js';
+import { ALL_WORLD_BOSS_COLLECTIBLES } from './worldBoss.js';
 
 const FEE_BP = MARKET_CONFIG.sellerFeeBasisPoints;
 
@@ -1010,6 +1011,11 @@ async function saveMarketItemCounts(playerId: string, value: Record<string, numb
 }
 
 function itemDefinition(itemId: string) {
+  // 世界首领收藏品：使用真实定义（名称/描述/真实图片路径），旧 fallback 指向不存在的 /fish/b_001_common_01.webp 导致市场无图
+  const collectible = ALL_WORLD_BOSS_COLLECTIBLES.get(itemId);
+  if (collectible) {
+    return { itemId: collectible.id, name: collectible.name, description: collectible.description, imagePath: collectible.imagePath, marketSellerFeeBasisPoints: 1000, category: 'world_boss_collectible' };
+  }
   return ITEM_DEFINITIONS[itemId] ?? { itemId, name: itemId, description: '', imagePath: '/fish/b_001_common_01.webp', marketSellerFeeBasisPoints: 1000, category: 'material' };
 }
 
