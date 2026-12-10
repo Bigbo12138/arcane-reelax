@@ -463,8 +463,12 @@ export async function registerContentRoutes(app: FastifyInstance) {
 
   app.get('/api/meta/frontend-release', async () => ({
     version: APP_VERSION,
-    releasedAt: '2026-12-09',
+    releasedAt: '2026-12-10',
     changes: [
+      { kind: 'fix', description: '修复世界首领轮换：此前每个场次都固定是「磐石古灵·无末玄龟」，现按场次顺序在四种首领之间正常轮换。' },
+      { kind: 'fix', description: '修复世界首领攻击属性切换：造成伤害前可自由切换攻击属性，一旦造成伤害则本场锁定；此前选定后无法更改。' },
+      { kind: 'fix', description: '修复市场交易中世界首领收藏品不显示图片的问题，现展示真实名称、描述与图片。' },
+      { kind: 'fix', description: '修复世界首领弱点继承：连续两场同一首领时，弱点属性不再与上一场重复（此前该规避逻辑未生效）。' },
       { kind: 'feature', description: '玩家端新增自动更新检测：服务端更新后页面顶部弹窗提示并开始 10 秒倒计时，倒计时结束自动刷新页面；每 2 分钟静默检测一次，页面切到后台时不打扰，10 分钟内已提示过则改为手动点击刷新，防止反复刷新。' },
       { kind: 'fix', description: '修复奥秘涌流天气结束后，地图界面各地图仍显示「奥秘涌流」而不是实际天气的问题（刷新时机改为跟随天气实际结束点）。' },
       { kind: 'fix', description: '修复后台「发布公告」表单布局错乱的问题。' },

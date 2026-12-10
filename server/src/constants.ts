@@ -1,7 +1,7 @@
 // 应用版本唯一来源：/api/health 与 /api/meta/frontend-release 共用。
 // 发版只改这里 + package.json（三处）+ bundle NS 首条 + index.html ?v=，
 // verify-current-frontend.mjs 与 appVersion.test.ts 守护一致性。
-export const APP_VERSION = '0.30.4';
+export const APP_VERSION = '0.30.5';
 
 export const RARITIES = [
   { id: 'common', name: '普通', colors: ['#9CA3AF'], order: 0 },
