@@ -1,7 +1,7 @@
 // 应用版本唯一来源：/api/health 与 /api/meta/frontend-release 共用。
 // 发版只改这里 + package.json（三处）+ bundle NS 首条 + index.html ?v=，
 // verify-current-frontend.mjs 与 appVersion.test.ts 守护一致性。
-export const APP_VERSION = '0.30.7';
+export const APP_VERSION = '0.30.8';
 
 export const RARITIES = [
   { id: 'common', name: '普通', colors: ['#9CA3AF'], order: 0 },
@@ -39,6 +39,8 @@ export const INVENTORY_ITEMS = [
 
 export const MARKET_CONFIG = {
   maxActiveOrdersPerPlayer: 50,
+  // 人机专用：单个鱼种最多几条活跃卖单（防止 ±8% 价格抖动把同一鱼种拆成数百条单）
+  maxActiveOrdersPerFishPerBot: 3,
   maxFishOrderQuantity: 100000,
   orderDurationSeconds: 604800,
   sellerFeeBasisPoints: 500,

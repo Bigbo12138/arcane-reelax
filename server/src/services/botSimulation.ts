@@ -926,7 +926,8 @@ async function simulateBotFishingTick(botMap: Map<string, BotRuntimeEntry>) {
   }
 
   const fishById = new Map(allFish.map((f) => [f.id, f]));
-  const tickFishToList = new Map<string, { quantity: number; sellerId: string }>();
+  // key = `${fishId}\u0000${sellerId}`：同一鱼种不同人机各算各的，不能都记到第一个卖家头上
+  const tickFishToList = new Map<string, { fishId: string; quantity: number; sellerId: string }>();
   const weatherCache = new Map<string, any>();
   const castsToRoll = isTournamentActive ? CASTS_PER_TOURNAMENT_TICK : CASTS_PER_NORMAL_CYCLE;
   // 专精需求：钓到的目标鱼保留进库存（供专精贡献），其余照旧挂卖——仿真人「留需要的、卖多余的」
@@ -1280,11 +1281,12 @@ async function simulateBotFishingTick(botMap: Map<string, BotRuntimeEntry>) {
         const retained = Math.min(qty, masteryNeeds.get(info.playerId)?.get(fishId) ?? 0);
         const toList = qty - retained;
         if (toList <= 0) continue;
-        const prev = tickFishToList.get(fishId);
+        const listKey = `${fishId}\u0000${info.playerId}`;
+        const prev = tickFishToList.get(listKey);
         if (prev) {
           prev.quantity += toList;
         } else {
-          tickFishToList.set(fishId, { quantity: toList, sellerId: info.playerId });
+          tickFishToList.set(listKey, { fishId, quantity: toList, sellerId: info.playerId });
         }
       }
     } catch (err) {

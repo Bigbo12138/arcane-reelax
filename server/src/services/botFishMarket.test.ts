@@ -2,11 +2,13 @@ import { describe, it, expect } from 'vitest';
 import { RARITY_ORDER } from '../constants.js';
 import {
   BOT_FISH_LISTING_PRICE_MULTIPLIERS,
+  canListAnotherBotOrder,
   clampBotBuyPriceBelowBotAsks,
   clampBotSellPriceAboveBotBids,
   getBotFishListingMultiplier,
   getBotFishListingUnitPrice,
   isBotAccountEmail,
+  pricesMergeable,
 } from './botFishMarket.js';
 import { getOfficialFishBuybackPrice } from './officialFishBuyback.js';
 
@@ -89,6 +91,41 @@ describe('botFishMarket', () => {
       expect(clamped).not.toBe(null);
       expect(clamped!).toBeLessThan(ask);
     }
+  });
+
+  it('pricesMergeable: 同价 / 差 1 金币 / 差 ≤0.5% 视为附近价，其余不合并', () => {
+    expect(pricesMergeable(100, 100)).toBe(true);
+    // 差 1 金币：任何价位都算附近价（小额鱼避免被拆单）
+    expect(pricesMergeable(2, 3)).toBe(true);
+    expect(pricesMergeable(150, 151)).toBe(true);
+    // 差 0.5%：1000 → 1005 合并，1006 不合并
+    expect(pricesMergeable(1000, 1005)).toBe(true);
+    expect(pricesMergeable(1000, 1006)).toBe(false);
+    // 价款不对称时按高价为基准
+    expect(pricesMergeable(1006, 1000)).toBe(false);
+    // 非法输入一律不合并
+    expect(pricesMergeable(Number.NaN, 100)).toBe(false);
+    expect(pricesMergeable(100, Number.POSITIVE_INFINITY)).toBe(false);
+    expect(pricesMergeable(0, 0)).toBe(true);
+    expect(pricesMergeable(-5, -5)).toBe(true);
+  });
+
+  it('canListAnotherBotOrder: 活跃单或同鱼种单达到上限即拒绝新开', () => {
+    const base = {
+      activeOrdersInDb: 0, tickOrdersAdded: 0, maxActiveOrders: 50,
+      activeFishOrdersInDb: 0, tickFishOrdersAdded: 0, maxActiveOrdersPerFish: 3,
+    };
+    expect(canListAnotherBotOrder(base)).toBe(true);
+    // 总数：库内 + 本 tick 已达上限 → 拒绝
+    expect(canListAnotherBotOrder({ ...base, activeOrdersInDb: 50 })).toBe(false);
+    expect(canListAnotherBotOrder({ ...base, activeOrdersInDb: 49, tickOrdersAdded: 1 })).toBe(false);
+    // 本 tick 新增让总数触顶也算拒绝（这正是旧实现在事务外漏掉的并发穿透）
+    expect(canListAnotherBotOrder({ ...base, activeOrdersInDb: 48, tickOrdersAdded: 2 })).toBe(false);
+    expect(canListAnotherBotOrder({ ...base, activeOrdersInDb: 48, tickOrdersAdded: 1 })).toBe(true);
+    // 同鱼种：库内 + 本 tick 达 3 张 → 拒绝
+    expect(canListAnotherBotOrder({ ...base, activeFishOrdersInDb: 3 })).toBe(false);
+    expect(canListAnotherBotOrder({ ...base, activeFishOrdersInDb: 2, tickFishOrdersAdded: 1 })).toBe(false);
+    expect(canListAnotherBotOrder({ ...base, activeFishOrdersInDb: 2, tickFishOrdersAdded: 0 })).toBe(true);
   });
 
   it('detects bot emails accurately', () => {

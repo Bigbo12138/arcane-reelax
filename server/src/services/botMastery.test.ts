@@ -143,14 +143,22 @@ describe('接线守护（源码级，防「定义了没调用」）', () => {
     expect(market).toContain('const playerAsk = await cheapestPlayerAsk(fishId)');
     expect(market).toContain('const buybackFloor = getOfficialFishBuybackPrice(fish)');
     expect(market).toContain('Math.min(quantity, MAX_BOT_ORDER_QUANTITY)');
-    expect(market).toContain('activeOrderCount < MARKET_CONFIG.maxActiveOrdersPerPlayer');
-    expect(market).toContain('retainFishInInventory(entry.sellerId, fishId, retained)');
+    // 挂单上限改为「事务内持锁 + 本 tick 计数」双重裁决（旧的事务外 activeOrderCount 检查已移除）
+    expect(market).toContain('canListAnotherBotOrder({');
+    expect(market).toContain('tickOrdersBySeller.get(sellerId)');
+    expect(market).not.toContain('activeOrderCount < MARKET_CONFIG.maxActiveOrdersPerPlayer');
+    expect(market).toContain('retainFishInInventory(sellerId, fishId, retained)');
+  });
+  it('同鱼种宽松合并：附近价（±1 或 0.5%）且未满量的人机单直接加量，不再拆成数百条单', () => {
+    expect(market).toContain('export function pricesMergeable');
+    expect(market).toContain('pricesMergeable(finalUnitPrice, Number(r.limitUnitPrice))');
+    expect(market).toContain('const maxPerFish = MARKET_CONFIG.maxActiveOrdersPerFishPerBot ?? 3');
   });
   it('盘口不变量：人机卖价钳到最高人机求购+1，人机求购价钳到最低人机卖价−1（均持锁复核）', () => {
     // 卖侧：listBotCaughtFishOnMarket 持锁查现存最高人机求购并抬价，合并查找与插入都用钳后价
     expect(market).toContain("hashtext(${'market:fish:' + fishId})");
     expect(market).toContain('const finalUnitPrice = clampBotSellPriceAboveBotBids(unitPrice, botBids.length ? Number(botBids[0].price) : null)');
-    expect(market).toContain('eq(schema.marketOrders.limitUnitPrice, finalUnitPrice)');
+    // 合并与插入都用钳后价（合并判定改为 pricesMergeable(finalUnitPrice, ...)，插入仍写 finalUnitPrice）
     expect(market).toContain('limitUnitPrice: finalUnitPrice');
     // 买侧：postBuyOrder 持锁查现存最低人机卖价并压价，无处可压则放弃本次挂求购
     expect(mastery).toContain("import { clampBotBuyPriceBelowBotAsks, getBotFishListingMultiplier } from './botFishMarket.js'");
