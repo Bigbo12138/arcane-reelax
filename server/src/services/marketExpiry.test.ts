@@ -44,7 +44,9 @@ describe('到期清扫接线（源码级）', () => {
   it('tick 已接线：既有的 30 秒定时任务里调用合并清扫（不新增定时器）', () => {
     expect(jobs).toContain("import { sweepExpiredMarketOrders } from './marketExpiry.js'");
     expect(jobs).toContain('const marketExpiryTick = async () => {');
-    expect(jobs).toContain('await sweepExpiredMarketOrders()');
+    // 必须是真实调用（不在注释里）：整行以 try { 开头，且不能是被注释掉的代码
+    expect(jobs).toMatch(/^\s*try \{ await sweepExpiredMarketOrders\(\); \} catch/m);
+    expect(jobs).not.toMatch(/^\s*\/\/.*sweepExpiredMarketOrders/m);
     // 原有 30s 周期不变
     expect((jobs.match(/setInterval\(/g) ?? []).length).toBeGreaterThan(0);
     expect(jobs).toContain('setInterval(marketExpiryTick, 30 * 1000)');
