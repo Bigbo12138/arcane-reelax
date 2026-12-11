@@ -15,6 +15,7 @@ import { loadPlayerContext } from '../services/playerState.js';
 import { withPlayerLock } from '../services/playerLock.js';
 import { createGearTradeSnapshot, tradeSnapshotGearPublic } from '../services/marketTradeSnapshot.js';
 import { closeMarketOrder, closedGearPublic, createOrderGearSnapshot, legacyOrderGearSnapshot, settleExpiredGearOrders } from '../services/marketOrderLifecycle.js';
+import { settleExpiredFishOrders } from '../services/marketExpiry.js';
 import {
   OFFICIAL_BUYBACK_DISPLAY_QUANTITY,
   ensureOfficialBuybackPlayerId,
@@ -156,7 +157,9 @@ export async function registerMarketRoutes(app: FastifyInstance) {
 
   app.get('/api/market/fish/:fishId/order-book', async (req, reply) => {
     const player = await requireAuth(req, reply);
+    // 该鱼种的到期鱼单先结算，避免过期挂单继续显示在盘口（其余鱼种由后台 30 秒超时任务处理）。
     const fishId = String((req.params as any).fishId);
+    await settleExpiredFishOrders({ fishId });
     const limit = Math.min(50, Math.max(1, Number((req.query as any).limit ?? 20)));
     const orderFetchLimit = Math.max(limit * 4, 200);
     const [fish, sells, buys, holding] = await Promise.all([
@@ -713,7 +716,7 @@ export async function registerMarketRoutes(app: FastifyInstance) {
 
   app.get('/api/barter/orders', async (req, reply) => {
     const player = await requireAuth(req, reply);
-    await settleExpiredBarterOrders();
+    // 交换单 7 天到期结算由每 30 秒的超时任务统一处理，列表只按 expiresAt 过滤，避免每次翻页全表扫描。
     const q = req.query as any;
     const limit = Math.min(30, Math.max(1, Number(q.limit ?? 20)));
     const offset = q.cursor ? parseOffsetCursor(q.cursor) : 0;
@@ -952,7 +955,7 @@ export async function registerMarketRoutes(app: FastifyInstance) {
 
   app.get('/api/barter/me/orders', async (req, reply) => {
     const player = await requireAuth(req, reply);
-    await settleExpiredBarterOrders();
+    // 到期结算由每 30 秒的超时任务统一处理；这里只读不写。
     const q = (req.query ?? {}) as any;
     const limit = Math.min(50, Math.max(1, Number(q.limit ?? 24)));
     const offset = parseOffsetCursor(q.cursor);
@@ -1630,20 +1633,6 @@ async function returnBarterEscrow(tx: any, order: any) {
     if (item.kind !== 'offer' || item.remainingQuantity <= 0) continue;
     await tx.insert(schema.playerInventoryFish).values({ playerId: order.ownerId, fishId: item.fishId, quantity: item.remainingQuantity })
       .onConflictDoUpdate({ target: [schema.playerInventoryFish.playerId, schema.playerInventoryFish.fishId], set: { quantity: sql`${schema.playerInventoryFish.quantity} + ${item.remainingQuantity}` } });
-  }
-}
-
-async function settleExpiredBarterOrders() {
-  const expired = await db.select().from(schema.barterOffers).where(and(
-    eq(schema.barterOffers.status, 'active'),
-    sql`${schema.barterOffers.expiresAt} <= now()`,
-  ));
-  for (const order of expired) {
-    await db.transaction(async (tx) => {
-      await returnBarterEscrow(tx, order);
-      await tx.update(schema.barterOffers).set({ status: 'expired', updatedAt: new Date() })
-        .where(and(eq(schema.barterOffers.id, order.id), eq(schema.barterOffers.status, 'active')));
-    });
   }
 }
 

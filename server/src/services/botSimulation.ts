@@ -931,7 +931,7 @@ async function simulateBotFishingTick(botMap: Map<string, BotRuntimeEntry>) {
   const weatherCache = new Map<string, any>();
   const castsToRoll = isTournamentActive ? CASTS_PER_TOURNAMENT_TICK : CASTS_PER_NORMAL_CYCLE;
   // 专精需求：钓到的目标鱼保留进库存（供专精贡献），其余照旧挂卖——仿真人「留需要的、卖多余的」
-  const masteryNeeds = await loadBotMasteryNeeds(batchIds);
+  const masteryNeeds = (await loadBotMasteryNeeds(batchIds)).needs;
 
   for (const info of batch) {
     if (!isTournamentActive && Math.random() > info.spec.activityRate) continue;

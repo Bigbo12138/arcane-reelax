@@ -1,4 +1,4 @@
-import { settleExpiredGearOrders } from './marketOrderLifecycle.js';
+import { sweepExpiredMarketOrders } from './marketExpiry.js';
 import { finalizeEndedWeeklyTournaments } from './weeklyTournamentSettlement.js';
 import { db } from '../db/client.js';
 import * as schema from '../db/schema.js';
@@ -606,11 +606,12 @@ export function startScheduledJobs() {
     } catch (e) { console.error('[job] event error', e); }
   };
   startBotSimulation();
-  const gearExpiryTick = async () => {
-    try { await settleExpiredGearOrders(); } catch (e) { console.error('[job] gear order expiry error', e); }
+  const marketExpiryTick = async () => {
+    // 超时下架：装备/鱼市卖单/鱼市求购单（7 天到期）与交换单，剩余资产一律退回背包。
+    try { await sweepExpiredMarketOrders(); } catch (e) { console.error('[job] market order expiry error', e); }
   };
-  setInterval(gearExpiryTick, 30 * 1000);
-  setTimeout(gearExpiryTick, 5000);
+  setInterval(marketExpiryTick, 30 * 1000);
+  setTimeout(marketExpiryTick, 5000);
   setInterval(run, 10 * 60 * 1000);
   setInterval(tournamentTick, 60 * 1000);
   setTimeout(run, 12000);

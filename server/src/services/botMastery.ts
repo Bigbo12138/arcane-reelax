@@ -2,7 +2,7 @@ import { and, asc, eq, inArray, sql } from 'drizzle-orm';
 import { db } from '../db/client.js';
 import * as schema from '../db/schema.js';
 import { MARKET_CONFIG } from '../constants.js';
-import { MASTERY_RARITIES, MAX_RARITY_LEAD, biomeMasteryCounts, computeMasteryBonusBasisPoints, computeMasteryRequiredQuantity, ensureNextMasteryTarget } from './mastery.js';
+import { MASTERY_RARITIES, biomeMasteryCounts, computeMasteryBonusBasisPoints, computeMasteryRequiredQuantity, ensureNextMasteryTarget } from './mastery.js';
 import { contributeMastery } from '../routes/progression.js';
 import { clampBotBuyPriceBelowBotAsks, getBotFishListingMultiplier } from './botFishMarket.js';
 import { matchFishBook } from '../routes/market.js';
@@ -26,6 +26,12 @@ export const BOT_MAX_BARTER_ORDERS = 3;
 export const BOT_BARTER_SURPLUS_MIN = 1;
 /** 购买预算占金币比例上限 */
 export const PURSUIT_BUDGET_RATIO = 0.1;
+/** 每 tick 每台人机最多处理的专精需求条数（多地图 × 多档并行后控制单次 DB 负载） */
+export const PURSUIT_NEEDS_PER_BOT = 3;
+/** 挂交换单时可用的付出鱼地图跨度：以人机缺的图为中心，前后各 span 张。 */
+export const BARTER_BIOME_SPAN = 3;
+/** 可挂/可接交换单的稀有度（神话及以上） */
+export const BARTER_RARITIES = ['mythic', 'exotic', 'arcane'] as const;
 
 /** 仿真人犹豫：被抽中也有概率「看了没买」；出手后进入不规则冷却（分钟） */
 export const PURSUIT_SKIP_PROBABILITY = 0.25;
@@ -55,53 +61,135 @@ export interface BotMasteryNeed {
 }
 
 /**
- * 计算一批人机当前的专精需求（当前地图、完成数最少且未领先 3 级的稀有度、第一个未完成目标）。
- * 返回 Map<playerId, Map<fishId, remaining>>，供钓鱼 tick 保留所需鱼与 pursuit 行为共用。
+ * 计算一批人机当前的专精需求：所有「已解锁地图 × 未完成目标」并行列出，不再只挑瓶颈档。
+ * 返回：
+ * - needs：Map<playerId, Map<fishId, remaining>>，供钓鱼 tick 保留所需鱼与 pursuit 共用；
+ * - needsByBot：Map<playerId, BotMasteryNeed[]>，按「当前地图优先、由近及远」排好序的逐条需求（含 targetId）。
+ * 同一鱼种出现在多条需求里时 needs 取最大缺口（保留鱼的目的是凑完成量）。
  */
-export async function loadBotMasteryNeeds(botPlayerIds: string[]): Promise<Map<string, Map<string, number>>> {
+export async function loadBotMasteryNeeds(
+  botPlayerIds: string[],
+): Promise<{ needs: Map<string, Map<string, number>>; needsByBot: Map<string, BotMasteryNeed[]> }> {
   const out = new Map<string, Map<string, number>>();
-  if (!botPlayerIds.length) return out;
-  const players = await db.select({ id: schema.players.id, currentBiomeId: schema.players.currentBiomeId })
-    .from(schema.players).where(inArray(schema.players.id, botPlayerIds));
-  const biomeIds = [...new Set(players.map((p) => p.currentBiomeId).filter(Boolean))] as string[];
-  if (!biomeIds.length) return out;
+  const needsByBot = new Map<string, BotMasteryNeed[]>();
+  if (!botPlayerIds.length) return { needs: out, needsByBot };
+  const [players, unlockedRows, biomes] = await Promise.all([
+    db.select({ id: schema.players.id, currentBiomeId: schema.players.currentBiomeId })
+      .from(schema.players).where(inArray(schema.players.id, botPlayerIds)),
+    db.select({ playerId: schema.playerBiomes.playerId, biomeId: schema.playerBiomes.biomeId })
+      .from(schema.playerBiomes).where(and(
+        inArray(schema.playerBiomes.playerId, botPlayerIds),
+        eq(schema.playerBiomes.isUnlocked, true),
+      )),
+    db.select({ id: schema.biomes.id, orderIndex: schema.biomes.orderIndex }).from(schema.biomes),
+  ]);
+  const unlockedByPlayer = new Map<string, Set<string>>();
+  for (const row of unlockedRows) {
+    const set = unlockedByPlayer.get(row.playerId) ?? new Set<string>();
+    set.add(row.biomeId);
+    unlockedByPlayer.set(row.playerId, set);
+  }
+  // b_001 永远解锁（与玩家端口径一致）
+  for (const p of players) {
+    const set = unlockedByPlayer.get(p.id) ?? new Set<string>();
+    set.add('b_001');
+    unlockedByPlayer.set(p.id, set);
+  }
+  const biomeIds = [...new Set([...unlockedByPlayer.values()].flatMap((s) => [...s]))];
+  if (!biomeIds.length) return { needs: out, needsByBot };
   const [targets, progress] = await Promise.all([
     db.select().from(schema.masteryTargets).where(inArray(schema.masteryTargets.biomeId, biomeIds)),
     db.select().from(schema.playerMasteryProgress).where(inArray(schema.playerMasteryProgress.playerId, botPlayerIds)),
   ]);
   const progressByPlayer = new Map<string, Map<string, number>>();
+  const contributedByPlayer = new Map<string, Map<string, number>>();
   for (const row of progress) {
     let m = progressByPlayer.get(row.playerId);
     if (!m) { m = new Map(); progressByPlayer.set(row.playerId, m); }
     m.set(row.targetId, Number(row.completedLevel ?? 0));
+    let c = contributedByPlayer.get(row.playerId);
+    if (!c) { c = new Map(); contributedByPlayer.set(row.playerId, c); }
+    c.set(row.targetId, Number(row.contributedQuantity ?? 0));
   }
+  const targetsByBiome = new Map<string, typeof targets>();
+  for (const t of targets) {
+    const list = targetsByBiome.get(t.biomeId) ?? [];
+    list.push(t);
+    targetsByBiome.set(t.biomeId, list);
+  }
+  const orderIndexById = new Map(biomes.map((b) => [b.id, b.orderIndex]));
+
   for (const p of players) {
-    if (!p.currentBiomeId) continue;
-    const biomeTargets = targets.filter((t) => t.biomeId === p.currentBiomeId);
-    if (!biomeTargets.length) continue;
+    const biomeSet = unlockedByPlayer.get(p.id) ?? new Set(['b_001']);
     const completed = progressByPlayer.get(p.id) ?? new Map<string, number>();
-    const { completedByRarity } = biomeMasteryCounts(biomeTargets, completed);
-    const minCount = Math.min(...MASTERY_RARITIES.map((r) => completedByRarity.get(r) ?? 0));
-    // 选完成数最少、且未领先最低档 3 级的稀有度（推进地图等级的瓶颈档）
-    const candidates = MASTERY_RARITIES.filter((r) => {
-      const c = completedByRarity.get(r) ?? 0;
-      return c === minCount && c < minCount + MAX_RARITY_LEAD;
-    });
-    if (!candidates.length) continue;
-    const rarity = candidates[0];
-    const levelIndex = completedByRarity.get(rarity) ?? 0;
-    let target = biomeTargets.find((t) => t.rarity === rarity && t.levelIndex === levelIndex);
-    if (!target) target = (await ensureNextMasteryTarget(db, p.currentBiomeId, rarity, levelIndex)) ?? undefined;
-    if (!target) continue;
-    const t = target;
-    const contributed = Number((progress.find((row) => row.playerId === p.id && row.targetId === t.id)?.contributedQuantity) ?? 0);
-    const remaining = Math.max(0, Number(t.requiredQuantity) - contributed);
-    if (remaining <= 0) continue;
-    let m = out.get(p.id);
-    if (!m) { m = new Map(); out.set(p.id, m); }
-    m.set(t.fishId, remaining);
+    const contributed = contributedByPlayer.get(p.id) ?? new Map<string, number>();
+    // 地图按 orderIndex 由近及远：当前地图优先，其次离当前地图最近的已解锁地图
+    const ordered = orderUnlockedBiomes(
+      [...biomeSet].filter((id) => targetsByBiome.has(id)),
+      orderIndexById,
+      p.currentBiomeId,
+    );
+    let m: Map<string, number> | undefined;
+    const orderedNeeds: BotMasteryNeed[] = [];
+    for (const biomeId of ordered) {
+      const biomeTargets = targetsByBiome.get(biomeId) ?? [];
+      const { completedByRarity } = biomeMasteryCounts(biomeTargets, completed);
+      // 并行推进：每个稀有度都取它自己的下一个未完成目标，不再按地图瓶颈档排队
+      for (const rarity of MASTERY_RARITIES) {
+        const levelIndex = completedByRarity.get(rarity) ?? 0;
+        let target = biomeTargets.find((t) => t.rarity === rarity && t.levelIndex === levelIndex);
+        if (!target) target = (await ensureNextMasteryTarget(db, biomeId, rarity, levelIndex)) ?? undefined;
+        if (!target) continue;
+        const remaining = Math.max(0, Number(target.requiredQuantity) - (contributed.get(target.id) ?? 0));
+        if (remaining <= 0) continue;
+        if (!m) { m = new Map(); out.set(p.id, m); }
+        m.set(target.fishId, Math.max(m.get(target.fishId) ?? 0, remaining));
+        orderedNeeds.push({ biomeId, rarity, targetId: target.id, fishId: target.fishId, remaining });
+      }
+    }
+    if (orderedNeeds.length) needsByBot.set(p.id, orderedNeeds);
   }
-  return out;
+  return { needs: out, needsByBot };
+}
+
+/** 解锁地图按 orderIndex 由近及远排序（当前地图优先，其次离当前地图最近），与需求排序同口径。 */
+function orderUnlockedBiomes(
+  unlocked: Iterable<string>,
+  orderIndexById: Map<string, number>,
+  currentBiomeId: string | null | undefined,
+): string[] {
+  const curIdx = orderIndexById.get(currentBiomeId ?? '') ?? 0;
+  return [...new Set(unlocked)].map((id) => ({
+    id,
+    idx: orderIndexById.get(id) ?? 0,
+    dist: id === currentBiomeId ? 0 : Math.abs((orderIndexById.get(id) ?? 0) - curIdx),
+  })).sort((a, b) => a.dist - b.dist || a.idx - b.idx).map((b) => b.id);
+}
+
+/**
+ * 人机已解锁地图（b_001 永远解锁，与玩家端口径一致），按由近及远排序。
+ * 挂交换单用：以「缺的鱼所在图」为中心，取跨度 ±BARTER_BIOME_SPAN 内的地图当付出鱼池。
+ */
+export async function unlockedBiomesOrdered(
+  playerId: string,
+  currentBiomeId: string | null | undefined,
+): Promise<string[]> {
+  const [unlockedRows, biomes] = await Promise.all([
+    db.select({ biomeId: schema.playerBiomes.biomeId }).from(schema.playerBiomes).where(and(
+      eq(schema.playerBiomes.playerId, playerId),
+      eq(schema.playerBiomes.isUnlocked, true),
+    )),
+    db.select({ id: schema.biomes.id, orderIndex: schema.biomes.orderIndex }).from(schema.biomes),
+  ]);
+  const orderIndexById = new Map(biomes.map((b) => [b.id, b.orderIndex]));
+  const unlocked = new Set(unlockedRows.map((r) => r.biomeId));
+  unlocked.add('b_001');
+  return orderUnlockedBiomes(unlocked, orderIndexById, currentBiomeId);
+}
+
+/** 人机当前所有未完成专精目标需要的鱼（判断「是不是专精鱼」用）。 */
+export function pursueNeededFishIds(needMap: Map<string, number> | undefined): Set<string> {
+  return new Set(needMap ? [...needMap.keys()] : []);
 }
 
 /**
@@ -237,8 +325,12 @@ async function buyNeededFishFromMarket(playerId: string, gold: number, fishId: s
   return false;
 }
 
-/** 接交换单：付出自己富余的同档鱼，换进需要的鱼（镜像 /api/barter/orders/:id/fill 的不变量）。 */
-async function fillBarterForNeed(playerId: string, needFishId: string, needRarity: string, need: number): Promise<boolean> {
+/**
+ * 接交换单：不限地图/档位——只要别人单里提供的是人机需要的专精鱼就直接接。
+ * 付给对方的存鱼是「对方单里请求、人机持有、且不是人机专精需要的鱼」，
+ * 数量取请求缺口、对方提供量、人机持有量中最小者；池里没有合适的鱼就换下一张单。
+ */
+async function fillBarterForNeed(playerId: string, needFishId: string, needRarity: string, need: number, pursueNeeded: Set<string> = new Set()): Promise<boolean> {
   const offerItems = await db.select().from(schema.barterItems).where(and(
     eq(schema.barterItems.kind, 'offer'),
     eq(schema.barterItems.fishId, needFishId),
@@ -262,11 +354,14 @@ async function fillBarterForNeed(playerId: string, needFishId: string, needRarit
     db.select().from(schema.barterItems).where(inArray(schema.barterItems.barterOfferId, playerOffers.map((o) => o.id))),
   ]);
   const heldByFish = new Map(inv.map((i) => [i.fishId, Number(i.quantity ?? 0)]));
+  const pursue = new Set([...pursueNeeded].filter((id) => id !== needFishId));
+  pursue.add(needFishId);
   for (const offer of playerOffers) {
     const items = allItems.filter((i) => i.barterOfferId === offer.id);
     const offItem = items.find((i) => i.kind === 'offer' && i.fishId === needFishId && Number(i.remainingQuantity) > 0);
     if (!offItem) continue;
-    const reqItem = items.find((i) => i.kind === 'request' && (heldByFish.get(i.fishId) ?? 0) > 0 && i.fishId !== needFishId);
+    // 付给对方的鱼：对方单里请求、人机持有、且不是人机专精需要的鱼
+    const reqItem = items.find((i) => i.kind === 'request' && (heldByFish.get(i.fishId) ?? 0) > 0 && !pursue.has(i.fishId));
     if (!reqItem) continue;
     const surplus = heldByFish.get(reqItem.fishId) ?? 0;
     const qty = Math.min(Number(reqItem.remainingQuantity), Number(offItem.remainingQuantity), surplus, need);
@@ -310,19 +405,46 @@ async function fillBarterForNeed(playerId: string, needFishId: string, needRarit
   return false;
 }
 
-/** 挂交换单：用富余的同档鱼换需要的鱼（仅神话/奇异/奥秘，镜像挂单不变量）。 */
-async function postBarterOrder(playerId: string, needFishId: string, needRarity: string, need: number): Promise<boolean> {
-  if (!['mythic', 'exotic', 'arcane'].includes(needRarity)) return false;
+/**
+ * 挂交换单：只挂神话/奇异/奥秘（镜像玩家挂单门槛），付出鱼不限地图——
+ * 以缺的鱼所在图为中心、跨度为 ±BARTER_BIOME_SPAN 的已解锁地图里的人机库存任意「同稀有度、非专精」鱼都可当付出鱼，
+ * 优先用距中心地图最近的库存；缺口大于手里富余时按人头分批挂（先挂一档没挂完的出量，下次再挂）。
+ */
+async function postBarterOrder(
+  playerId: string,
+  needFishId: string,
+  needRarity: string,
+  need: number,
+  pursueNeeded: Set<string> = new Set(),
+): Promise<boolean> {
+  if (!(BARTER_RARITIES as readonly string[]).includes(needRarity)) return false;
   const activeCount = (await db.select({ id: schema.barterOffers.id }).from(schema.barterOffers).where(and(
     eq(schema.barterOffers.ownerId, playerId), eq(schema.barterOffers.status, 'active'),
   ))).length;
   if (activeCount >= BOT_MAX_BARTER_ORDERS) return false;
-  const inv = await db.select().from(schema.playerInventoryFish).where(eq(schema.playerInventoryFish.playerId, playerId));
-  const fishRows = await db.select().from(schema.fish).where(eq(schema.fish.rarity, needRarity));
-  const rarityById = new Map(fishRows.map((f) => [f.id, f.rarity]));
-  const surplus = inv.find((i) => i.fishId !== needFishId && rarityById.get(i.fishId) === needRarity && Number(i.quantity ?? 0) >= BOT_BARTER_SURPLUS_MIN);
+  const [needFishRow, inv, rarityRows] = await Promise.all([
+    db.select().from(schema.fish).where(eq(schema.fish.id, needFishId)),
+    db.select().from(schema.playerInventoryFish).where(eq(schema.playerInventoryFish.playerId, playerId)),
+    db.select({ id: schema.fish.id, biomeId: schema.fish.biomeId, rarity: schema.fish.rarity })
+      .from(schema.fish).where(eq(schema.fish.rarity, needRarity)),
+  ]);
+  const center = needFishRow[0]?.biomeId;
+  if (!center) return false;
+  const metaByFish = new Map(rarityRows.map((f) => [f.id, f]));
+  const ordered = await unlockedBiomesOrdered(playerId, center);
+  const centerIdx = ordered.indexOf(center);
+  const centerOrder = centerIdx >= 0 ? centerIdx : 0;
+  const pursue = new Set(pursueNeeded);
+  pursue.add(needFishId);
+  const inPool = new Set(ordered.filter((id, idx) => Math.abs(idx - centerOrder) <= BARTER_BIOME_SPAN));
+  const candidates = inv
+    .filter((i) => metaByFish.has(i.fishId) && Number(i.quantity ?? 0) >= BOT_BARTER_SURPLUS_MIN && !pursue.has(i.fishId))
+    .map((i) => ({ fishId: i.fishId, qty: Number(i.quantity ?? 0), idx: ordered.indexOf(metaByFish.get(i.fishId)!.biomeId) }))
+    .filter((c) => inPool.has(metaByFish.get(c.fishId)!.biomeId))
+    .sort((a, b) => a.idx - b.idx);
+  const surplus = candidates[0];
   if (!surplus) return false;
-  const qty = Math.min(need, Number(surplus.quantity), 10000);
+  const qty = Math.min(need, surplus.qty, PURSUIT_CHUNK_CAP[needRarity] ?? 10000);
   if (qty <= 0) return false;
   try {
     await db.transaction(async (tx) => {
@@ -401,7 +523,9 @@ async function postBuyOrder(playerId: string, gold: number, fishId: string, rari
 
 /**
  * 每 tick 入口：随机挑至多 PURSUIT_BOTS_PER_TICK 个人机执行一轮专精追求。
- * 顺序：先贡献库存 → 仍缺则按权重尝试 买鱼/接交换单/挂交换单/挂求购单（失败顺延）。
+ * 并行推进所有已解锁地图 × 所有档位：每台人机每 tick 最多处理 PURSUIT_NEEDS_PER_BOT 条需求，
+ * 每条需求先贡献库存 → 仍缺则按权重尝试 买鱼/接交换单/挂交换单/挂求购单（失败顺延到下一条需求）。
+ * 每台人机每 tick 最多进入一次冷却。
  */
 export async function runBotMasteryPursuit(botPlayerIds: string[], rng: () => number = Math.random): Promise<{ acted: number; contributed: number }> {
   let acted = 0, contributed = 0;
@@ -414,44 +538,52 @@ export async function runBotMasteryPursuit(botPlayerIds: string[], rng: () => nu
     if (rng() < PURSUIT_SKIP_PROBABILITY) continue;
     picked.push(id);
   }
-  const needs = await loadBotMasteryNeeds(picked);
+  const loaded = await loadBotMasteryNeeds(picked);
   for (const playerId of picked) {
-    const needMap = needs.get(playerId);
-    if (!needMap?.size) continue;
+    const needMap = loaded.needs.get(playerId);
+    const orderedNeeds = loaded.needsByBot.get(playerId) ?? [];
+    if (!needMap?.size || !orderedNeeds.length) continue;
+    const pursueNeeded = pursueNeededFishIds(needMap);
     const player = (await db.select().from(schema.players).where(eq(schema.players.id, playerId)))[0];
     if (!player) continue;
-    const biomeTargets = await db.select().from(schema.masteryTargets).where(eq(schema.masteryTargets.biomeId, player.currentBiomeId));
-    for (const [fishId, remaining] of needMap) {
-      const target = biomeTargets.find((t) => t.fishId === fishId && t.biomeId === player.currentBiomeId);
-      if (!target) continue;
-      let need = remaining;
+    const gold = Number(player.gold ?? 0);
+    let handled = 0;
+    let cooled = false;
+    for (const need of orderedNeeds) {
+      if (handled >= PURSUIT_NEEDS_PER_BOT) break;
+      let remaining = need.remaining;
       const inv = (await db.select().from(schema.playerInventoryFish).where(and(
-        eq(schema.playerInventoryFish.playerId, playerId), eq(schema.playerInventoryFish.fishId, fishId),
+        eq(schema.playerInventoryFish.playerId, playerId), eq(schema.playerInventoryFish.fishId, need.fishId),
       )))[0];
       const held = Number(inv?.quantity ?? 0);
       if (held > 0) {
         try {
-          const res = await contributeMastery(playerId, target.id, Math.min(held, need));
-          need = Math.max(0, need - Number(res?.contributed ?? 0));
+          const res = await contributeMastery(playerId, need.targetId, Math.min(held, remaining));
+          remaining = Math.max(0, remaining - Number(res?.contributed ?? 0));
           contributed += Number(res?.contributed ?? 0);
         } catch {
           // 目标已完成 / 领先 3 级等待 / 库存不足等：跳过贡献，继续尝试获取
         }
       }
-      if (need <= 0) { acted++; startPursuitCooldown(playerId, rng); continue; }
-      const rarity = target.rarity;
-      const gold = Number(player.gold ?? 0);
+      if (remaining <= 0) {
+        handled += 1;
+        if (!cooled) { acted++; startPursuitCooldown(playerId, rng); cooled = true; }
+        continue;
+      }
       const roll = rng();
       const actions: Array<() => Promise<boolean>> = [
-        () => buyNeededFishFromMarket(playerId, gold, fishId, rarity, need, rng),
-        () => fillBarterForNeed(playerId, fishId, rarity, need),
-        () => postBarterOrder(playerId, fishId, rarity, need),
-        () => postBuyOrder(playerId, gold, fishId, rarity, need, rng),
+        () => buyNeededFishFromMarket(playerId, gold, need.fishId, need.rarity, remaining, rng),
+        () => fillBarterForNeed(playerId, need.fishId, need.rarity, remaining, pursueNeeded),
+        () => postBarterOrder(playerId, need.fishId, need.rarity, remaining, pursueNeeded),
+        () => postBuyOrder(playerId, gold, need.fishId, need.rarity, remaining, rng),
       ];
       const order = roll < 0.45 ? [0, 1, 2, 3] : roll < 0.7 ? [1, 0, 2, 3] : roll < 0.85 ? [2, 1, 0, 3] : [3, 0, 1, 2];
+      let succeeded = false;
       for (const idx of order) {
-        if (await actions[idx]()) { acted++; startPursuitCooldown(playerId, rng); break; }
+        if (await actions[idx]()) { succeeded = true; break; }
       }
+      if (succeeded && !cooled) { acted++; startPursuitCooldown(playerId, rng); cooled = true; }
+      handled += 1;
     }
   }
   return { acted, contributed };

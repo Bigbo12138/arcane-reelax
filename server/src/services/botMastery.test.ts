@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
-import { realMasteryFromProgress, PURSUIT_CHUNK_CAP, PURSUIT_BOTS_PER_TICK, BOT_MAX_BUY_ORDERS, BOT_MAX_BARTER_ORDERS, BOT_BARTER_SURPLUS_MIN, isPursuitCoolingDown, startPursuitCooldown, PURSUIT_SKIP_PROBABILITY, PURSUIT_COOLDOWN_MIN_MS, PURSUIT_COOLDOWN_MAX_MS } from './botMastery.js';
+import { realMasteryFromProgress, PURSUIT_CHUNK_CAP, PURSUIT_BOTS_PER_TICK, BOT_MAX_BUY_ORDERS, BOT_MAX_BARTER_ORDERS, BOT_BARTER_SURPLUS_MIN, isPursuitCoolingDown, startPursuitCooldown, PURSUIT_SKIP_PROBABILITY, PURSUIT_COOLDOWN_MIN_MS, PURSUIT_COOLDOWN_MAX_MS, PURSUIT_NEEDS_PER_BOT, BARTER_BIOME_SPAN, BARTER_RARITIES, pursueNeededFishIds } from './botMastery.js';
 import { getBotFishListingUnitPriceAnchored, MAX_BOT_ORDER_QUANTITY } from './botFishMarket.js';
 
 // 人机专精目标行为守护：
@@ -74,6 +74,20 @@ describe('行为常量（负载与仿真人约束）', () => {
     expect(PURSUIT_COOLDOWN_MIN_MS).toBe(5 * 60_000);
     expect(PURSUIT_COOLDOWN_MAX_MS).toBe(25 * 60_000);
   });
+  it('并行专精：每 tick 多条需求但有上限；交换单地图跨度 ±3；挂单档位为神话/奇异/奥秘', () => {
+    expect(PURSUIT_NEEDS_PER_BOT).toBeGreaterThan(1);
+    expect(PURSUIT_NEEDS_PER_BOT).toBeLessThanOrEqual(5);
+    expect(BARTER_BIOME_SPAN).toBe(3);
+    expect(BARTER_RARITIES).toEqual(['mythic', 'exotic', 'arcane']);
+  });
+});
+
+describe('pursueNeededFishIds（专精鱼集合）', () => {
+  it('取需求表所有鱼种；空表为空集', () => {
+    expect([...pursueNeededFishIds(new Map([['f1', 3], ['f2', 1]]))].sort()).toEqual(['f1', 'f2']);
+    expect(pursueNeededFishIds(undefined).size).toBe(0);
+    expect(pursueNeededFishIds(new Map()).size).toBe(0);
+  });
 });
 
 describe('仿真人犹豫冷却（纯内存，无定时任务）', () => {
@@ -114,7 +128,7 @@ describe('接线守护（源码级，防「定义了没调用」）', () => {
     expect((mastery.match(/startPursuitCooldown\(playerId, rng\)/g) ?? []).length).toBe(2);
   });
   it('钓鱼 tick 保留专精所需鱼，其余挂卖', () => {
-    expect(bots).toContain('const masteryNeeds = await loadBotMasteryNeeds(batchIds)');
+    expect(bots).toContain('(await loadBotMasteryNeeds(batchIds)).needs');
     expect(bots).toContain('const retained = Math.min(qty, masteryNeeds.get(info.playerId)?.get(fishId) ?? 0)');
     expect(bots).toContain('const toList = qty - retained');
     expect(bots).toContain('quantity: sql`${schema.playerInventoryFish.quantity} + ${retained}`');
@@ -132,11 +146,44 @@ describe('接线守护（源码级，防「定义了没调用」）', () => {
     expect(mastery).toContain('fillBarterForNeed');
     expect(mastery).toContain('postBarterOrder');
     expect(mastery).toContain('postBuyOrder');
-    expect(mastery).toContain('contributeMastery(playerId, target.id');
+    expect(mastery).toContain('contributeMastery(playerId, need.targetId');
   });
   it('挂交换单的富余判定走 BOT_BARTER_SURPLUS_MIN 常量（防回退到硬编码高门槛）', () => {
     expect(mastery).toContain('Number(i.quantity ?? 0) >= BOT_BARTER_SURPLUS_MIN');
     expect(mastery).not.toContain('Math.min(need, 10)'); // 旧硬编码门槛禁止回归
+  });
+  it('专精并行推进：所有已解锁地图 × 所有档位同时取下一个未完成目标（不再按瓶颈档排队）', () => {
+    // 需求装载按地图 → 档位双层循环，每个档位各取自己的 levelIndex，不再有 MAX_RARITY_LEAD 排队门槛
+    expect(mastery).toContain('for (const biomeId of ordered)');
+    expect(mastery).toContain('const levelIndex = completedByRarity.get(rarity) ?? 0');
+    expect(mastery).toContain('for (const rarity of MASTERY_RARITIES)');
+    expect(mastery).not.toContain('MAX_RARITY_LEAD');
+    // 解锁地图按 orderIndex 由近及远（当前地图优先）
+    expect(mastery).toContain('function orderUnlockedBiomes');
+    expect(mastery).toContain('eq(schema.playerBiomes.isUnlocked, true)');
+  });
+  it('接交换单不限地图/档位：只要单里有专精鱼就接，付出「对方请求、人机持有、非专精」的鱼', () => {
+    expect(mastery).toContain("const reqItem = items.find((i) => i.kind === 'request' && (heldByFish.get(i.fishId) ?? 0) > 0 && !pursue.has(i.fishId))");
+    expect(mastery).toContain('const pursue = new Set([...pursueNeeded].filter((id) => id !== needFishId))');
+    // 传给接单/P0 的「专精鱼集合」来自需求表，而不是只认当前地图
+    expect(mastery).toContain('const pursueNeeded = pursueNeededFishIds(needMap)');
+    expect(mastery).toContain('() => fillBarterForNeed(playerId, need.fishId, need.rarity, remaining, pursueNeeded)');
+  });
+  it('挂交换单：仅神话/奇异/奥秘，付出鱼跨度 ±BARTER_BIOME_SPAN 内的任意地图库存', () => {
+    expect(mastery).toContain('if (!(BARTER_RARITIES as readonly string[]).includes(needRarity)) return false;');
+    expect(mastery).toContain('const ordered = await unlockedBiomesOrdered(playerId, center)');
+    expect(mastery).toContain('ordered.filter((id, idx) => Math.abs(idx - centerOrder) <= BARTER_BIOME_SPAN)');
+    // 付出鱼必须是同档位且非专精鱼（不能把要凑的专精鱼挂出去）
+    expect(mastery).toContain('db.select({ id: schema.fish.id, biomeId: schema.fish.biomeId, rarity: schema.fish.rarity })');
+    expect(mastery).toContain('.filter((i) => metaByFish.has(i.fishId) && Number(i.quantity ?? 0) >= BOT_BARTER_SURPLUS_MIN && !pursue.has(i.fishId))');
+    expect(mastery).toContain('() => postBarterOrder(playerId, need.fishId, need.rarity, remaining, pursueNeeded)');
+  });
+  it('每台人机每 tick 多条需求但受限，冷却每台只进一次', () => {
+    expect(mastery).toContain('if (handled >= PURSUIT_NEEDS_PER_BOT) break');
+    expect(mastery).toContain('if (!cooled) { acted++; startPursuitCooldown(playerId, rng); cooled = true; }');
+    expect(mastery).toContain('if (succeeded && !cooled) { acted++; startPursuitCooldown(playerId, rng); cooled = true; }');
+    // 不再只认当前地图的专精目标（旧逻辑漏掉其它已解锁地图的需求）
+    expect(mastery).not.toContain('biomeTargets.find((t) => t.fishId === fishId && t.biomeId === player.currentBiomeId)');
   });
   it('售卖人性化：锚定价（玩家要价+回收兜底）+ 单量上限 + 挂单数上限 + 溢出留包', () => {
     expect(market).toContain('getBotFishListingUnitPriceAnchored(fish, recentAvg, pickMarketSellMultiplier(botCfg), Math.random, playerAsk, buybackFloor)');
