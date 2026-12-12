@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
-import { realMasteryFromProgress, PURSUIT_CHUNK_CAP, PURSUIT_BOTS_PER_TICK, BOT_MAX_BUY_ORDERS, BOT_MAX_BARTER_ORDERS, BOT_BARTER_SURPLUS_MIN, isPursuitCoolingDown, startPursuitCooldown, PURSUIT_SKIP_PROBABILITY, PURSUIT_COOLDOWN_MIN_MS, PURSUIT_COOLDOWN_MAX_MS, PURSUIT_NEEDS_PER_BOT, BARTER_BIOME_SPAN, BARTER_RARITIES, NEED_PRIORITY_RARITIES, pursueNeededFishIds } from './botMastery.js';
+import { realMasteryFromProgress, PURSUIT_CHUNK_CAP, PURSUIT_BOTS_PER_TICK, BOT_MAX_BUY_ORDERS, BOT_MAX_BARTER_ORDERS, BOT_BARTER_SURPLUS_MIN, isPursuitCoolingDown, startPursuitCooldown, PURSUIT_SKIP_PROBABILITY, PURSUIT_COOLDOWN_MIN_MS, PURSUIT_COOLDOWN_MAX_MS, PURSUIT_NEEDS_PER_BOT, BARTER_BIOME_SPAN, BARTER_RARITIES, NEED_PRIORITY_RARITIES, pursueNeededFishIds, selectPursuitWindow } from './botMastery.js';
 import { getBotFishListingUnitPriceAnchored, MAX_BOT_ORDER_QUANTITY } from './botFishMarket.js';
 
 // 人机专精目标行为守护：
@@ -90,6 +90,38 @@ describe('pursueNeededFishIds（专精鱼集合）', () => {
   });
 });
 
+describe('selectPursuitWindow（每档独立的 3 条窗口期）', () => {
+  const need = (rarity: string, biomeId: string) => ({ biomeId, rarity, targetId: `${biomeId}_${rarity}`, fishId: `f_${biomeId}_${rarity}`, remaining: 5 });
+  const seq = (values: number[]) => { let i = 0; return () => values[i++ % values.length]!; };
+
+  it('低档不会挤出高档：9 档都有需求时，每档都拿到 3 条名额（共 27 条）', () => {
+    const needs = ['common', 'uncommon', 'fine', 'rare', 'epic', 'legendary', 'mythic', 'exotic', 'arcane']
+      .flatMap((r) => [need(r, 'b_001'), need(r, 'b_002'), need(r, 'b_003'), need(r, 'b_004')]);
+    expect(needs.length).toBe(36);
+    const picked = selectPursuitWindow(needs, seq([0.1, 0.5, 0.9]));
+    expect(picked.length).toBe(9 * PURSUIT_NEEDS_PER_BOT);
+    const counts = new Map<string, number>();
+    for (const n of picked) counts.set(n.rarity, (counts.get(n.rarity) ?? 0) + 1);
+    for (const r of ['common', 'mythic', 'exotic', 'arcane']) expect(counts.get(r)).toBe(PURSUIT_NEEDS_PER_BOT);
+  });
+
+  it('同档多地图 shuffled：不同随机序列选出不同的地图（名额不会固定在 orderIndex 靠前的地图）', () => {
+    const needs = ['b_001', 'b_002', 'b_003', 'b_004', 'b_005'].map((b) => need('mythic', b));
+    const biased = () => 0.999; // 洗牌退化为保持原序
+    const first = selectPursuitWindow(needs, biased).map((n) => n.biomeId);
+    expect(first).toEqual(['b_001', 'b_002', 'b_003']);
+    const mixed = selectPursuitWindow(needs, seq([0.9, 0.1, 0.7, 0.3])).map((n) => n.biomeId);
+    expect(mixed.length).toBe(PURSUIT_NEEDS_PER_BOT);
+    expect(new Set(mixed)).not.toEqual(new Set(first)); // 名额未固定在同一批地图上
+  });
+
+  it('只保留有需求的档，且输出按稀有度由高到低', () => {
+    const needs = [need('common', 'b_001'), need('arcane', 'b_001'), need('mythic', 'b_002')];
+    const picked = selectPursuitWindow(needs, seq([0.5]));
+    expect(picked.map((n) => n.rarity)).toEqual(['arcane', 'mythic', 'common']);
+  });
+});
+
 describe('仿真人犹豫冷却（纯内存，无定时任务）', () => {
   it('未出手不冷却；出手后冷却期内拒绝行动，到期自动解除', () => {
     const id = 'test-bot-cooldown';
@@ -168,9 +200,8 @@ describe('接线守护（源码级，防「定义了没调用」）', () => {
     expect(NEED_PRIORITY_RARITIES[0]).toBe('arcane');
     expect(NEED_PRIORITY_RARITIES[NEED_PRIORITY_RARITIES.length - 1]).toBe('common');
     expect(NEED_PRIORITY_RARITIES.slice(0, 3)).toEqual(['arcane', 'exotic', 'mythic']);
-    expect(mastery).toContain('for (const rarity of NEED_PRIORITY_RARITIES)');
-    expect(mastery).toContain('if (list) orderedNeeds.push(...list)');
-    // 不允许回到按正序展开（orderedNeeds 必须在 needsByRarity 分组之后才 push）
+    // 需求装载必须走 selectPursuitWindow（每档独立 shuffle + 截断）
+    expect(mastery).toContain('const orderedNeeds = selectPursuitWindow(allNeeds, rng)');
     expect(mastery).not.toContain('orderedNeeds.push({ biomeId, rarity, targetId: target.id');
   });
   it('接交换单不限地图/档位：只要单里有专精鱼就接，付出「对方请求、人机持有、非专精」的鱼', () => {
@@ -190,7 +221,10 @@ describe('接线守护（源码级，防「定义了没调用」）', () => {
     expect(mastery).toContain('() => postBarterOrder(playerId, need.fishId, need.rarity, remaining, pursueNeeded)');
   });
   it('每台人机每 tick 多条需求但受限，冷却每台只进一次', () => {
-    expect(mastery).toContain('if (handled >= PURSUIT_NEEDS_PER_BOT) break');
+    // 每档独立窗口：各稀有度各自最多 PURSUIT_NEEDS_PER_BOT 条，互不挤占
+    expect(mastery).toContain('const used = handledByRarity.get(need.rarity) ?? 0');
+    expect(mastery).toContain('if (used >= PURSUIT_NEEDS_PER_BOT) continue');
+    expect(mastery).toContain('handledByRarity.set(need.rarity, used + 1)');
     expect(mastery).toContain('if (!cooled) { acted++; startPursuitCooldown(playerId, rng); cooled = true; }');
     expect(mastery).toContain('if (succeeded && !cooled) { acted++; startPursuitCooldown(playerId, rng); cooled = true; }');
     // 不再只认当前地图的专精目标（旧逻辑漏掉其它已解锁地图的需求）

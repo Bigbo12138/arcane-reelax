@@ -26,7 +26,11 @@ export const BOT_MAX_BARTER_ORDERS = 3;
 export const BOT_BARTER_SURPLUS_MIN = 1;
 /** 购买预算占金币比例上限 */
 export const PURSUIT_BUDGET_RATIO = 0.1;
-/** 每 tick 每台人机最多处理的专精需求条数（多地图 × 多档并行后控制单次 DB 负载） */
+/**
+ * 每 tick 每台人机、每个稀有度最多处理的专精需求条数（窗口期）。
+ * 各稀有度独立计算窗口，互不挤占——多地图并行后一个稀有度可能有多张地图的需求，
+ * 每个稀有度仍最多处理 3 条，控制单次 DB 负载。
+ */
 export const PURSUIT_NEEDS_PER_BOT = 3;
 /** 需求处理顺序：稀有度由高到低（高稀有度先被处理，交换单才轮得到）。 */
 export const NEED_PRIORITY_RARITIES: readonly string[] = [...MASTERY_RARITIES].reverse();
@@ -62,18 +66,50 @@ export interface BotMasteryNeed {
   remaining: number;
 }
 
+function shuffled<T>(items: readonly T[], rng: () => number): T[] {
+  const out = [...items];
+  for (let i = out.length - 1; i > 0; i--) {
+    const j = Math.floor(rng() * (i + 1));
+    [out[i], out[j]] = [out[j]!, out[i]!];
+  }
+  return out;
+}
+
+/**
+ * 每档窗口期内的待办需求：每个稀有度独立 shuffle 后截断到 PURSUIT_NEEDS_PER_BOT 条。
+ * shuffle 保证同档多地图时名额不会永远落在 orderIndex 靠前的地图；档间互不挤占。
+ */
+export function selectPursuitWindow(
+  needs: readonly BotMasteryNeed[],
+  rng: () => number = Math.random,
+): BotMasteryNeed[] {
+  const byRarity = new Map<string, BotMasteryNeed[]>();
+  for (const need of needs) {
+    const list = byRarity.get(need.rarity) ?? [];
+    list.push(need);
+    byRarity.set(need.rarity, list);
+  }
+  const out: BotMasteryNeed[] = [];
+  for (const rarity of NEED_PRIORITY_RARITIES) {
+    const list = byRarity.get(rarity);
+    if (!list?.length) continue;
+    out.push(...shuffled(list, rng).slice(0, PURSUIT_NEEDS_PER_BOT));
+  }
+  return out;
+}
+
 /**
  * 计算一批人机当前的专精需求：所有「已解锁地图 × 未完成目标」并行列出，不再只挑瓶颈档。
  * 返回：
  * - needs：Map<playerId, Map<fishId, remaining>>，供钓鱼 tick 保留所需鱼与 pursuit 共用；
- * - needsByBot：Map<playerId, BotMasteryNeed[]>，逐条需求（含 targetId），顺序为
- *   「稀有度由高到低 → 当前地图优先、地图由近及远」。
- * 为什么高稀有度先排：交换单只支持神话/奇异/奥秘，而每 tick 每台人机只处理少数几条需求；
- * 若低档需求排在前面，高稀有度需求会被永久挤掉（0.30.9 线上实测 400/400 台队列前 3 条全是低档）。
+ * - needsByBot：Map<playerId, BotMasteryNeed[]>，每档窗口期内的需求（含 targetId）：
+ *   稀有度由高到低排列，同档多地图时随机取 PURSUIT_NEEDS_PER_BOT 条。
+ * 为什么按稀有度排列：交换单只支持神话/奇异/奥秘，高档需求排在窗口前面，才能优先拿到处理机会。
  * 同一鱼种出现在多条需求里时 needs 取最大缺口（保留鱼的目的是凑完成量）。
  */
 export async function loadBotMasteryNeeds(
   botPlayerIds: string[],
+  rng: () => number = Math.random,
 ): Promise<{ needs: Map<string, Map<string, number>>; needsByBot: Map<string, BotMasteryNeed[]> }> {
   const out = new Map<string, Map<string, number>>();
   const needsByBot = new Map<string, BotMasteryNeed[]>();
@@ -135,8 +171,7 @@ export async function loadBotMasteryNeeds(
       p.currentBiomeId,
     );
     let m: Map<string, number> | undefined;
-    // 先按「稀有度由高到低」分组收集，再展开：高稀有度需求先被处理，风暴/交换单才有机会轮到自己
-    const needsByRarity = new Map<string, BotMasteryNeed[]>();
+    const allNeeds: BotMasteryNeed[] = [];
     for (const biomeId of ordered) {
       const biomeTargets = targetsByBiome.get(biomeId) ?? [];
       const { completedByRarity } = biomeMasteryCounts(biomeTargets, completed);
@@ -150,16 +185,11 @@ export async function loadBotMasteryNeeds(
         if (remaining <= 0) continue;
         if (!m) { m = new Map(); out.set(p.id, m); }
         m.set(target.fishId, Math.max(m.get(target.fishId) ?? 0, remaining));
-        const list = needsByRarity.get(rarity) ?? [];
-        list.push({ biomeId, rarity, targetId: target.id, fishId: target.fishId, remaining });
-        needsByRarity.set(rarity, list);
+        allNeeds.push({ biomeId, rarity, targetId: target.id, fishId: target.fishId, remaining });
       }
     }
-    const orderedNeeds: BotMasteryNeed[] = [];
-    for (const rarity of NEED_PRIORITY_RARITIES) {
-      const list = needsByRarity.get(rarity);
-      if (list) orderedNeeds.push(...list);
-    }
+    // 每档独立窗口期：shuffle 后同档只保留 PURSUIT_NEEDS_PER_BOT 条，避免名额被单张地图吃光
+    const orderedNeeds = selectPursuitWindow(allNeeds, rng);
     if (orderedNeeds.length) needsByBot.set(p.id, orderedNeeds);
   }
   return { needs: out, needsByBot };
@@ -536,7 +566,8 @@ async function postBuyOrder(playerId: string, gold: number, fishId: string, rari
 
 /**
  * 每 tick 入口：随机挑至多 PURSUIT_BOTS_PER_TICK 个人机执行一轮专精追求。
- * 并行推进所有已解锁地图 × 所有档位：每台人机每 tick 最多处理 PURSUIT_NEEDS_PER_BOT 条需求，
+ * 并行推进所有已解锁地图 × 所有档位：每个稀有度各自有 PURSUIT_NEEDS_PER_BOT 条窗口期，
+ * 各档互不挤占（多地图时同档按当前地图优先、由近及远取前 3 条）。
  * 每条需求先贡献库存 → 仍缺则按权重尝试 买鱼/接交换单/挂交换单/挂求购单（失败顺延到下一条需求）。
  * 每台人机每 tick 最多进入一次冷却。
  */
@@ -551,7 +582,7 @@ export async function runBotMasteryPursuit(botPlayerIds: string[], rng: () => nu
     if (rng() < PURSUIT_SKIP_PROBABILITY) continue;
     picked.push(id);
   }
-  const loaded = await loadBotMasteryNeeds(picked);
+  const loaded = await loadBotMasteryNeeds(picked, rng);
   for (const playerId of picked) {
     const needMap = loaded.needs.get(playerId);
     const orderedNeeds = loaded.needsByBot.get(playerId) ?? [];
@@ -560,10 +591,13 @@ export async function runBotMasteryPursuit(botPlayerIds: string[], rng: () => nu
     const player = (await db.select().from(schema.players).where(eq(schema.players.id, playerId)))[0];
     if (!player) continue;
     const gold = Number(player.gold ?? 0);
-    let handled = 0;
+    // 每个稀有度独立的窗口期：同档最多处理 PURSUIT_NEEDS_PER_BOT 条，其它档的需求不会被挤掉
+    const handledByRarity = new Map<string, number>();
     let cooled = false;
     for (const need of orderedNeeds) {
-      if (handled >= PURSUIT_NEEDS_PER_BOT) break;
+      const used = handledByRarity.get(need.rarity) ?? 0;
+      if (used >= PURSUIT_NEEDS_PER_BOT) continue;
+      handledByRarity.set(need.rarity, used + 1);
       let remaining = need.remaining;
       const inv = (await db.select().from(schema.playerInventoryFish).where(and(
         eq(schema.playerInventoryFish.playerId, playerId), eq(schema.playerInventoryFish.fishId, need.fishId),
@@ -579,7 +613,6 @@ export async function runBotMasteryPursuit(botPlayerIds: string[], rng: () => nu
         }
       }
       if (remaining <= 0) {
-        handled += 1;
         if (!cooled) { acted++; startPursuitCooldown(playerId, rng); cooled = true; }
         continue;
       }
@@ -596,7 +629,6 @@ export async function runBotMasteryPursuit(botPlayerIds: string[], rng: () => nu
         if (await actions[idx]()) { succeeded = true; break; }
       }
       if (succeeded && !cooled) { acted++; startPursuitCooldown(playerId, rng); cooled = true; }
-      handled += 1;
     }
   }
   return { acted, contributed };
