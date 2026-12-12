@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
-import { realMasteryFromProgress, PURSUIT_CHUNK_CAP, PURSUIT_BOTS_PER_TICK, BOT_MAX_BUY_ORDERS, BOT_MAX_BARTER_ORDERS, BOT_BARTER_SURPLUS_MIN, isPursuitCoolingDown, startPursuitCooldown, PURSUIT_SKIP_PROBABILITY, PURSUIT_COOLDOWN_MIN_MS, PURSUIT_COOLDOWN_MAX_MS, PURSUIT_NEEDS_PER_BOT, BARTER_BIOME_SPAN, BARTER_RARITIES, NEED_PRIORITY_RARITIES, pursueNeededFishIds, selectPursuitWindow } from './botMastery.js';
+import { realMasteryFromProgress, PURSUIT_CHUNK_CAP, PURSUIT_BOTS_PER_TICK, BOT_MAX_BUY_ORDERS, BOT_MAX_BARTER_ORDERS, BOT_BARTER_SURPLUS_MIN, isPursuitCoolingDown, startPursuitCooldown, PURSUIT_SKIP_PROBABILITY, PURSUIT_COOLDOWN_MIN_MS, PURSUIT_COOLDOWN_MAX_MS, PURSUIT_NEEDS_PER_BOT, BARTER_BIOME_SPAN, BARTER_RARITIES, BOT_BARTER_MAX_OFFER_TYPES, NEED_PRIORITY_RARITIES, pursueNeededFishIds, selectPursuitWindow } from './botMastery.js';
 import { getBotFishListingUnitPriceAnchored, MAX_BOT_ORDER_QUANTITY } from './botFishMarket.js';
 
 // 人机专精目标行为守护：
@@ -219,6 +219,20 @@ describe('接线守护（源码级，防「定义了没调用」）', () => {
     expect(mastery).toContain('db.select({ id: schema.fish.id, biomeId: schema.fish.biomeId, rarity: schema.fish.rarity })');
     expect(mastery).toContain('.filter((i) => metaByFish.has(i.fishId) && Number(i.quantity ?? 0) >= BOT_BARTER_SURPLUS_MIN && !pursue.has(i.fishId))');
     expect(mastery).toContain('() => postBarterOrder(playerId, need.fishId, need.rarity, remaining, pursueNeeded)');
+  });
+  it('人机交换单一对多：需求 1 种、可换取多种（有富余就多挂，上限 BOT_BARTER_MAX_OFFER_TYPES）', () => {
+    expect(BOT_BARTER_MAX_OFFER_TYPES).toBe(5);
+    // 候选排序：地图由近及远 → 同图持有量从多到少，截断到上限
+    expect(mastery).toContain('.sort((a, b) => a.idx - b.idx || b.qty - a.qty)');
+    expect(mastery).toContain('.slice(0, BOT_BARTER_MAX_OFFER_TYPES)');
+    expect(mastery).toContain('if (!candidates.length) return false;');
+    // 需求只写 1 条，可换取把全部候选（≥1 条）写入同一张单
+    expect(mastery).toContain("...candidates.map((c) => ({ barterOfferId: created.id, kind: 'offer'");
+    expect(mastery).toContain('const requestQty = Math.min(need, Math.max(...candidates.map((c) => c.qty)), chunk)');
+    // 每种付出鱼都要按各自数量扣减（不再只扣一条）
+    expect((mastery.match(/quantity} - \$\{c\.qty\}/g) ?? []).length).toBe(1);
+    // 旧的一对一单条写出逻辑禁止回归
+    expect(mastery).not.toContain("kind: 'offer', fishId: surplus.fishId");
   });
   it('每台人机每 tick 多条需求但受限，冷却每台只进一次', () => {
     // 每档独立窗口：各稀有度各自最多 PURSUIT_NEEDS_PER_BOT 条，互不挤占

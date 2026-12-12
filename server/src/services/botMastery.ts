@@ -24,6 +24,11 @@ export const BOT_MAX_BUY_ORDERS = 5;
 export const BOT_MAX_BARTER_ORDERS = 3;
 /** 挂交换单的富余门槛：同档另有 ≥N 条即可挂出（1 条就够，降低交换单出现门槛） */
 export const BOT_BARTER_SURPLUS_MIN = 1;
+/**
+ * 人机交换单「一对多」：一张单只需求 1 种专精鱼，但可换取里放多种同档富余鱼（玩家任选其一）。
+ * 不写死种类数——有富余就多挂，没富余就少挂；上限与玩家挂单一致（每侧最多 5 种）。
+ */
+export const BOT_BARTER_MAX_OFFER_TYPES = 5;
 /** 购买预算占金币比例上限 */
 export const PURSUIT_BUDGET_RATIO = 0.1;
 /**
@@ -449,9 +454,10 @@ async function fillBarterForNeed(playerId: string, needFishId: string, needRarit
 }
 
 /**
- * 挂交换单：只挂神话/奇异/奥秘（镜像玩家挂单门槛），付出鱼不限地图——
- * 以缺的鱼所在图为中心、跨度为 ±BARTER_BIOME_SPAN 的已解锁地图里的人机库存任意「同稀有度、非专精」鱼都可当付出鱼，
- * 优先用距中心地图最近的库存；缺口大于手里富余时按人头分批挂（先挂一档没挂完的出量，下次再挂）。
+ * 挂交换单：只挂神话/奇异/奥秘（镜像玩家挂单门槛），需求只写 1 种专精缺鱼，
+ * 但「可换取」是一对多——以缺的鱼所在图为中心、跨度为 ±BARTER_BIOME_SPAN 的已解锁地图里，
+ * 人机库存的「同稀有度、非专精」鱼按「地图由近及远、同图按持有量从多到少」排出前 BOT_BARTER_MAX_OFFER_TYPES 种，
+ * 每种各挂一份（上限 PURSUIT_CHUNK_CAP），玩家任选其中一种即可换走。有富余就多挂几种，没有就只挂已有的一条。
  */
 async function postBarterOrder(
   playerId: string,
@@ -480,29 +486,35 @@ async function postBarterOrder(
   const pursue = new Set(pursueNeeded);
   pursue.add(needFishId);
   const inPool = new Set(ordered.filter((id, idx) => Math.abs(idx - centerOrder) <= BARTER_BIOME_SPAN));
+  const chunk = PURSUIT_CHUNK_CAP[needRarity] ?? 10000;
+  // 一对多：同档富余鱼按「地图由近及远 → 同图持有量从多到少」排序，取前 N 种各挂一份
   const candidates = inv
     .filter((i) => metaByFish.has(i.fishId) && Number(i.quantity ?? 0) >= BOT_BARTER_SURPLUS_MIN && !pursue.has(i.fishId))
     .map((i) => ({ fishId: i.fishId, qty: Number(i.quantity ?? 0), idx: ordered.indexOf(metaByFish.get(i.fishId)!.biomeId) }))
-    .filter((c) => inPool.has(metaByFish.get(c.fishId)!.biomeId))
-    .sort((a, b) => a.idx - b.idx);
-  const surplus = candidates[0];
-  if (!surplus) return false;
-  const qty = Math.min(need, surplus.qty, PURSUIT_CHUNK_CAP[needRarity] ?? 10000);
-  if (qty <= 0) return false;
+    .filter((c) => c.idx >= 0 && inPool.has(metaByFish.get(c.fishId)!.biomeId))
+    .sort((a, b) => a.idx - b.idx || b.qty - a.qty)
+    .slice(0, BOT_BARTER_MAX_OFFER_TYPES)
+    .map((c) => ({ fishId: c.fishId, qty: Math.min(c.qty, chunk) }))
+    .filter((c) => c.qty > 0);
+  if (!candidates.length) return false;
+  const requestQty = Math.min(need, Math.max(...candidates.map((c) => c.qty)), chunk);
+  if (requestQty <= 0) return false;
   try {
     await db.transaction(async (tx) => {
-      const [deducted] = await tx.update(schema.playerInventoryFish)
-        .set({ quantity: sql`${schema.playerInventoryFish.quantity} - ${qty}` })
-        .where(and(eq(schema.playerInventoryFish.playerId, playerId), eq(schema.playerInventoryFish.fishId, surplus.fishId), sql`${schema.playerInventoryFish.quantity} >= ${qty}`))
-        .returning({ id: schema.playerInventoryFish.playerId });
-      if (!deducted) throw new Error('INSUFFICIENT_FISH');
+      for (const c of candidates) {
+        const [deducted] = await tx.update(schema.playerInventoryFish)
+          .set({ quantity: sql`${schema.playerInventoryFish.quantity} - ${c.qty}` })
+          .where(and(eq(schema.playerInventoryFish.playerId, playerId), eq(schema.playerInventoryFish.fishId, c.fishId), sql`${schema.playerInventoryFish.quantity} >= ${c.qty}`))
+          .returning({ id: schema.playerInventoryFish.playerId });
+        if (!deducted) throw new Error('INSUFFICIENT_FISH');
+      }
       const [created] = await tx.insert(schema.barterOffers).values({
         ownerId: playerId, status: 'active', rarity: needRarity,
         expiresAt: new Date(Date.now() + 7 * 24 * 3600 * 1000),
       }).returning();
       await tx.insert(schema.barterItems).values([
-        { barterOfferId: created.id, kind: 'request', fishId: needFishId, quantity: qty, remainingQuantity: qty },
-        { barterOfferId: created.id, kind: 'offer', fishId: surplus.fishId, quantity: qty, remainingQuantity: qty },
+        { barterOfferId: created.id, kind: 'request', fishId: needFishId, quantity: requestQty, remainingQuantity: requestQty },
+        ...candidates.map((c) => ({ barterOfferId: created.id, kind: 'offer', fishId: c.fishId, quantity: c.qty, remainingQuantity: c.qty })),
       ]);
     });
     return true;
