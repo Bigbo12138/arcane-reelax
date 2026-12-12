@@ -28,6 +28,8 @@ export const BOT_BARTER_SURPLUS_MIN = 1;
 export const PURSUIT_BUDGET_RATIO = 0.1;
 /** 每 tick 每台人机最多处理的专精需求条数（多地图 × 多档并行后控制单次 DB 负载） */
 export const PURSUIT_NEEDS_PER_BOT = 3;
+/** 需求处理顺序：稀有度由高到低（高稀有度先被处理，交换单才轮得到）。 */
+export const NEED_PRIORITY_RARITIES: readonly string[] = [...MASTERY_RARITIES].reverse();
 /** 挂交换单时可用的付出鱼地图跨度：以人机缺的图为中心，前后各 span 张。 */
 export const BARTER_BIOME_SPAN = 3;
 /** 可挂/可接交换单的稀有度（神话及以上） */
@@ -64,7 +66,10 @@ export interface BotMasteryNeed {
  * 计算一批人机当前的专精需求：所有「已解锁地图 × 未完成目标」并行列出，不再只挑瓶颈档。
  * 返回：
  * - needs：Map<playerId, Map<fishId, remaining>>，供钓鱼 tick 保留所需鱼与 pursuit 共用；
- * - needsByBot：Map<playerId, BotMasteryNeed[]>，按「当前地图优先、由近及远」排好序的逐条需求（含 targetId）。
+ * - needsByBot：Map<playerId, BotMasteryNeed[]>，逐条需求（含 targetId），顺序为
+ *   「稀有度由高到低 → 当前地图优先、地图由近及远」。
+ * 为什么高稀有度先排：交换单只支持神话/奇异/奥秘，而每 tick 每台人机只处理少数几条需求；
+ * 若低档需求排在前面，高稀有度需求会被永久挤掉（0.30.9 线上实测 400/400 台队列前 3 条全是低档）。
  * 同一鱼种出现在多条需求里时 needs 取最大缺口（保留鱼的目的是凑完成量）。
  */
 export async function loadBotMasteryNeeds(
@@ -130,7 +135,8 @@ export async function loadBotMasteryNeeds(
       p.currentBiomeId,
     );
     let m: Map<string, number> | undefined;
-    const orderedNeeds: BotMasteryNeed[] = [];
+    // 先按「稀有度由高到低」分组收集，再展开：高稀有度需求先被处理，风暴/交换单才有机会轮到自己
+    const needsByRarity = new Map<string, BotMasteryNeed[]>();
     for (const biomeId of ordered) {
       const biomeTargets = targetsByBiome.get(biomeId) ?? [];
       const { completedByRarity } = biomeMasteryCounts(biomeTargets, completed);
@@ -144,8 +150,15 @@ export async function loadBotMasteryNeeds(
         if (remaining <= 0) continue;
         if (!m) { m = new Map(); out.set(p.id, m); }
         m.set(target.fishId, Math.max(m.get(target.fishId) ?? 0, remaining));
-        orderedNeeds.push({ biomeId, rarity, targetId: target.id, fishId: target.fishId, remaining });
+        const list = needsByRarity.get(rarity) ?? [];
+        list.push({ biomeId, rarity, targetId: target.id, fishId: target.fishId, remaining });
+        needsByRarity.set(rarity, list);
       }
+    }
+    const orderedNeeds: BotMasteryNeed[] = [];
+    for (const rarity of NEED_PRIORITY_RARITIES) {
+      const list = needsByRarity.get(rarity);
+      if (list) orderedNeeds.push(...list);
     }
     if (orderedNeeds.length) needsByBot.set(p.id, orderedNeeds);
   }

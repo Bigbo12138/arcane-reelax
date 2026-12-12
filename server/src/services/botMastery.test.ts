@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
-import { realMasteryFromProgress, PURSUIT_CHUNK_CAP, PURSUIT_BOTS_PER_TICK, BOT_MAX_BUY_ORDERS, BOT_MAX_BARTER_ORDERS, BOT_BARTER_SURPLUS_MIN, isPursuitCoolingDown, startPursuitCooldown, PURSUIT_SKIP_PROBABILITY, PURSUIT_COOLDOWN_MIN_MS, PURSUIT_COOLDOWN_MAX_MS, PURSUIT_NEEDS_PER_BOT, BARTER_BIOME_SPAN, BARTER_RARITIES, pursueNeededFishIds } from './botMastery.js';
+import { realMasteryFromProgress, PURSUIT_CHUNK_CAP, PURSUIT_BOTS_PER_TICK, BOT_MAX_BUY_ORDERS, BOT_MAX_BARTER_ORDERS, BOT_BARTER_SURPLUS_MIN, isPursuitCoolingDown, startPursuitCooldown, PURSUIT_SKIP_PROBABILITY, PURSUIT_COOLDOWN_MIN_MS, PURSUIT_COOLDOWN_MAX_MS, PURSUIT_NEEDS_PER_BOT, BARTER_BIOME_SPAN, BARTER_RARITIES, NEED_PRIORITY_RARITIES, pursueNeededFishIds } from './botMastery.js';
 import { getBotFishListingUnitPriceAnchored, MAX_BOT_ORDER_QUANTITY } from './botFishMarket.js';
 
 // 人机专精目标行为守护：
@@ -161,6 +161,17 @@ describe('接线守护（源码级，防「定义了没调用」）', () => {
     // 解锁地图按 orderIndex 由近及远（当前地图优先）
     expect(mastery).toContain('function orderUnlockedBiomes');
     expect(mastery).toContain('eq(schema.playerBiomes.isUnlocked, true)');
+  });
+  it('需求按稀有度由高到低处理：高档需求不会被低档需求在每 tick 配额里挤掉', () => {
+    // 0.30.9 线上实测：队列按 MASTERY_RARITIES 正序排，前 3 条全是 common/uncommon/fine，
+    // mythic/exotic/arcane 永远轮不到 → 交换单代码路径一次都没执行。必须高档优先。
+    expect(NEED_PRIORITY_RARITIES[0]).toBe('arcane');
+    expect(NEED_PRIORITY_RARITIES[NEED_PRIORITY_RARITIES.length - 1]).toBe('common');
+    expect(NEED_PRIORITY_RARITIES.slice(0, 3)).toEqual(['arcane', 'exotic', 'mythic']);
+    expect(mastery).toContain('for (const rarity of NEED_PRIORITY_RARITIES)');
+    expect(mastery).toContain('if (list) orderedNeeds.push(...list)');
+    // 不允许回到按正序展开（orderedNeeds 必须在 needsByRarity 分组之后才 push）
+    expect(mastery).not.toContain('orderedNeeds.push({ biomeId, rarity, targetId: target.id');
   });
   it('接交换单不限地图/档位：只要单里有专精鱼就接，付出「对方请求、人机持有、非专精」的鱼', () => {
     expect(mastery).toContain("const reqItem = items.find((i) => i.kind === 'request' && (heldByFish.get(i.fishId) ?? 0) > 0 && !pursue.has(i.fishId))");
