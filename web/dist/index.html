@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="description" content="奥术摸鱼大师（Arcane Reelax）：一键开启自动钓鱼，探索神秘地图，收集从普通到“奥秘”的九级稀有渔获，升级鱼竿并参与赛事与世界事件。" />
+    <meta property="og:title" content="奥术摸鱼大师｜Arcane Reelax" />
+    <meta property="og:description" content="一键开启自动钓鱼，探索神秘地图，收集从普通到“奥秘”的九级稀有渔获，升级鱼竿并参与赛事与世界事件。" />
+    <meta property="og:type" content="website" />
+    <meta property="og:url" content="https://reelax.cn/" />
+    <meta name="theme-color" content="" />
+    
+    <link rel="icon" type="image/png" sizes="64x64" href="/branding/arcane-reelax-favicon-64.db4a5554ca1cd2d6.png" />
+    <script>
+      (() => {
+        let storedTheme = null;
+        try {
+          storedTheme = localStorage.getItem('arcane-reelax-theme');
+        } catch {
+          // Use the system preference when storage is unavailable.
+        }
+        const theme = storedTheme === 'light' || storedTheme === 'dark'
+          ? storedTheme
+          : window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+        document.documentElement.dataset.theme = theme;
+        document.documentElement.style.colorScheme = theme;
+        requestAnimationFrame(() => {
+          const themeColor = getComputedStyle(document.documentElement).getPropertyValue('--canvas').trim();
+          if (themeColor) document.querySelector('meta[name="theme-color"]')?.setAttribute('content', themeColor);
+        });
+      })();
+    </script>
+    <title>奥术摸鱼大师｜Arcane Reelax</title>
+    <script>
+      // 非安全上下文（http + 内网IP/域名）下 crypto.randomUUID 不存在，
+      // 而前端所有写操作用它生成幂等键，缺失会抛 TypeError 导致全站“无法连接服务器”。
+      // 用 getRandomValues（非安全上下文仍可用）补齐 RFC4122 v4 UUID。
+      (() => {
+        try {
+          const c = window.crypto;
+          if (c && typeof c.randomUUID !== 'function' && typeof c.getRandomValues === 'function') {
+            c.randomUUID = function randomUUID() {
+              const b = c.getRandomValues(new Uint8Array(16));
+              b[6] = (b[6] & 0x0f) | 0x40;
+              b[8] = (b[8] & 0x3f) | 0x80;
+              const h = [];
+              for (let i = 0; i < 16; i++) h.push(b[i].toString(16).padStart(2, '0'));
+              return h[0] + h[1] + h[2] + h[3] + '-' + h[4] + h[5] + '-' + h[6] + h[7] + '-' + h[8] + h[9] + '-' + h[10] + h[11] + h[12] + h[13] + h[14] + h[15];
+            };
+          }
+        } catch {
+          // 补齐失败时保持原状，不影响安全上下文下的原生实现。
+        }
+      })();
+    </script>
+    <script type="module" crossorigin src="/assets/index-barter-lock-82627974d0c8.js?v=0.30.11"></script>
+    <link rel="stylesheet" crossorigin href="/assets/index-Ck9Srn7m.css">
+  </head>
+  <body>
+    <div id="root"></div>
+    <noscript>
+      <main>
+        <h1>奥术摸鱼大师（Arcane Reelax）</h1>
+        <p>一键开启自动钓鱼，探索神秘地图，收集丰富鱼种，追寻从普通到“奥秘”的九级稀有渔获！升级鱼竿、搭配鱼饵与装备、培养专精，还能参与赛事与世界事件。</p>
+        <p>请启用 JavaScript 后继续登录或注册。</p>
+      </main>
+    </noscript>
+    <script src="/site-config.js?v=20261027-1"></script>
+</body>
+</html>
