@@ -25,6 +25,7 @@ import {
 } from '../services/officialFishBuyback.js';
 import { ALL_WORLD_BOSS_COLLECTIBLES } from './worldBoss.js';
 import { loadMarketFeeSettings, resolveItemFeeBasisPoints } from '../services/marketFees.js';
+import { loadMasteryMissingByFishId, masteryGapOffersByOffer, type MasteryGapOffer } from '../services/masteryGap.js';
 
 const FEE_BP = MARKET_CONFIG.sellerFeeBasisPoints;
 
@@ -740,24 +741,33 @@ export async function registerMarketRoutes(app: FastifyInstance) {
         list.push(item);
         itemsByOrder.set(item.barterOfferId, list);
       }
+      // 三个条件互相独立、按与（AND）关系叠加：能填单 + 提供鱼命中专精缺口 + 指定目标鱼
+      let masteryGapByOffer: Map<string, MasteryGapOffer[]> | null = null;
       if (q.canFulfill === 'true') {
+        // 「能填单」按未锁定鱼判断：锁定鱼不能交出（与表单 Xm 的口径一致），此前只判断持有量会把锁定鱼算成可填单
         const inv = await db.select().from(schema.playerInventoryFish).where(eq(schema.playerInventoryFish.playerId, player.id));
-        const held = new Set(inv.filter((i: any) => i.quantity > 0).map((i: any) => i.fishId));
+        const held = new Set(inv.filter((i: any) => i.quantity > 0 && !i.isLocked).map((i: any) => i.fishId));
         rawRows = rawRows.filter((o: any) => (itemsByOrder.get(o.id) ?? []).some(
           (item: any) => item.kind === 'request' && item.remainingQuantity > 0 && held.has(item.fishId),
         ));
       }
       if (q.offersMastery === 'true') {
-        const needed = await incompleteMasteryFishIds(player.id);
-        rawRows = rawRows.filter((o: any) => (itemsByOrder.get(o.id) ?? []).some(
-          (item: any) => item.kind === 'offer' && item.remainingQuantity > 0 && needed.has(item.fishId),
-        ));
+        const missing = await loadMasteryMissingByFishId(player.id);
+        const gap = await masteryGapOffersByOffer(rawRows, items, missing);
+        masteryGapByOffer = gap;
+        rawRows = rawRows.filter((o: any) => gap.has(o.id));
       }
       if (q.targetFishId) {
         const target = String(q.targetFishId);
         rawRows = rawRows.filter((o: any) => (itemsByOrder.get(o.id) ?? []).some(
           (item: any) => item.kind === 'offer' && item.fishId === target,
         ));
+      }
+      const gap = masteryGapByOffer;
+      if (q.offersMastery === 'true' && gap) {
+        const { items: pagedRows, nextCursor } = finalizePage(rawRows, offset, limit);
+        const withGap = await barterOrdersPublic(pagedRows, gap);
+        return { orders: withGap, items: withGap, nextCursor, serverTime: new Date().toISOString() };
       }
     }
 
@@ -1581,7 +1591,10 @@ async function tradePublicMany(rows: (typeof schema.marketTrades.$inferSelect)[]
   });
 }
 
-async function barterOrdersPublic(orders: any[]): Promise<any[]> {
+async function barterOrdersPublic(
+  orders: any[],
+  masteryGapByOffer?: Map<string, { fishId: string; missing: number; remainingQuantity: number; name: string }[]>,
+): Promise<any[]> {
   if (!orders.length) return [];
   const orderIds = orders.map((o) => o.id);
   const [items, fishRows, ownerRows] = await Promise.all([
@@ -1623,6 +1636,10 @@ async function barterOrdersPublic(orders: any[]): Promise<any[]> {
       expiresAt: o.expiresAt.toISOString(),
       requests: build('request'),
       offers: build('offer'),
+      // 命中玩家专精缺口的提供鱼（可换取的鱼，是多档时玩家任选其一）
+      masteryOffers: masteryGapByOffer
+        ? (masteryGapByOffer.get(o.id) ?? []).map((g) => ({ ...fishPublic(g.fishId), name: g.name, remainingQuantity: g.remainingQuantity, missing: g.missing }))
+        : undefined,
     };
   });
 }
@@ -1636,17 +1653,3 @@ async function returnBarterEscrow(tx: any, order: any) {
   }
 }
 
-async function incompleteMasteryFishIds(playerId: string): Promise<Set<string>> {
-  const [targets, progressRows] = await Promise.all([
-    db.select().from(schema.masteryTargets),
-    db.select().from(schema.playerMasteryProgress).where(eq(schema.playerMasteryProgress.playerId, playerId)),
-  ]);
-  const progressMap = new Map(progressRows.map((row: any) => [row.targetId, row]));
-  const needed = new Set<string>();
-  for (const target of targets) {
-    const progress = progressMap.get(target.id);
-    if ((progress?.completedLevel ?? 0) >= 1) continue;
-    needed.add(target.fishId);
-  }
-  return needed;
-}
